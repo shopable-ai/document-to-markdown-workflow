@@ -145,6 +145,13 @@ execution_policy:
     rendered_probe_policy: local-deterministic-and-candidate-pages-only
     full_page_background_with_text: extractable-not-proof-of-visible-text; retain-page-render-and-use-local-ocr-if-structure-not-confirmed
     visual_merge_policy: visual-output-must-not-overwrite-native-text
+    local_page_workers:
+      flag: --local-ocr-jobs <1..4>
+      default_direct_graph: 1
+      managed_collection: after-strict-replay; single-book-up-to-four-local-page-tasks; multi-book-up-to-four-books-with-one-page-pipeline-each; four-shared-machine-local-page-leases
+      managed_flag_scope: only-overrides-single-book-hybrid-local-page-limit; ignored-in-multi-book-mode
+      commit_policy: original-page-order; reuse-verified-page-attempts-on-resume
+      LAN_visual_request_capacity: 1
     visual_worker_recovery:
       readiness: exact-configured-LAN-model-must-be-installed
       local_fallback: on-missing-model-or-failed-visual-worker-use-Apple-Vision-OCR-in-a-separate-attempt
@@ -163,10 +170,10 @@ execution_policy:
       contract: ../../contracts/visual-asset-pruning.yaml
       evidence: [reports/reader-visual-audit.json, reports/reader-visual-validation.json]
       projection: reader/index.md
-      audit_policy_version: 3.0.0
+      audit_policy_version: 3.1.0
       policy: verify-all-final-page-sections; omit-only-with-independent-source-text-and-no-visual-candidates; preserve-unresolved-renders-and-engineering-evidence
       scan_second_ocr: local-tesseract-only-on-eligible-apple-vision-scan-pages; replay-hash-locked-evidence-offline; fail-closed
-      scan_collection_concurrency: up-to-four-local-page-workers; preserve-page-order; offline-replay-remains-sequential
+      scan_collection_concurrency: up-to-four-local-page-workers-within-current-route-budget; managed-multi-book-one-page-pipeline-per-book; four-shared-local-leases; preserve-page-order; offline-replay-remains-sequential
       no_reference_policy: verified-native-or-needs-review; do-not-auto-render-or-rewrite-engineering-package-at-reader-stage
       public_delivery: false
     editable_book_markdown:

@@ -47,8 +47,9 @@ def test_production_context_keeps_requirement_history_and_source_code_out():
 
     assert {
         ".prompt/**",
-        "GOAL.zh.md",
-        "TASK-TREE.zh.md",
+        "requirements/PROJECT-GOAL-AND-SCOPE.md",
+        "requirements/REQUIREMENT-TREE.md",
+        "execution/ENGINEERING-TASK-TREE.md",
         "workflows/document-to-markdown-assets/workflow.yaml",
         "adapters/**/*.py",
         "tests/**",

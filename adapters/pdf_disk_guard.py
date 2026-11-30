@@ -1,12 +1,15 @@
 """Cooperative disk floor for explicitly guarded PDF collection workers."""
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import shutil
+import tempfile
 
 
 ENV = "WORKFLOW_PDF_COLLECTION_DISK_FLOOR_BYTES"
+COLLECTION_PAUSE_ENV = "WORKFLOW_PDF_COLLECTION_PAUSE_FILE"
 MINIMUM_FLOOR_BYTES = 500_000_000
 PAUSE_REASON = "insufficient-disk-headroom"
 PAUSE_EXIT = 75
@@ -42,11 +45,42 @@ def configured_floor() -> int | None:
     return floor
 
 
+def publish_collection_pause(path: Path, details: dict) -> None:
+    """Publish the first pause atomically, after the payload is complete."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".pause-")
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(details, stream)
+        try:
+            os.link(temporary, path)
+        except FileExistsError:
+            pass
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def check(path: Path, *, phase: str, page: int | None = None, write_bytes: int = 0) -> None:
     floor = configured_floor()
     if floor is None:
         return
+    marker = os.environ.get(COLLECTION_PAUSE_ENV)
+    if marker:
+        try:
+            peer = json.loads(Path(marker).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            pass
+        else:
+            raise DiskFloorReached(free_bytes=peer["free_bytes"], floor_bytes=floor,
+                                   phase=phase, page=page, write_bytes=write_bytes)
     free = free_bytes_at(path)
     if free <= floor or write_bytes > free - floor:
-        raise DiskFloorReached(free_bytes=free, floor_bytes=floor, phase=phase,
-                               page=page, write_bytes=write_bytes)
+        pause = DiskFloorReached(free_bytes=free, floor_bytes=floor, phase=phase,
+                                 page=page, write_bytes=write_bytes)
+        if marker:
+            try:
+                publish_collection_pause(Path(marker), pause.details)
+            except OSError:
+                pass  # The local guard must still pause if storage cannot persist a marker.
+        raise pause

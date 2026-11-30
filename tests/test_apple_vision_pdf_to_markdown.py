@@ -84,8 +84,20 @@ def test_fast_png_falls_back_to_legacy_when_memory_limit_is_hit(monkeypatch, tmp
 
 def test_raw_frame_capture_is_bounded(monkeypatch):
     monkeypatch.setattr(runner.package, "_FAST_PPM_LIMIT", 128)
-    assert runner.package._bounded_poppler_ppm([sys.executable, "-c", "print('x' * 129)"]) is None
-    assert runner.package._bounded_poppler_ppm([sys.executable, "-c", "print('ok')"]).read() == b"ok\n"
+    frame = b"P6\n2 1\n255\n\x00\xff\x00\x00\x00\xff"
+    oversized = b"P6\n1 40\n255\n"  # Declares 132 bytes without providing the body.
+
+    def capture(data):
+        return runner.package._bounded_poppler_ppm(
+            [sys.executable, "-c", f"import sys; sys.stdout.buffer.write({data!r})"],
+        )
+
+    assert capture(oversized) is None
+    assert capture(frame + b"x") is None
+    assert capture(frame[:-1]) is None
+    assert capture(b"not a PPM frame") is None
+    with capture(frame) as result:
+        assert result.read() == frame
 
 
 def test_raw_frame_capture_times_out(monkeypatch):

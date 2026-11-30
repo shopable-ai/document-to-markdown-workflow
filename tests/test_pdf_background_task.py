@@ -9,6 +9,8 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -264,6 +266,79 @@ if first: time.sleep(40)
     assert background.status_task(args.state_root, run_id)["pid"] == result["pid"]
 
 
+@pytest.mark.parametrize("initial_jobs", [None, 4])
+def test_collection_persists_local_ocr_jobs_through_resume(tmp_path, monkeypatch, capsys, initial_jobs):
+    extras = ["--local-ocr-jobs", str(initial_jobs)] if initial_jobs is not None else []
+    args, sources = _collection_args(tmp_path, *extras)
+    launched = []
+
+    def pause_instead_of_spawn(task_root, _state_root, state, *, collection_lock_fd):
+        assert collection_lock_fd is not None
+        launched.append(state.get("active_command", state["command"]))
+        root = Path(state["run_root"])
+        background._write_json_atomic(root / "manifest.json", {
+            "mode": "lan-pdf-route-aware-batch", "config": {"pages": "all"},
+            "inputs": [{"source_path": str(path), "route": "hybrid"} for path in sources],
+        })
+        return background._transition(task_root, state, "paused")
+
+    monkeypatch.setattr(background, "_spawn_worker", pause_instead_of_spawn)
+    started = background._start_collection(args)
+    run_id = started["run_id"]
+    assert started["local_ocr_jobs"] == (initial_jobs or 1)
+    assert launched[-1].count("--local-ocr-jobs") == int(initial_jobs is not None)
+    original_command = launched[-1]
+    fresh_policy = {**started["machine_resource_policy"], "local_page_capacity": 2}
+    monkeypatch.setattr(background.resource_slots, "resource_policy_summary", lambda: fresh_policy)
+    resume = ["resume", run_id, "--state-root", str(args.state_root)]
+    disk_flag = ["--disk-floor-bytes", "500000000"]
+    for count, (options, jobs, explicit) in enumerate([
+        ([], initial_jobs or 1, initial_jobs is not None),
+        ([*disk_flag, "--local-ocr-jobs=3"], 3, True),
+        (["--local-ocr-jobs", "1"], 1, True),
+        ([], 1, True),
+    ]):
+        assert background.main([*resume, *options]) == 0
+        response = json.loads(capsys.readouterr().out)
+        assert response["local_ocr_jobs"] == jobs
+        assert response["machine_resource_policy"] == fresh_policy
+        command = launched[-1]
+        assert command.count("--local-ocr-jobs") == int(explicit)
+        if explicit:
+            assert command[command.index("--local-ocr-jobs") + 1] == str(jobs)
+        if count > 0:
+            floor_index = command.index(disk_flag[0])
+            assert command[floor_index:floor_index + 2] == disk_flag
+        snapshot = background.status_task(args.state_root, run_id)
+        assert snapshot["local_ocr_jobs"] == jobs
+        assert snapshot["machine_resource_policy"] == fresh_policy
+        assert snapshot["run_root"] == started["run_root"]
+        _, state = background._load_state(args.state_root, run_id)
+        assert state["command"] == original_command
+        assert state["resume_command"] == command
+
+
+@pytest.mark.parametrize(("task_type", "route"), [("hybrid-pdf", None), ("pdf-collection", "native-only")])
+def test_manager_rejects_explicit_local_ocr_jobs_outside_hybrid_collection(tmp_path, capsys, task_type, route):
+    args, sources = _collection_args(tmp_path)
+    source_args = ["--source", str(sources[0])] if route is None else [
+        "--source-list", str(args.source_list), "--route", route,
+    ]
+    assert background.main([
+        "start", "--task-type", task_type, *source_args, "--state-root", str(args.state_root),
+        "--output-root", str(args.output_root), "--local-ocr-jobs", "1",
+    ]) == 2
+    assert "only valid for hybrid pdf-collection" in json.loads(capsys.readouterr().out)["error"]
+    assert not args.output_root.exists() and not args.state_root.exists()
+
+    state_path = args.state_root / "fixture" / "progress-current.json"
+    background._write_json_atomic(state_path, {"status": "paused", "task_type": task_type, "route": route})
+    original = state_path.read_bytes()
+    with pytest.raises(ValueError, match="only valid for registered hybrid pdf-collection"):
+        background.resume_task(args.state_root, "fixture", local_ocr_jobs=1)
+    assert state_path.read_bytes() == original
+
+
 def test_collection_status_does_not_replay_stale_summary_while_resuming(tmp_path):
     progress = tmp_path / "progress-current.json"
     progress.write_text(json.dumps({
@@ -318,6 +393,287 @@ def _collection_status_fixture(tmp_path, monkeypatch, *, route="hybrid"):
     write(batch / "progress-current.json", progress)
     write(batch / "results.json", results)
     return task, state, progress, results, package, source, write, stamp
+
+
+def test_collection_status_only_exposes_disk_pause_from_current_activation(tmp_path, monkeypatch):
+    task, state, progress, _, _, _, write, stamp = _collection_status_fixture(tmp_path, monkeypatch)
+    progress_path = Path(state["work_progress_path"])
+    pause = {"free_bytes": 501_000_000, "floor_bytes": 500_000_000, "phase": "page-image",
+             "page": 3, "next_write_bytes": 2_000_000}
+    progress.update(status="paused", disk_floor_bytes=500_000_000, disk_pause=pause)
+    write(progress_path, progress)
+    snapshot = background.status_task(task.parent, task.name)
+    assert snapshot["disk_floor_bytes"] == 500_000_000
+    assert snapshot["disk_pause"] == pause
+
+    # After another activation, the old pause and the floor observed in that
+    # snapshot are stale, but the newly persisted override still applies.
+    state.update(resumed_at=stamp(5), disk_floor_bytes=650_000_000,
+                 work_disk_floor_bytes=500_000_000, disk_pause=pause)
+    write(task / "progress-current.json", state)
+    snapshot = background.status_task(task.parent, task.name)
+    assert snapshot["disk_floor_bytes"] == 650_000_000
+    assert "disk_pause" not in snapshot
+
+
+def test_managed_collection_status_counts_only_live_activity(tmp_path, monkeypatch):
+    task, state, progress, _, package, source, write, stamp = _collection_status_fixture(tmp_path, monkeypatch)
+    batch = Path(state["run_root"])
+    config = {"mode": "multi-book", "file_limit": 4, "pages_per_file_limit": 1,
+              "local_page_limit": 4, "remaining_at_start": 5}
+    paths = [(source, package)] + [(tmp_path / f"book-{i}.pdf", batch / f"book-{i}") for i in range(1, 5)]
+    progress.update(concurrency=config, active_source=str(paths[2][0]), scheduled_sources=[
+        {"source_path": str(book), "run_root": str(root), "attempt": uuid.uuid4().hex}
+        for book, root in paths[:4]
+    ])
+    # Source 3 is scheduled with a path that does not match its registration.
+    progress["scheduled_sources"][3]["run_root"] = str(paths[4][1])
+    write(Path(state["work_progress_path"]), progress)
+    manifest = {"updated_at": progress["updated_at"],
+                "run_roots": {str(book): {"path": str(root)} for book, root in paths}}
+    write(batch / "manifest.json", manifest)
+    monkeypatch.setattr(background, "_process_group_members", lambda pgid: [
+        {"pid": pid} for pid in (42, 43, 44)
+    ] if pgid == 42 else [])
+    calls = []
+
+    def activity(root, attempt, live_pids):
+        calls.append(root)
+        assert live_pids == {42, 43, 44}
+        row = next(row for row in progress["scheduled_sources"] if row["run_root"] == str(root))
+        assert attempt == row["attempt"]
+        local = {"event": "started", "attempt": attempt, "pid": 43, "page": 7, "local": True, "phase": "ocr"}
+        if root == package:
+            return [local, dict(local), {**local, "pid": 99, "page": 8},
+                    {**local, "attempt": uuid.uuid4().hex, "page": 9}]
+        if root == paths[1][1]:
+            return [{**local, "pid": 44, "local": False, "phase": "vision"}]
+        assert root == paths[2][1]
+        return [{**local, "event": "waiting"}]
+
+    monkeypatch.setattr(background.resource_slots, "read_managed_activity", activity, raising=False)
+    latest = task / "progress-current.json"
+    before = latest.read_bytes()
+    snapshot = background.status_task(task.parent, task.name)
+    assert latest.read_bytes() == before
+    assert snapshot["concurrency"] == {
+        **config, "active_file_count": 2, "active_local_page_count": 1,
+        "active_sources": sorted([str(source), str(paths[1][0])]), "waiting_sources": [str(paths[2][0])],
+    }
+    assert snapshot["active_source"] in snapshot["concurrency"]["active_sources"]
+    assert snapshot["current_phase"] == "source-processing"
+    assert calls == [root for _, root in paths[:3]]
+    calls.clear()
+
+    # A manifest may be published ahead of progress. Do not mix generations.
+    write(batch / "manifest.json", {**manifest, "updated_at": stamp(599)})
+    unmatched = background.status_task(task.parent, task.name)
+    assert unmatched["concurrency"]["active_file_count"] == 0
+    assert unmatched["active_source"] is None
+    assert unmatched["source_activity"] == []
+    assert not calls
+
+    # Cancellation preserves configuration but never republishes live activity.
+    write(batch / "manifest.json", manifest)
+    write(latest, {**state, "status": "cancelled"})
+    terminal = background.status_task(task.parent, task.name)
+    assert terminal["concurrency"] == {
+        **config, "active_file_count": 0, "active_local_page_count": 0,
+        "active_sources": [], "waiting_sources": [],
+    }
+    assert terminal["active_source"] is None
+    assert "source_activity" not in terminal
+    assert not calls
+
+    # Before the resumed batch publishes progress, its prior schedule is stale.
+    write(latest, {**state, "resumed_at": stamp(5), "concurrency": config})
+    resumed = background.status_task(task.parent, task.name)
+    assert "concurrency" not in resumed
+    assert resumed["active_source"] is None
+    assert not calls
+
+
+def test_managed_collection_status_distinguishes_scheduled_waiting_and_running_pages(tmp_path, monkeypatch):
+    task, state, progress, _, package, source, write, _ = _collection_status_fixture(tmp_path, monkeypatch)
+    attempt = str(uuid.uuid4())
+    progress.update(concurrency={"mode": "single-book-pages", "file_limit": 1, "pages_per_file_limit": 4,
+                                 "local_page_limit": 4, "remaining_at_start": 1},
+                    scheduled_sources=[{"source_path": str(source), "run_root": str(package), "attempt": attempt}])
+    write(Path(state["work_progress_path"]), progress)
+    write(Path(state["run_root"]) / "manifest.json", {"updated_at": progress["updated_at"],
+                                                     "run_roots": {str(source): {"path": str(package)}}})
+    slots = background.resource_slots
+    monkeypatch.setenv(slots.MANAGED_ATTEMPT_ENV, attempt)
+    monkeypatch.setenv(slots.MANAGED_PACKAGE_ENV, str(package))
+    monkeypatch.setenv(slots.SLOT_ROOT_ENV, str(tmp_path / "slots"))
+    pid = os.getpid()
+    monkeypatch.setattr(background, "_process_group_members", lambda _: [{"pid": pid}])
+
+    scheduled = background.status_task(task.parent, task.name)
+    assert scheduled["concurrency"]["waiting_sources"] == []
+    assert scheduled["active_source"] is None
+    assert scheduled["concurrency"]["active_file_count"] == 0
+
+    with monkeypatch.context() as mock_wait:
+        mock_wait.setattr(slots, "read_managed_activity", lambda *_: [
+            {"event": "waiting", "attempt": attempt, "page": 4, "pid": pid, "local": True, "phase": "ocr"}
+        ])
+        waiting = background.status_task(task.parent, task.name)
+    assert waiting["concurrency"]["waiting_sources"] == [str(source)]
+    assert waiting["concurrency"]["active_file_count"] == waiting["concurrency"]["active_local_page_count"] == 0
+    assert waiting["active_source"] is None
+    assert waiting["current_phase"] == "waiting-for-resources"
+
+    with ExitStack() as work:
+        with monkeypatch.context() as prior_attempt:
+            prior_attempt.setenv(slots.MANAGED_ATTEMPT_ENV, uuid.uuid4().hex)
+            work.enter_context(slots.managed_work("ocr", 4, local=True))
+        for page in range(1, 4):
+            work.enter_context(slots.managed_work("ocr", page, local=True))
+        running = background.status_task(task.parent, task.name)
+    assert running["active_source"] == str(source)
+    assert running["concurrency"]["active_file_count"] == 1
+    assert running["concurrency"]["active_local_page_count"] == 3
+    assert running["concurrency"]["waiting_sources"] == []
+    assert background.status_task(task.parent, task.name)["concurrency"]["active_local_page_count"] == 0
+
+
+def test_managed_collection_reports_each_sources_work_and_checkpoint_after_dispatch(tmp_path, monkeypatch):
+    task, state, progress, _, package, source, write, stamp = _collection_status_fixture(tmp_path, monkeypatch)
+    batch = Path(state["run_root"])
+    second, legacy = tmp_path / "second.pdf", tmp_path / "legacy.pdf"
+    second_package, legacy_package = batch / "second", batch / "legacy"
+    rows = [(source, package, 500), (second, second_package, 380), (legacy, legacy_package, None)]
+    registry_generation = stamp(300)
+    progress.update(
+        updated_at=stamp(2), registry_updated_at=registry_generation,
+        concurrency={"mode": "multi-book", "file_limit": 4, "pages_per_file_limit": 1,
+                     "local_page_limit": 4, "remaining_at_start": None},
+        scheduled_sources=[
+            {"source_path": str(book), "run_root": str(root), "attempt": uuid.uuid4().hex,
+             **({"started_at": stamp(dispatch)} if dispatch is not None else {})}
+            for book, root, dispatch in rows
+        ],
+        startup_revalidation={"started_at": stamp(640), "finished_at": None},
+    )
+    write(Path(state["work_progress_path"]), progress)
+    write(batch / "manifest.json", {"updated_at": registry_generation, "run_roots": {
+        str(book): {"path": str(root), "source_sha256": "fixture-hash"} for book, root, _ in rows
+    }})
+
+    def page(root, number, age, *, scan=False):
+        directory = "reader-scan-ocr" if scan else "page-routes"
+        write(root / "evidence" / directory / f"p{number:03}.json", {
+            "page": number, "source_sha256": "fixture-hash", "status": "ok" if scan else "passed",
+            **({"schema": "pdf-scan-ocr"} if scan else {}),
+        }, at=1_800_000_000 - age)
+
+    page(package, 7, 440)
+    page(package, 8, 420, scan=True)  # Newest commit, older than the latest batch publication.
+    page(second_package, 9, 400, scan=True)  # In this activation, but before this source dispatched.
+    page(second_package, 10, 360)
+    page(legacy_package, 11, 700)  # Before this activation: excluded for legacy rows too.
+
+    slots = background.resource_slots
+
+    def work(root, attempt, _):
+        if root == legacy_package:
+            return []
+        if root == second_package:
+            return [{"pid": 51, "attempt": attempt, "event": "waiting", "phase": "ocr",
+                     "page": 11, "local": True, "timestamp": stamp(10)}]
+        local = {"pid": 50, "attempt": attempt, "event": "started", "phase": "ocr",
+                 "page": 9, "local": True, "timestamp": stamp(90)}
+        return [local, {**local, "pid": 99}, {**local, "attempt": uuid.uuid4().hex},
+                {"pid": 51, "attempt": attempt, "event": "waiting", "phase": "lan-vision",
+                 "page": 8, "visual": True, "timestamp": stamp(61)}]
+
+    monkeypatch.setattr(slots, "read_managed_activity", work)
+    monkeypatch.setattr(background, "_process_group_members", lambda _: [{"pid": 50}, {"pid": 51}])
+    read_text = Path.read_text
+
+    def no_journals(path, *args, **kwargs):
+        assert path.suffix != ".jsonl" and path.name not in {"run.log", "results.json"}
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", no_journals)
+    snapshot = background.status_task(task.parent, task.name)
+    one, two, old = snapshot["source_activity"]
+    assert snapshot["active_source"] == one["source_path"] == str(source)
+    assert snapshot["current_phase"] == "source-processing"  # Takes priority over revalidation.
+    assert snapshot["concurrency"]["active_sources"] == [str(source)]
+    assert snapshot["concurrency"]["active_local_page_count"] == 1
+    assert snapshot["concurrency"]["waiting_sources"] == [str(second)]
+    assert snapshot["current_page"] is None
+    assert snapshot["progress_checkpoint"]["kind"] == "batch"
+    assert one["started_at"] == stamp(500) and one["age_seconds"] == 500
+    assert one["active_work"] == [{"phase": "ocr", "page": 9, "resource": "local-pdf", "age_seconds": 90}]
+    assert one["waiting_work"] == [{"phase": "lan-vision", "page": 8, "resource": "visual-model", "age_seconds": 61}]
+    assert one["progress_checkpoint"] == {
+        "kind": "scan-ocr", "page": 8, "status": "ok", "updated_at": stamp(420), "age_seconds": 420,
+        "freshness": "no-recent-checkpoint", "stale_after_seconds": 300,
+    }
+    assert two["age_seconds"] == 380 and two["active_work"] == []
+    assert two["progress_checkpoint"]["page"] == 10
+    assert two["progress_checkpoint"]["age_seconds"] == 360
+    assert two["waiting_work"] == [{"phase": "ocr", "page": 11, "resource": "local-pdf", "age_seconds": 10}]
+    assert old["started_at"] is None and old["age_seconds"] is None
+    assert old["progress_checkpoint"]["page"] is None
+    (second_package / "evidence/page-routes/p010.json").unlink()
+    page(legacy_package, 12, 480)
+    _, second_snapshot, old_snapshot = background.status_task(task.parent, task.name)["source_activity"]
+    assert second_snapshot["progress_checkpoint"]["page"] is None
+    assert old_snapshot["progress_checkpoint"]["page"] == 12
+
+
+def test_collection_startup_revalidation_is_fresh_and_only_active_while_unfinished(tmp_path, monkeypatch):
+    task, state, progress, _, _, source, write, stamp = _collection_status_fixture(tmp_path, monkeypatch)
+    startup = {"total": 118, "checked": 8, "reused": 7, "needs_conversion": 1, "remaining": 110,
+               "started_at": stamp(630), "finished_at": None,
+               "active_source": str(source), "active_started_at": stamp(602)}
+    progress.update(active_source=None, startup_revalidation=startup)
+    path = Path(state["work_progress_path"])
+    write(path, progress)
+    status = lambda: background.status_task(task.parent, task.name)
+
+    unknown = status()
+    assert unknown["startup_revalidation"] == startup
+    assert unknown["current_phase"] == "startup-revalidation"
+    assert unknown["active_source"] is None
+    assert "concurrency" not in unknown
+
+    provisional = {"mode": "multi-book", "file_limit": 4, "pages_per_file_limit": 1,
+                   "local_page_limit": 4, "remaining_at_start": None}
+    progress["concurrency"] = provisional
+    write(path, progress)
+    assert status()["concurrency"] == {
+        **provisional, "active_file_count": 0, "active_local_page_count": 0,
+        "active_sources": [], "waiting_sources": [],
+    }
+    write(path, {**progress, "status": "paused"})
+    assert status()["current_phase"] != "startup-revalidation"
+
+    finished = {**startup, "finished_at": stamp(600), "active_source": None, "active_started_at": None}
+    write(path, {**progress, "startup_revalidation": {**finished, "unknown": [], "checked": True}})
+    done = status()
+    assert done["current_phase"] == "between-sources"
+    assert done["startup_revalidation"] == {key: value for key, value in finished.items() if key != "checked"}
+
+    write(task / "progress-current.json", {**state, "resumed_at": stamp(5)})
+    stale = status()
+    assert stale["current_phase"] == "queue-preparing"
+    assert "startup_revalidation" not in stale
+    assert "concurrency" not in stale
+
+
+def test_collection_process_group_ignores_zombies_and_other_groups(monkeypatch):
+    records = "42 42 Ss manager\n43 42 Z child (defunct)\n44 77 S old worker\n45 42 R page worker\n"
+    monkeypatch.setattr(background.subprocess, "run", lambda command, **_: subprocess.CompletedProcess(
+        command, 0, stdout=records,
+    ))
+    assert background._process_group_members(42) == [
+        {"pid": 42, "command": "manager"}, {"pid": 45, "command": "page worker"},
+    ]
 
 
 def test_collection_status_observes_live_page_and_latest_durable_page_without_writing(tmp_path, monkeypatch):
@@ -384,6 +740,41 @@ def test_collection_no_recent_checkpoint_is_not_worker_failure(tmp_path, monkeyp
     assert "error" not in snapshot and "next_action" not in snapshot
 
 
+def test_collection_waiting_for_local_slot_requires_current_matching_worker(tmp_path, monkeypatch):
+    task, _, _, _, package, source, write, _ = _collection_status_fixture(tmp_path, monkeypatch)
+    graph = shlex.join(["python", str(background.GRAPH_ADAPTER), "--source", str(source),
+                        "--run-root", str(package), "--pages", "all"])
+    members = [{"pid": 103, "command": graph}]
+    monkeypatch.setattr(background, "_process_group_members", lambda _: members)
+    path = package / background.resource_slots.HYBRID_LOCAL_WAIT_RECORD
+    report = {"pid": 103, "source": str(source), "source_sha256": "fixture-hash"}
+    write(path, report, at=1_800_000_000 - 500)
+
+    snapshot = background.status_task(task.parent, task.name)
+    assert snapshot["current_phase"] == "waiting-local-pdf-slot"
+    assert snapshot["phase_source"] == "process"
+    assert snapshot["current_page"] is None
+    assert snapshot["progress_checkpoint"]["kind"] == "batch"
+    assert snapshot["progress_checkpoint"]["age_seconds"] == 600
+    assert snapshot["local_pdf_slot_wait"] == {"stage": None, "age_seconds": 500}
+
+    write(package / "evidence/page-routes/p016.json", {
+        "page": 16, "status": "passed", "source_sha256": "fixture-hash",
+    }, at=1_800_000_000 - 450)
+    write(path, {**report, "stage": "page-conversion"}, at=1_800_000_000 - 200)
+    resumed = background.status_task(task.parent, task.name)
+    assert resumed["current_phase"] == "waiting-local-pdf-slot"
+    assert resumed["local_pdf_slot_wait"] == {"stage": "page-conversion", "age_seconds": 200}
+    assert resumed["progress_checkpoint"]["page"] == 16
+    assert resumed["progress_checkpoint"]["age_seconds"] == 450
+
+    members[0]["pid"] = 104
+    assert background.status_task(task.parent, task.name)["current_phase"] == "page-processing"
+    members[0]["pid"] = 103
+    write(path, report, at=1_800_000_000 - 700)
+    assert background.status_task(task.parent, task.name)["current_phase"] == "page-processing"
+
+
 def test_collection_status_separates_unverified_worker_from_checkpoint_age(tmp_path, monkeypatch):
     task, _, _, _, _, _, _, _ = _collection_status_fixture(tmp_path, monkeypatch)
     monkeypatch.setattr(background, "_task_is_active", lambda _: False)
@@ -438,18 +829,27 @@ def test_collection_status_uses_reader_phase_when_process_inspection_unavailable
     assert snapshot["progress_checkpoint"]["freshness"] == "recent"
 
 
-def test_collection_status_tracks_secondary_ocr_checkpoint_until_audit_is_published(tmp_path, monkeypatch):
+@pytest.mark.parametrize("book_checkpoint_age", [30, 700])
+def test_collection_status_tracks_secondary_ocr_checkpoint_until_audit_is_published(
+    tmp_path, monkeypatch, book_checkpoint_age,
+):
     task, _, _, _, package, source, write, _ = _collection_status_fixture(tmp_path, monkeypatch)
     write(package / "progress.json", {
         "source": str(source), "source_sha256": "fixture-hash", "status": "running",
         "reader_visual": {"stage": "reader_visual_projection", "status": "running"},
-    }, at=1_800_000_000 - 30)
+    }, at=1_800_000_000 - book_checkpoint_age)
+    write(package / "evidence/reader-scan-ocr/p099.json", {
+        "schema": "pdf-scan-ocr", "source_sha256": "fixture-hash", "page": 99, "status": "ok",
+    }, at=1_800_000_000 - 650)
+    stale_snapshot = background.status_task(task.parent, task.name)
+    assert stale_snapshot["progress_checkpoint"]["page"] is None
     write(package / "evidence/reader-scan-ocr/p007.json", {
         "schema": "pdf-scan-ocr", "source_sha256": "fixture-hash", "page": 7, "status": "ok",
     }, at=1_800_000_000 - 5)
 
     snapshot = background.status_task(task.parent, task.name)
     assert snapshot["current_phase"] == "reader-scan-ocr"
+    assert snapshot["phase_source"] == "checkpoint"
     assert snapshot["current_page"] is None  # The completed scan is not a live worker page.
     assert snapshot["progress_checkpoint"]["kind"] == "scan-ocr"
     assert snapshot["progress_checkpoint"]["page"] == 7
@@ -458,6 +858,7 @@ def test_collection_status_tracks_secondary_ocr_checkpoint_until_audit_is_publis
     write(package / "reports/reader-visual-audit.json", {})
     snapshot = background.status_task(task.parent, task.name)
     assert snapshot["current_phase"] == "reader-projection-verification"
+    assert snapshot["progress_checkpoint"]["kind"] == "book"
     assert snapshot["progress_checkpoint"]["page"] is None
 
 
@@ -508,6 +909,22 @@ def test_collection_uses_real_batch_entrypoint_and_reports_disk_pause(tmp_path):
         assert snapshot["current_phase"] == "paused"
         assert snapshot["current_page"] is None
         assert snapshot["progress_checkpoint"]["freshness"] == "not-running"
+        assert "disk_floor_bytes" not in snapshot and "disk_pause" not in snapshot
+
+        # Keep the floor unattainable on the fixture filesystem: this also
+        # exercises the real batch CLI without launching any book conversion.
+        floor = 2**61
+        resumed = background.resume_task(args.state_root, run_id, disk_floor_bytes=floor)
+        assert resumed["run_id"] == run_id
+        state = _wait_for_state(args.state_root, run_id, {"paused", "failed"})
+        assert state["status"] == "paused", Path(started["log_path"]).read_text()
+        assert state["returncode"] == 75
+        snapshot = background.status_task(args.state_root, run_id)
+        assert snapshot["disk_floor_bytes"] == floor
+        pause = snapshot["disk_pause"]
+        assert pause == {"free_bytes": pause["free_bytes"], "floor_bytes": floor,
+                         "phase": "before-book", "page": None, "next_write_bytes": 0}
+        assert 0 <= pause["free_bytes"] <= floor
         cancelled = background.cancel_task(args.state_root, run_id)
         assert cancelled["status"] == "cancelled"
         assert cancelled["residual_processes"] == []
@@ -532,6 +949,54 @@ def test_collection_uses_real_batch_entrypoint_and_reports_disk_pause(tmp_path):
                     background.cancel_task(state_root, run_id)
 
 
+def test_hybrid_resume_persists_scan_models_for_detached_children(tmp_path, monkeypatch, capsys):
+    args, sources = _collection_args(tmp_path, "--local-ocr-jobs", "4")
+    adapter = tmp_path / "fixture_scan_models.py"
+    adapter.write_text(
+        "import json, os, sys\nfrom datetime import datetime, timezone\nfrom pathlib import Path\n"
+        "root = Path(sys.argv[sys.argv.index('--batch-root') + 1])\n"
+        "root.mkdir(parents=True, exist_ok=True)\n"
+        "(root / 'model-path.txt').write_text(os.environ['TESSDATA_PREFIX'])\n"
+        "(root / 'progress-current.json').write_text(json.dumps({\n"
+        "    'status':'passed', 'updated_at':datetime.now(timezone.utc).isoformat(),\n"
+        "    'summary':{'status':'passed', 'planned_total':2, 'passed':2},\n"
+        "    'strict_accepted_count': 2,\n"
+        "}))\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(background, "COLLECTION_ADAPTER", adapter)
+    monkeypatch.setenv("TESSDATA_PREFIX", "unchanged-parent")
+    started = background._start_collection(args)
+    run_id, root = started["run_id"], Path(started["run_root"])
+    _wait_for_state(args.state_root, run_id, {"completed"})
+    assert (root / "model-path.txt").read_text() == "unchanged-parent"
+    background._write_json_atomic(root / "manifest.json", {
+        "mode": "lan-pdf-route-aware-batch", "config": {"pages": "all"},
+        "inputs": [{"source_path": str(path), "route": "hybrid"} for path in sources],
+    })
+    model_dir = tmp_path / "scan models"
+    model_dir.mkdir()
+    (model_dir / "eng.traineddata").write_bytes(b"fixture")
+    resume = ["resume", run_id, "--state-root", str(args.state_root)]
+    options = ["--scan-tessdata-dir", str(model_dir)]
+    assert background.main([*resume, *options]) == 2
+    assert "chi_sim.traineddata" in json.loads(capsys.readouterr().out)["error"]
+    assert background.status_task(args.state_root, run_id)["pid"] == started["pid"]
+    (model_dir / "chi_sim.traineddata").write_bytes(b"fixture")
+    for attempt_options in (options, []):
+        assert background.main([*resume, *attempt_options]) == 0
+        assert json.loads(capsys.readouterr().out)["scan_tessdata_dir"] == str(model_dir)
+        _wait_for_state(args.state_root, run_id, {"completed"})
+        snapshot = background.status_task(args.state_root, run_id)
+        assert snapshot["scan_tessdata_dir"] == (root / "model-path.txt").read_text() == str(model_dir)
+        assert snapshot["local_ocr_jobs"] == 4
+        assert os.environ["TESSDATA_PREFIX"] == "unchanged-parent"
+    (model_dir / "eng.traineddata").write_bytes(b"")
+    with pytest.raises(ValueError, match="missing or empty Tesseract model"):
+        background.resume_task(args.state_root, run_id)
+    assert background.status_task(args.state_root, run_id)["status"] == "completed"
+
+
 def test_hybrid_resume_persists_disk_floor_and_passes_one_override_to_batch(tmp_path, monkeypatch):
     args, _ = _collection_args(tmp_path)
     adapter = tmp_path / "fixture_disk_floor.py"
@@ -549,10 +1014,17 @@ if not manifest.exists():
         'inputs': [{'source_path': path, 'route': flag('--route')} for path in sources],
     }))
 (root / 'batch-argv.json').write_text(json.dumps(sys.argv[1:]))
-(root / 'progress-current.json').write_text(json.dumps({
+progress = {
     'status': 'paused', 'updated_at': datetime.now(timezone.utc).isoformat(),
     'halt_reason': 'insufficient-disk-headroom',
-}))
+}
+if '--disk-floor-bytes' in sys.argv:
+    floor = int(flag('--disk-floor-bytes'))
+    progress.update(disk_floor_bytes=floor, disk_pause={
+        'free_bytes': floor - 1, 'floor_bytes': floor, 'phase': 'before-book',
+        'page': None, 'next_write_bytes': 0,
+    })
+(root / 'progress-current.json').write_text(json.dumps(progress))
 raise SystemExit(75)
 """,
         encoding="utf-8",
@@ -590,7 +1062,12 @@ raise SystemExit(75)
         batch_argv = json.loads((root / "batch-argv.json").read_text())
         assert batch_argv[:-2] == expected[2:]
         assert batch_argv[-2] == "--collection-lock-fd"
-        assert background.status_task(args.state_root, run_id)["disk_floor_bytes"] == floor
+        snapshot = background.status_task(args.state_root, run_id)
+        assert snapshot["disk_floor_bytes"] == floor
+        assert snapshot["disk_pause"] == {
+            "free_bytes": floor - 1, "floor_bytes": floor, "phase": "before-book",
+            "page": None, "next_write_bytes": 0,
+        }
         assert (root / "manifest.json").read_bytes() == manifest
 
 
@@ -678,6 +1155,60 @@ def test_collection_checks_batch_acceptance_instead_of_trusting_zero_exit(tmp_pa
     assert state["status"] == "failed"
     assert state["returncode"] == 0
     assert "without a fresh, complete batch acceptance snapshot" in state["error"]
+
+
+@pytest.mark.parametrize("invalid", [None, "stale", "incomplete", "failed-source"])
+def test_collection_review_terminal_state_requires_a_fresh_complete_snapshot(tmp_path, monkeypatch, invalid):
+    args, sources = _collection_args(tmp_path, "--local-ocr-jobs", "4")
+    adapter = tmp_path / "review_batch.py"
+    manifest = {
+        "mode": "lan-pdf-route-aware-batch", "config": {"pages": "all"},
+        "inputs": [{"source_path": str(path), "route": "hybrid"} for path in sources],
+    }
+    summary = {
+        "status": "needs-review", "total": 2, "planned_total": 2, "completed_total": 2,
+        "passed": 1, "needs_review": 1, "failed": 0, "running": 0, "pending_total": 0,
+        "halted": False, "halt_reason": None,
+    }
+    if invalid == "incomplete":
+        summary.update(completed_total=1, pending_total=1)
+    if invalid == "failed-source":
+        summary.update(failed=1)
+    adapter.write_text(f"""\
+import json, sys
+from datetime import datetime, timezone
+from pathlib import Path
+root = Path(sys.argv[sys.argv.index('--batch-root') + 1])
+resumed = (root / 'manifest.json').exists()
+(root / 'manifest.json').write_text(json.dumps({manifest!r}))
+summary = {summary!r}
+updated = '2000-01-01T00:00:00+00:00' if {invalid!r} == 'stale' else datetime.now(timezone.utc).isoformat()
+if resumed:
+    summary.update(status='passed', passed=2, needs_review=0)
+(root / 'progress-current.json').write_text(json.dumps({{
+    'status': summary['status'], 'summary': summary, 'updated_at': updated,
+    'strict_accepted_count': summary['passed'], 'active_source': None, 'halt_reason': None,
+}}))
+raise SystemExit(0 if resumed else 1)
+""", encoding="utf-8")
+    monkeypatch.setattr(background, "COLLECTION_ADAPTER", adapter)
+    started = background._start_collection(args)
+    run_id = started["run_id"]
+    state = _wait_for_state(args.state_root, run_id, {"needs-review", "failed"})
+    if invalid is not None:
+        assert state["status"] == "failed"
+        return
+    assert state["status"] == "needs-review"
+    assert state["returncode"] == 1 and state["error"] is None
+    snapshot = background.status_task(args.state_root, run_id)
+    assert snapshot["strict_accepted_count"] == 1 and snapshot["active"] is False
+    assert "results.json" in snapshot["next_action"]
+    resumed = background.resume_task(args.state_root, run_id)
+    assert resumed["run_id"] == run_id and resumed["run_root"] == started["run_root"]
+    assert resumed["local_ocr_jobs"] == 4
+    completed = _wait_for_state(args.state_root, run_id, {"completed", "failed"})
+    assert completed["status"] == "completed"
+    assert completed["strict_accepted_count"] == 2
 
 
 def test_collection_cancel_reports_possible_orphan_without_signalling_it(tmp_path, monkeypatch):

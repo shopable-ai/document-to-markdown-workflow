@@ -8,14 +8,19 @@ page image.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import io
 import json
+import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Iterable
 
 
 PAGE_HEADING = re.compile(r"^##\s+(.+?)\s*$", re.M)
+HYBRID_PAGE_MARKER = re.compile(rb"[ \t]*<!-- page:([1-9][0-9]*) -->[ \t]*(?:\r?\n)?")
 PAGE_IMAGE = re.compile(r"!\[[^\]]*\]\(([^)]+)\)")
 PAGE_FROM_ASSET = re.compile(r"(?:__p|-p)(\d{3})(?:__|-|\.)")
 METADATA = {
@@ -121,6 +126,150 @@ def extract_page_section(source_document: Path, page: int) -> str:
     raise PageUnitError(f"page {page} was not found in {source_document}")
 
 
+def _hybrid_first_page(source_document: Path) -> bytes:
+    """Read through the next marker without decoding or retaining its body."""
+    section = bytearray()
+    with source_document.open("rb") as handle:
+        for line in handle:
+            marker = HYBRID_PAGE_MARKER.fullmatch(line)
+            if marker:
+                expected = b"2" if section else b"1"
+                if marker[1] != expected:
+                    raise PageUnitError(f"expected hybrid page marker {expected.decode()}, got {marker[1].decode()}")
+                if section:
+                    break
+                section.extend(line)
+            elif section:
+                section.extend(line)
+    if not section:
+        raise PageUnitError("hybrid source has no page 1 marker")
+    content = bytes(section)
+    content.decode("utf-8")
+    return content
+
+
+def validate_hybrid_first_page(source_document: Path, candidate: Path) -> dict[str, object]:
+    """Compare an isolated layout candidate to page 1 of its reader projection."""
+    if __package__:
+        from .markdown_content_repair import _reader_atoms, validate_repaired_markdown
+        from .pdf_hybrid_reader_export import PAGE_MARKER, TOKEN, _scan
+    else:
+        from markdown_content_repair import _reader_atoms, validate_repaired_markdown
+        from pdf_hybrid_reader_export import PAGE_MARKER, TOKEN, _scan
+
+    source_bytes = _hybrid_first_page(source_document)
+    candidate_bytes = candidate.read_bytes()
+
+    def single_page(raw: bytes) -> tuple[str, list[str]]:
+        lines = raw.decode("utf-8").splitlines(keepends=True)
+        markers = [i for i, line in enumerate(lines) if PAGE_MARKER.fullmatch(line.rstrip("\r\n"))]
+        if markers != [0] or not HYBRID_PAGE_MARKER.fullmatch(lines[0].encode("utf-8")):
+            raise PageUnitError("expected exactly one literal hybrid page marker at the start of the file")
+        pages, references = _scan(lines)
+        body = "".join(lines[1:])
+        if pages != [1] or not body.strip():
+            raise PageUnitError("expected a nonempty page 1 only")
+        # Compare whole lines so link targets, labels, optional titles and
+        # external links all stay intact. Conservatively include link-like text.
+        link_lines = {ref.line for ref in references}
+        link_lines.update(i for i, line in enumerate(lines) if any(
+            token["link"] or token["autolink"] for token in TOKEN.finditer(line)))
+        return body, [lines[i].rstrip("\r\n") for i in sorted(link_lines)]
+
+    before, before_links = single_page(source_bytes)
+    after, after_links = single_page(candidate_bytes)
+    errors = validate_repaired_markdown(before, after, page=1)
+    if before_links != after_links:
+        errors.append("original link lines changed")
+    if _reader_atoms(before) - _reader_atoms(after):
+        errors.append("candidate omitted source text atoms")
+    # Preserve ordered source characters, including punctuation and markup.
+    # Only spacing and ATX heading prefixes may differ.
+    def layout_text(body: str) -> str:
+        return re.sub(r"[ \t\r\n]", "", re.sub(r"^ {0,3}#{1,6}[ \t]+", "", body, flags=re.M))
+
+    if layout_text(before) != layout_text(after):
+        errors.append("ordered source text or non-heading Markdown syntax changed")
+
+    return {"status": "needs-review" if errors else "passed", "scope": "hybrid-first-page-structure",
+            "page": 1, "manual_readability": "not-run", "source_document": str(source_document.resolve()),
+            "baseline_sha256": hashlib.sha256(source_bytes).hexdigest(),
+            "candidate_sha256": hashlib.sha256(candidate_bytes).hexdigest(), "validation_errors": errors}
+
+
+def verify_hybrid_first_page_annotation_image(package: Path, source: Path, candidate: Path) -> dict[str, object]:
+    """Verify an isolated attachment against the annotated source render; grant no repair gate."""
+    from PIL import Image, ImageChops
+
+    if __package__:
+        from .pdf_hybrid_reader_export import Reference, _file, _scan, _sha256
+    else:
+        from pdf_hybrid_reader_export import Reference, _file, _scan, _sha256
+
+    package = package.resolve()
+    if candidate.is_symlink() or not candidate.is_file() or candidate.resolve().is_relative_to(package):
+        raise PageUnitError("expected an isolated regular Markdown candidate outside the source package")
+    route_path = _file(package, "evidence/page-routes/p001.json")
+    unit_path = _file(package, "page-units/p001.md")
+    index = _file(package, "reader/index.md")
+    route_bytes = route_path.read_bytes()
+    route = json.loads(route_bytes)
+    source_sha, unit_sha = _sha256(source), _sha256(unit_path)
+    if (not isinstance(route, dict) or type(route.get("page")) is not int or route["page"] != 1
+            or route.get("route") != "native-only" or route.get("status") != "passed"
+            or route.get("source_sha256") != source_sha or route.get("page_unit_sha256") != unit_sha):
+        raise PageUnitError("source and page 1 unit do not match the passed native route")
+
+    baseline, candidate_bytes = _hybrid_first_page(index), candidate.read_bytes()
+    attachment = "assets/page-001.png"
+    separator = b"\n" if baseline.endswith(b"\n") else b"\n\n"
+    link_suffix = separator + f"![原 PDF 第 1 页（含批注）]({attachment})\n".encode()
+    if candidate_bytes != baseline + link_suffix:
+        raise PageUnitError("candidate must preserve the original page bytes and append only the source image")
+    original_pages, original_refs = _scan(baseline.decode().splitlines(keepends=True))
+    lines = candidate_bytes.decode().splitlines(keepends=True)
+    pages, refs = _scan(lines)
+    if (original_pages != [1] or pages != [1] or any(ref.image for ref in original_refs)
+            or refs != [*original_refs, Reference(attachment, len(lines) - 1, 1, True)]):
+        raise PageUnitError("expected one new visible image on page 1 and no other link changes")
+    image_path = _file(candidate.resolve().parent, attachment)
+
+    def render(*options: str):
+        run = subprocess.run(["pdftoppm", "-f", "1", "-l", "1", "-r", "220", "-png", "-singlefile",
+                              *options, str(source.resolve())], capture_output=True, check=True, timeout=60,
+                             env={**os.environ, "LC_ALL": "C"})
+        if run.stderr:
+            raise PageUnitError("source page render produced diagnostics")
+        with Image.open(io.BytesIO(run.stdout)) as raster:
+            return raster.convert("RGB")
+
+    image_bytes = image_path.read_bytes()
+    with Image.open(io.BytesIO(image_bytes)) as attachment_image:
+        with render() as visible, render("-hide-annotations") as hidden:
+            if (attachment_image.format != "PNG" or attachment_image.mode != "RGB"
+                    or getattr(attachment_image, "n_frames", 1) != 1
+                    or attachment_image.size != visible.size or attachment_image.tobytes() != visible.tobytes()):
+                raise PageUnitError("attachment pixels do not match the 220 DPI annotated source page")
+            if visible.size != hidden.size or ImageChops.difference(visible, hidden).getbbox() is None:
+                raise PageUnitError("no visible difference from hiding source annotations")
+            visible_sha = hashlib.sha256(visible.tobytes()).hexdigest()
+            hidden_sha = hashlib.sha256(hidden.tobytes()).hexdigest()
+            size = list(visible.size)
+
+    route_sha = hashlib.sha256(route_bytes).hexdigest()
+    if (_sha256(source) != source_sha or _sha256(route_path) != route_sha or _sha256(unit_path) != unit_sha
+            or _hybrid_first_page(index) != baseline or candidate.read_bytes() != candidate_bytes
+            or image_path.read_bytes() != image_bytes):
+        raise PageUnitError("a source or candidate input changed during verification")
+    return {"status": "passed", "scope": "hybrid-first-page-annotation-image-evidence",
+            "page": 1, "manual_readability": "not-run", "advances_repair_stage": False,
+            "source_pdf_sha256": source_sha, "route_sha256": route_sha, "unit_sha256": unit_sha,
+            "baseline_sha256": hashlib.sha256(baseline).hexdigest(),
+            "candidate_sha256": hashlib.sha256(candidate_bytes).hexdigest(),
+            "image_sha256": hashlib.sha256(image_bytes).hexdigest(), "raster_dpi": 220,
+            "pixel_size": size, "visible_rgb_sha256": visible_sha, "hidden_rgb_sha256": hidden_sha}
+
+
 def _image_link(text: str, *, required: bool = True) -> str | None:
     matches = PAGE_IMAGE.findall(text)
     if not matches:
@@ -171,22 +320,41 @@ def _wrap_extracted_page(page: int, raw_section: str) -> str:
 def enforce_stage_gate(pages: list[int], gate_path: Path | None) -> None:
     if pages == [1]:
         return
+    if not pages or min(pages) <= 1 or min(pages) <= 5 < max(pages):
+        raise PageUnitError("split must select pages from one repair stage at a time")
     if gate_path is None:
         raise PageUnitError("pages after page 1 require a prior gate via --prior-gate pointing to a passed validation report")
     try:
         report = json.loads(gate_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise PageUnitError(f"cannot read prior gate: {gate_path}: {exc}") from exc
-    if report.get("status") != "passed":
+    if not isinstance(report, dict) or report.get("status") != "passed":
         raise PageUnitError("prior gate is not passed")
-    scope = report.get("scope")
-    if max(pages) <= 5 and scope != "single-page":
-        raise PageUnitError("pages 2-5 require a passed single-page gate")
-    if max(pages) > 5 and scope != "small-batch-2-5":
-        raise PageUnitError("pages 6-total_pages require a passed small-batch-2-5 gate")
+    if max(pages) <= 5:
+        if report.get("scope") != "single-page" or type(report.get("page")) is not int or report["page"] != 1:
+            raise PageUnitError("pages 2-5 require a passed single-page gate for page 1")
+    else:
+        checked_pages = report.get("pages")
+        if (report.get("scope") != "small-batch-2-5" or checked_pages != [2, 3, 4, 5]
+                or any(type(page) is not int for page in checked_pages)):
+            raise PageUnitError("pages 6-total_pages require a passed small-batch-2-5 gate for all four pages")
+    if report.get("manual_readability") != "passed":
+        raise PageUnitError("prior gate lacks a passed human readability review")
 
 
-def split_pages(source_document: Path, pages: list[int], output_dir: Path | None, output: Path | None, gate_path: Path | None) -> list[Path]:
+def split_pages(source_document: Path, pages: list[int], output_dir: Path | None, output: Path | None,
+                gate_path: Path | None, *, hybrid_markers: bool = False) -> list[Path]:
+    if hybrid_markers:
+        if pages != [1]:
+            raise PageUnitError("hybrid baseline extraction currently supports only page 1")
+        target = output if output is not None else output_dir / "p001.md" if output_dir is not None else None
+        if target is None:
+            raise PageUnitError("split requires --output or --output-dir")
+        content = _hybrid_first_page(source_document)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("xb") as handle:
+            handle.write(content)
+        return [target]
     enforce_stage_gate(pages, gate_path)
     found = {page: content for page, content in _selected_sections(source_document, set(pages))}
     missing = sorted(set(pages) - set(found))
@@ -361,12 +529,27 @@ def merge_units(units: list[Path], output: Path) -> dict[str, object]:
     }
 
 
+def validate_small_batch(units: list[Path]) -> dict[str, object]:
+    pages = [2, 3, 4, 5]
+    checks = [validate_unit_text(path.read_text(encoding="utf-8")) for path in units]
+    if sorted(check["page"] for check in checks) != pages:
+        raise PageUnitError("small-batch validation requires exactly pages 2, 3, 4, and 5")
+    return {
+        "status": "passed" if all(check["status"] == "passed" for check in checks) else "needs-review",
+        "scope": "small-batch-2-5",
+        "pages": pages,
+        "page_checks": sorted(checks, key=lambda check: check["page"]),
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     split = subparsers.add_parser("split")
     split.add_argument("--source-document", type=Path, required=True)
+    split.add_argument("--source-format", choices=("headings", "hybrid-markers"), default="headings",
+                       help="hybrid-markers extracts a byte-exact page 1 baseline for review")
     split.add_argument("--pages", default="1")
     split.add_argument("--total-pages", type=int)
     split.add_argument("--output", type=Path)
@@ -384,32 +567,69 @@ def main(argv: list[str] | None = None) -> int:
     validate.add_argument("--report", type=Path, required=True)
     validate.add_argument("--manual-readability-passed", action="store_true")
 
+    hybrid = subparsers.add_parser("validate-hybrid-first-page")
+    hybrid.add_argument("--source-document", type=Path, required=True)
+    hybrid.add_argument("--candidate", type=Path, required=True)
+    hybrid.add_argument("--report", type=Path, required=True, help="new report outside the formal package")
+
+    annotation = subparsers.add_parser("verify-hybrid-first-page-annotation-image")
+    annotation.add_argument("--package", type=Path, required=True)
+    annotation.add_argument("--source", type=Path, required=True)
+    annotation.add_argument("--candidate", type=Path, required=True)
+    annotation.add_argument("--report", type=Path, required=True, help="new evidence report outside the formal package")
+
+    small_batch = subparsers.add_parser("validate-small-batch")
+    small_batch.add_argument("--unit", type=Path, action="append", dest="units", required=True)
+    small_batch.add_argument("--report", type=Path, required=True)
+    small_batch.add_argument("--manual-readability-passed", action="store_true")
+
     args = parser.parse_args(argv)
     try:
         if args.command == "split":
+            hybrid_markers = args.source_format == "hybrid-markers"
             total_pages = args.total_pages
-            if total_pages is None and any(marker in args.pages for marker in TOTAL_PAGE_MARKERS):
+            if not hybrid_markers and total_pages is None and any(marker in args.pages for marker in TOTAL_PAGE_MARKERS):
                 total_pages = infer_total_pages(args.source_document)
             pages = parse_page_selector(args.pages, total_pages=total_pages)
             if len(pages) == 1 and args.output_dir is None and args.output is None:
                 raise PageUnitError("single-page split requires --output")
-            paths = split_pages(args.source_document, pages, args.output_dir, args.output, args.prior_gate)
-            print(json.dumps({"status": "passed", "pages": pages, "outputs": [str(path) for path in paths]}, ensure_ascii=False))
+            paths = split_pages(args.source_document, pages, args.output_dir, args.output, args.prior_gate,
+                                hybrid_markers=hybrid_markers)
+            receipt = {"status": "passed", "pages": pages, "outputs": [str(path) for path in paths]}
+            if hybrid_markers:
+                receipt.update(scope="hybrid-baseline-extraction", review_status="not-run")
+            print(json.dumps(receipt, ensure_ascii=False))
             return 0
         if args.command == "merge":
             result = merge_units(args.units, args.output)
             print(json.dumps(result, ensure_ascii=False))
             return 0
-        text = args.unit.read_text(encoding="utf-8")
-        result = validate_unit_text(text, expected_page=args.expected_page, expected_image=args.expected_image)
+        if args.command in {"validate-hybrid-first-page", "verify-hybrid-first-page-annotation-image"}:
+            if args.command == "validate-hybrid-first-page":
+                source_dir = args.source_document.resolve().parent
+                package_dir = source_dir.parent if source_dir.name == "reader" else source_dir
+            else:
+                package_dir = args.package.resolve()
+            if args.report.resolve().is_relative_to(package_dir):
+                raise PageUnitError("hybrid report must be outside the source package")
+            result = (validate_hybrid_first_page(args.source_document, args.candidate)
+                      if args.command == "validate-hybrid-first-page"
+                      else verify_hybrid_first_page_annotation_image(args.package, args.source, args.candidate))
+            with args.report.open("x", encoding="utf-8") as handle:
+                handle.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+            print(json.dumps(result, ensure_ascii=False))
+            return 0 if result["status"] == "passed" else 1
+        if args.command == "validate-small-batch":
+            result = validate_small_batch(args.units)
+        else:
+            text = args.unit.read_text(encoding="utf-8")
+            result = validate_unit_text(text, expected_page=args.expected_page, expected_image=args.expected_image)
         result["manual_readability"] = "passed" if args.manual_readability_passed else "not-run"
-        if args.manual_readability_passed and result["status"] == "passed":
-            result["status"] = "passed"
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         print(json.dumps(result, ensure_ascii=False))
         return 0 if result["status"] == "passed" and result["manual_readability"] == "passed" else 1
-    except (OSError, PageUnitError, ValueError) as exc:
+    except (OSError, ValueError, ImportError, subprocess.SubprocessError) as exc:
         print(f"page markdown unit failed: {exc}", file=sys.stderr)
         return 2
 

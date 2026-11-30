@@ -1,6 +1,6 @@
 contract: page-markdown-unit
 id: page-markdown-unit
-version: 0.5.0
+version: 0.5.3
 human_reference: contracts/CONTRACTS.md#contract-page-markdown-unit
 lifecycle_status: active
 description: 单页读者层 Markdown 工作单元、图级 Mermaid/PNG 回填、阶段门、确定性合并和派生预览契约。
@@ -49,6 +49,29 @@ inputs:
     source_document: existing-index-md
     selected_pages: explicit-page-selector
     page_image: existing-source-page-image-when-reader_image_action-is-not-omit
+    hybrid_first_page_baseline:
+      cli: split --source-format hybrid-markers --pages 1
+      boundary: literal-production-page-markers
+      output: new-file-with-exact-first-page-bytes
+      review_status: not-run
+  hybrid_first_page_structure:
+    cli: validate-hybrid-first-page --source-document <reader/index.md> --candidate <p001.md> --report <new-report.json>
+    boundary: literal-page-1-marker-and-no-other-pages
+    comparison: [production-link-syntax, unchanged-link-lines, preserved-reader-text-atoms, ordered-source-characters]
+    allowed_layout_changes: [whitespace, atx-heading-prefixes]
+    evidence: [baseline_sha256, candidate_sha256, validation_errors]
+    output_location: outside-source-package
+    scope: hybrid-first-page-structure
+    manual_readability: not-run
+    advances_repair_stage: false
+  hybrid_first_page_annotation_image_evidence:
+    cli: verify-hybrid-first-page-annotation-image --package <hybrid-package> --source <original.pdf> --candidate <isolated-p001.md> --report <new-report.json>
+    applies_to: passed-native-page-1-without-an-image-in-the-original-reader-projection
+    required: [unchanged-reader-page-bytes, exactly-one-appended-local-source-image, source-and-unit-hashes-match-page-route, exact-220-dpi-rgb-match, visible-difference-when-hiding-pdf-annotations]
+    evidence: [source_pdf_sha256, route_sha256, unit_sha256, baseline_sha256, candidate_sha256, image_sha256, visible_rgb_sha256, hidden_rgb_sha256]
+    write_policy: new-evidence-file-outside-formal-package-only
+    manual_readability: not-run
+    advances_repair_stage: false
   repair:
     page_unit: one-page-markdown-file
     allowed_reader_evidence: [selected-page-markdown, selected-page-image]
@@ -118,6 +141,12 @@ page_repair_verification:
   human_review:
     required_before: [small-batch, full-batch]
     evidence: reviews/markdown-content-repair.yaml
+    split_gate_report:
+      passed_fields: {status: passed, manual_readability: passed}
+      page_one: {command: validate, scope: single-page, page: 1}
+      small_batch: {command: validate-small-batch, scope: small-batch-2-5, pages: [2, 3, 4, 5]}
+      manual_flag: --manual-readability-passed
+      manual_flag_requires: actual-human-readability-review-of-all-gate-pages
 rules:
   page_isolation:
     - 修复输入只能包含当前页面单元和当前页面图。

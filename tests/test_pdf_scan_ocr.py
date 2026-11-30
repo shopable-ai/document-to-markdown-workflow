@@ -94,6 +94,29 @@ def test_collect_and_offline_load_preserve_order_repeats_and_punctuation(page, e
     assert scan.load(evidence, **binding) == record
 
 
+def test_cache_write_checks_exact_utf8_size_before_creating_temp_file(page, engine, monkeypatch):
+    image, evidence, binding = page
+    guard = scan.disk_guard
+    floor = guard.MINIMUM_FLOOR_BYTES
+    monkeypatch.setenv(guard.ENV, str(floor))
+    monkeypatch.setattr(guard, "free_bytes_at", lambda _path: floor + 1)
+    monkeypatch.setattr(scan.time, "monotonic", lambda: 1.0)
+    with monkeypatch.context() as blocked:
+        blocked.setattr(scan.tempfile, "NamedTemporaryFile", lambda **_: pytest.fail("cache must stay unwritten"))
+        with pytest.raises(guard.DiskFloorReached) as paused:
+            scan.collect(image, evidence, **binding)
+
+    assert paused.value.details["phase"] == "reader-scan-ocr-cache"
+    assert paused.value.details["page"] == binding["page"]
+    assert set(evidence.parent.iterdir()) == {evidence.with_suffix(".json.lock")}
+
+    monkeypatch.setattr(guard, "free_bytes_at", lambda _path: floor + 100_000)
+    record = scan.collect(image, evidence, **binding)
+    expected = (json.dumps(record, ensure_ascii=False, allow_nan=False, indent=2) + "\n").encode("utf-8")
+    assert evidence.read_bytes() == expected
+    assert paused.value.details["next_write_bytes"] == len(expected)
+
+
 @pytest.mark.parametrize(("arg", "field", "new"), [
     ("source_sha", "source_sha256", "d" * 64), ("page", "page", 2),
     ("asset_sha", "asset_sha256", "d" * 64), ("primary_sha", "primary_sha256", "d" * 64),

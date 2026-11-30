@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from contextlib import suppress
 from dataclasses import dataclass
 import hashlib
 import importlib
@@ -2486,7 +2487,7 @@ def build_native_graph(settings: NativeGraphSettings):
     return builder.compile()
 
 
-@resource_slots.uses_local_pdf_slot("lan-pdf-markdown-graph-native")
+@resource_slots.uses_local_pdf_slot("lan-pdf-markdown-graph-native", managed_bypass=True)
 def run_native_graph(settings: NativeGraphSettings) -> GraphState:
     source = settings.source.expanduser().resolve()
     run_root = settings.run_root.expanduser().resolve()
@@ -2543,7 +2544,6 @@ def run_native_graph(settings: NativeGraphSettings) -> GraphState:
         raise
 
 
-@resource_slots.uses_local_pdf_slot("lan-pdf-markdown-graph-hybrid")
 def run_page_hybrid_graph(
     *,
     source: Path,
@@ -2553,6 +2553,7 @@ def run_page_hybrid_graph(
     timeout_seconds: int,
     dpi: int,
     resume: bool,
+    local_ocr_jobs: int = 1,
 ) -> GraphState:
     """Run the canonical native-first page router in one exact run root."""
 
@@ -2563,6 +2564,10 @@ def run_page_hybrid_graph(
 
     source = source.expanduser().resolve()
     run_root = run_root.expanduser().resolve()
+    experiment = resource_slots.experiment_variant()
+    max_jobs = resource_slots.local_page_capacity() if experiment else 4
+    if not 1 <= local_ocr_jobs <= max_jobs or (experiment in {"B", "C"} and local_ocr_jobs != 1):
+        raise ValueError("invalid local page limit for the selected PDF route")
     facts = _native_pdf_facts(source)
     selected = _native_parse_pages(pages, facts["total_pages"])
     if batch_size != 1:
@@ -2571,6 +2576,29 @@ def run_page_hybrid_graph(
         raise ValueError(f"run root must be new or explicitly resumed: {run_root}")
     run_root.mkdir(parents=True, exist_ok=True)
     started = time.time()
+    wait_record = run_root / resource_slots.HYBRID_LOCAL_WAIT_RECORD
+    active_wait: tuple[str, float] | None = None
+    wait_counts: dict[str, int] = {}
+    wait_seconds: dict[str, float] = {}
+
+    def report_slot(stage: str | None) -> None:
+        nonlocal active_wait
+        if stage is not None or active_wait is not None:
+            now = time.monotonic()
+            if active_wait is not None:
+                previous_stage, since = active_wait
+                wait_counts[previous_stage] = wait_counts.get(previous_stage, 0) + 1
+                wait_seconds[previous_stage] = wait_seconds.get(previous_stage, 0.0) + now - since
+            active_wait = (stage, now) if stage is not None else None
+        with suppress(OSError):  # Optional status evidence must not block conversion.
+            if stage is None:
+                wait_record.unlink(missing_ok=True)
+            else:
+                _native_write_json(wait_record, {
+                    "pid": os.getpid(), "source": str(source), "source_sha256": facts["sha256"],
+                    "stage": stage,
+                })
+
     with task_guard.acquire_task_lock(
         source=source,
         source_sha256=facts["sha256"],
@@ -2578,18 +2606,35 @@ def run_page_hybrid_graph(
         pages=pages,
         entrypoint="lan_pdf_markdown_graph.py:page-hybrid",
     ):
-        _code, result = hybrid_batch.run_page_batches(
-            source=source,
-            output_root=run_root.parent,
-            pages=pages,
-            batch_size=1,
-            timeout=timeout_seconds,
-            context_mode="independent",
-            context_window=1,
-            resume_package=run_root,
-            hybrid=True,
-            visual_dpi=dpi,
-        )
+        try:
+            hybrid_batch.bind_experimental_package(run_root, facts["sha256"], selected, dpi, experiment)
+            resource_slots.managed_note(
+                "book-plan", selected_pages=selected, total_pages=facts["total_pages"],
+                resume=resume, local_ocr_jobs=local_ocr_jobs,
+            )
+            replay = hybrid_batch.replay_committed_hybrid(
+                run_root, source, facts["sha256"], selected, replay_jobs=local_ocr_jobs,
+            ) if resume else None
+            if replay is not None:
+                _code, result = replay
+            else:
+                _code, result = hybrid_batch.run_page_batches(
+                    source=source,
+                    output_root=run_root.parent,
+                    pages=pages,
+                    batch_size=1,
+                    timeout=timeout_seconds,
+                    context_mode="independent",
+                    context_window=1,
+                    resume_package=run_root,
+                    hybrid=True,
+                    visual_dpi=dpi,
+                    local_ocr_jobs=local_ocr_jobs,
+                    hybrid_slot_progress=report_slot,
+                    precompile_apple_vision=True,
+                )
+        finally:
+            report_slot(None)
     summary = result.get("summary") if isinstance(result.get("summary"), dict) else {}
     completion = (
         summary.get("page_completion")
@@ -2615,6 +2660,10 @@ def run_page_hybrid_graph(
         "current_phase": "reader-visual-projection" if reader else "page-hybrid-validation",
         "completed_pages": completed_pages,
         "failed_pages": failed_pages,
+        "local_pdf_slot_wait_totals": {
+            stage: {"waits": count, "seconds": round(wait_seconds[stage], 3)}
+            for stage, count in wait_counts.items()
+        },
         "file_paths": {
             "page_units": str(run_root / "page-units"),
             "page_routes": str(run_root / "evidence" / "page-routes"),
@@ -2659,6 +2708,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="显式整页视觉路线；默认路线是页面级 native-first 混合处理",
     )
     parser.add_argument("--batch-size", type=int, default=1)
+    parser.add_argument(
+        "--local-ocr-jobs", type=int, choices=range(1, 6) if resource_slots.experiment_variant() else range(1, 5),
+        help="page-hybrid only: at most this many local page workers per book (default 1)",
+    )
     parser.add_argument(
         "--smoke-pages",
         help="记录已动态验证的试运行页面；必须包含在 --pages 范围内",
@@ -2712,6 +2765,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.local_ocr_jobs is not None and (args.no_model or args.visual_only or args.smoke or args.thinking_tools_smoke):
+        parser.error("--local-ocr-jobs requires the page-hybrid route")
     try:
         if args.no_model:
             if args.visual_only:
@@ -2769,6 +2824,7 @@ def main(argv: list[str] | None = None) -> int:
                     timeout_seconds=args.timeout_seconds,
                     dpi=args.dpi,
                     resume=args.resume,
+                    local_ocr_jobs=args.local_ocr_jobs or 1,
                 )
     except disk_guard.DiskFloorReached as exc:
         print(json.dumps({"status": "paused", "reason": disk_guard.PAUSE_REASON,

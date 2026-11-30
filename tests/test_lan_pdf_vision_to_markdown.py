@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from subprocess import CompletedProcess
 
 from PIL import Image, ImageDraw
+import pytest
 
 from adapters import lan_markdown_heading_repair as repair
 from adapters import lan_pdf_vision_to_markdown as vision
@@ -185,6 +187,21 @@ def test_merge_document_rewrites_page_unit_image_paths_for_p024_then_p028(tmp_pa
     assert "../assets/page-028.png" not in merged
     assert (run_root / "assets/page-024.png").is_file()
     assert (run_root / "assets/page-028.png").is_file()
+
+
+def test_large_page_numbers_are_discovered_merged_and_counted(tmp_path: Path):
+    for page in (1000, 999):
+        write_page(tmp_path, page, page_text(page, "标题", "正文"))
+        write_page_result(tmp_path, page, "omit")
+
+    result = vision.merge_document(run_root=tmp_path)
+    assert result["pages"] == [999, 1000]
+    summary = vision._summary(
+        source=tmp_path / "source.pdf", source_sha256="source-sha256",
+        run_root=tmp_path, total_pages=1000, status="passed",
+    )
+    assert summary["passed_pages"] == 2
+    assert summary["images"]["count"] == 2
 
 
 def test_merge_document_does_not_backfill_explicit_omit_page_image(tmp_path: Path):
@@ -532,3 +549,71 @@ def test_run_visual_conversion_continues_after_a_page_failure(tmp_path: Path, mo
     assert calls == [1, 1, 1, 2]
     assert result["failed_pages"] == [1]
     assert result["completed_pages"] == [2]
+
+
+def test_poppler_render_pauses_before_publish_and_reuses_existing_asset(tmp_path: Path, monkeypatch):
+    target = tmp_path / "assets" / "page-007.png"
+    source = tmp_path / "fixture.pdf"
+    renders = []
+    guard = vision.disk_guard
+    floor = guard.MINIMUM_FLOOR_BYTES
+    monkeypatch.setenv(guard.ENV, str(floor))
+    monkeypatch.setattr(vision.shutil, "which", lambda _tool: "pdftoppm")
+
+    def render(command, **_kwargs):
+        staged = Path(command[-1]).with_suffix(".png")
+        Image.new("RGB", (4, 6), "white").save(staged)
+        renders.append(staged.read_bytes())
+        return CompletedProcess(command, 0, stdout="", stderr="")
+
+    def available(_path):
+        return floor if any(target.parent.glob("render-*/page-007.png")) else floor + 100_000
+
+    monkeypatch.setattr(vision.subprocess, "run", render)
+    monkeypatch.setattr(guard, "free_bytes_at", available)
+    with pytest.raises(guard.DiskFloorReached) as paused:
+        vision.render_or_reuse_page(source, 7, 220, target)
+
+    assert paused.value.details["page"] == 7
+    assert paused.value.details["phase"] == "primary-render"
+    assert paused.value.details["next_write_bytes"] == 0  # staged bytes already consumed disk space
+    assert not target.exists() and list(target.parent.iterdir()) == []
+    assert len(renders) == 1
+
+    monkeypatch.setattr(guard, "free_bytes_at", lambda _path: floor + 100_000)
+    result = vision.render_or_reuse_page(source, 7, 220, target)
+    assert not result["reused"] and target.read_bytes() == renders[0] == renders[1]
+    monkeypatch.setattr(guard, "free_bytes_at", lambda _path: pytest.fail("a reused PNG does not write"))
+    assert vision.render_or_reuse_page(source, 7, 220, target)["reused"]
+
+
+def test_cli_disk_pause_reports_exit_75_without_page_failure_or_retry(tmp_path: Path, monkeypatch, capsys):
+    source = tmp_path / "fixture.pdf"
+    source.write_bytes(b"pdf fixture")
+    run_root = tmp_path / "run"
+    guard = vision.disk_guard
+    floor = guard.MINIMUM_FLOOR_BYTES
+    checks = []
+
+    def available(path):
+        checks.append(path)
+        return floor
+
+    monkeypatch.setenv(vision.resource_slots.SLOT_ROOT_ENV, str(tmp_path / "slots"))
+    monkeypatch.setenv(guard.ENV, str(floor))
+    monkeypatch.setattr(guard, "free_bytes_at", available)
+    monkeypatch.setattr(vision, "get_pdf_page_count", lambda _source: 2)
+    monkeypatch.setattr(vision.shutil, "which", lambda _tool: "pdftoppm")
+    monkeypatch.setattr(vision.subprocess, "run", lambda *_a, **_k: pytest.fail("no rendering below floor"))
+
+    assert vision.main(["convert", "--source", str(source), "--run-root", str(run_root), "--pages", "all"]) == 75
+
+    stdout, stderr = capsys.readouterr()
+    assert "RUN_START" in stderr and "PAGE_RETRY" not in stderr and "PAGE_FAILED" not in stderr
+    assert json.loads(stdout) == {
+        "status": "paused", "reason": guard.PAUSE_REASON,
+        "disk_pause": {"free_bytes": floor, "floor_bytes": floor, "phase": "primary-render",
+                       "page": 1, "next_write_bytes": 0},
+    }
+    assert checks == [vision.page_paths(run_root, 1)["asset"]]
+    assert all(not vision.page_paths(run_root, page)["result"].exists() for page in (1, 2))

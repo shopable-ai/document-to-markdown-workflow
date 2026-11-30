@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 import csv
 from dataclasses import asdict, dataclass, replace
@@ -15,11 +17,14 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
-from typing import Any, Iterator
+import time
+from typing import Any, Callable, Iterable, Iterator
 import unicodedata
+import uuid
 from urllib.parse import unquote, urlparse
 
 try:
@@ -46,6 +51,7 @@ FINAL_STAGE = "heading-audit-repair-validation"
 FINAL_VALIDATION_REPORT = Path("reports/validation-result.json")
 DISK_HEADROOM_REASON = disk_guard.PAUSE_REASON
 RESIDUAL_PROCESSES_REASON = "residual-conversion-processes"
+EXPERIMENT_CANCELLED = "experiment-cancelled"
 PAUSED_EXIT_CODE = disk_guard.PAUSE_EXIT
 CONVERSION_PROCESS_NAMES = (
     "lan_pdf_markdown_batch.py",
@@ -75,6 +81,16 @@ def _graph_route_arguments(route: str | None) -> list[str]:
         # explicit full-document --visual-only mode is not implied here.
         return []
     raise ValueError(f"unsupported document route: {selected}")
+
+
+def _validate_local_ocr_jobs(jobs: int | None, routes: Iterable[str | None]) -> None:
+    if jobs is None:
+        return
+    capacity = resource_slots.local_page_capacity()
+    if type(jobs) is not int or not 1 <= jobs <= capacity:
+        raise ValueError(f"--local-ocr-jobs must be an integer from 1 to {capacity}")
+    if any(route != "hybrid" for route in routes):
+        raise ValueError("--local-ocr-jobs requires the hybrid route for all sources")
 
 
 @dataclass(frozen=True)
@@ -960,6 +976,7 @@ def _inspect_final_completion(
     requested_pages: str,
     replay_native: bool = False,
     replay_hybrid: bool = False,
+    replay_jobs: int = 1,
 ) -> dict[str, Any]:
     run_root = run_root.expanduser().resolve()
     index_path = run_root / "index.md"
@@ -1102,6 +1119,7 @@ def _inspect_final_completion(
         isinstance(checks, dict) and bool(checks) and all(value is True for value in checks.values())
     )
     hybrid_checks_pass = True
+    blank_proof_present = False
     if hybrid_contract:
         hybrid_checks_pass = (
             bool(validation)
@@ -1122,8 +1140,10 @@ def _inspect_final_completion(
         )
         if reader_expected:
             reader = _read_json(run_root / hybrid_validator.READER_VALIDATION) or {}
+            blank_proof_present = hybrid_validator.path_present(run_root / hybrid_validator.READER_BLANK_PROOF)
             hybrid_checks_pass = (
-                hybrid_checks_pass and reader.get("status") == "passed" and reader.get("bytes_verified") is True
+                hybrid_checks_pass and reader.get("bytes_verified") is True
+                and reader.get("status") == ("needs-review" if blank_proof_present else "passed")
             )
     completed_stages = progress.get("completed_stages") if progress else None
     if hybrid_contract:
@@ -1165,11 +1185,13 @@ def _inspect_final_completion(
             full_coverage if hybrid_contract or requested_pages.strip().lower() == "all" else True,
         ]
     )
-    if accepted and hybrid_contract and replay_hybrid:
+    if accepted and hybrid_contract and (replay_hybrid or blank_proof_present):
         # The saved verdict can outlive page units, route evidence, or a
         # reader projection. Only reusing a package needs this live replay.
         try:
-            replay = hybrid_validator.validate_package(run_root, Path(source_path)) if source_path else {}
+            replay = hybrid_validator.validate_package(
+                run_root, Path(source_path), replay_jobs=replay_jobs,
+            ) if source_path else {}
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
             replay = {}
         accepted = (
@@ -1216,7 +1238,7 @@ def _inspect_final_completion(
 
 
 def _reusable_completion(
-    item: dict[str, Any], *, requested_pages: str, replay_hybrid: bool = True
+    item: dict[str, Any], *, requested_pages: str, replay_hybrid: bool = True, replay_jobs: int = 1,
 ) -> dict[str, Any] | None:
     run_root = Path(item["run_root"])
     if not ((run_root / "index.md").is_file() and (run_root / FINAL_VALIDATION_REPORT).is_file()):
@@ -1228,6 +1250,7 @@ def _reusable_completion(
         requested_pages=requested_pages,
         replay_native=True,
         replay_hybrid=replay_hybrid,
+        replay_jobs=replay_jobs,
     )
     return completion if completion["accepted"] else None
 
@@ -1268,7 +1291,9 @@ def _summarise_results(
     terminal = passed + failed + needs_review
     pending = max(0, planned_total - terminal)
     status = "passed"
-    if halt_reason == DISK_HEADROOM_REASON:
+    if halt_reason == EXPERIMENT_CANCELLED:
+        status = "cancelled"
+    elif halt_reason == DISK_HEADROOM_REASON:
         status = "paused"
     elif halt_reason:
         status = "failed"
@@ -1503,6 +1528,43 @@ def _residual_halt_evidence(entry: SourceEntry, run_root: Path, item: dict[str, 
     }
 
 
+def _drain_experiment_group(proc: subprocess.Popen) -> bool:
+    """Reap the graph and verify its process group is gone, even if it exited first."""
+    for sig, grace in ((signal.SIGTERM, 1.0), (signal.SIGKILL, 3.0)):
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            proc.wait()
+            return True
+        until = time.monotonic() + grace
+        while time.monotonic() < until:
+            proc.poll()
+            try:
+                os.killpg(proc.pid, 0)
+            except ProcessLookupError:
+                proc.wait()
+                return True
+            time.sleep(0.05)
+    return False
+
+
+def _run_experiment_graph(command, *, cancelled, **kwargs) -> tuple[int | None, bool]:
+    if cancelled():
+        return None, True
+    proc = subprocess.Popen(command, start_new_session=True, **kwargs)
+    try:
+        while not cancelled():
+            try:
+                proc.wait(timeout=0.1)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+    finally:
+        # A graph that has exited can still have descendants in its group.
+        cleared = _drain_experiment_group(proc)
+    return proc.returncode, cleared
+
+
 def invoke_single_conversion(
     entry: SourceEntry,
     *,
@@ -1513,7 +1575,14 @@ def invoke_single_conversion(
     timeout_seconds: int,
     resume: bool,
     disk_floor_bytes: int | None = None,
+    local_ocr_jobs: int | None = None,
+    managed_attempt: str | None = None,
+    disk_pause_path: Path | None = None,
+    managed_page_jobs: int = 1,
+    timing_batch_root: Path | None = None,
+    experiment_cancelled: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
+    _validate_local_ocr_jobs(local_ocr_jobs, (entry.route,))
     command = [
         sys.executable,
         str(GRAPH_ADAPTER),
@@ -1531,6 +1600,8 @@ def invoke_single_conversion(
         str(timeout_seconds),
     ]
     command.extend(_graph_route_arguments(entry.route))
+    if local_ocr_jobs is not None:
+        command.extend(["--local-ocr-jobs", str(local_ocr_jobs)])
     if resume:
         command.append("--resume")
     started_at = now_iso()
@@ -1542,22 +1613,43 @@ def invoke_single_conversion(
     invocation_id = f"{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}-{os.getpid()}"
     stdout_log = log_root / f"{invocation_id}.stdout.log"
     stderr_log = log_root / f"{invocation_id}.stderr.log"
+    env = os.environ.copy()
+    experiment_fds = resource_slots.experiment_pass_fds()
+    if experiment_fds and (managed_attempt is None or experiment_cancelled is None):
+        raise resource_slots.ExperimentAdmissionError("experiment graph requires a managed attempt and supervisor")
+    if managed_attempt is not None:
+        env[resource_slots.MANAGED_ATTEMPT_ENV] = managed_attempt
+        env[resource_slots.MANAGED_PACKAGE_ENV] = str(run_root)
+        env[resource_slots.MANAGED_PAGE_JOBS_ENV] = str(managed_page_jobs)
+    if disk_floor_bytes is not None:
+        env[disk_guard.ENV] = str(disk_floor_bytes)
+        if disk_pause_path is not None:
+            env[disk_guard.COLLECTION_PAUSE_ENV] = str(disk_pause_path)
     try:
         with stdout_log.open("w", encoding="utf-8") as stdout_handle, stderr_log.open(
             "w", encoding="utf-8"
         ) as stderr_handle:
-            proc = subprocess.run(
-                command,
-                cwd=ROOT,
-                stdout=stdout_handle,
-                stderr=stderr_handle,
-                text=True,
-                **({"env": {**os.environ, disk_guard.ENV: str(disk_floor_bytes)}}
-                   if disk_floor_bytes is not None else {}),
-            )
+            io = dict(cwd=ROOT, stdout=stdout_handle, stderr=stderr_handle, text=True)
+            if experiment_fds:
+                returncode, cleared = _run_experiment_graph(
+                    command, cancelled=experiment_cancelled, env=env, pass_fds=experiment_fds, **io,
+                )
+                if not cleared or experiment_cancelled():
+                    return {
+                        "status": "interrupted" if cleared else "failed", "accepted": False,
+                        "execution": "cancelled" if cleared else "failed-invocation",
+                        "halt_reason": EXPERIMENT_CANCELLED if cleared else RESIDUAL_PROCESSES_REASON,
+                        "error": None if cleared else "experiment graph process group did not clear",
+                        "returncode": returncode, "started_at": started_at, "finished_at": now_iso(),
+                        "stdout_log": str(stdout_log), "stderr_log": str(stderr_log),
+                    }
+            else:
+                proc = subprocess.run(command, **io, **(
+                    {"env": env} if managed_attempt is not None or disk_floor_bytes is not None else {}
+                ))
+                returncode = proc.returncode
         stdout = _read_log_tail(stdout_log)
         stderr = _read_log_tail(stderr_log)
-        returncode = proc.returncode
         error = None
     except OSError as exc:
         stdout = _read_log_tail(stdout_log)
@@ -1582,13 +1674,23 @@ def invoke_single_conversion(
     validation_report = run_root / FINAL_VALIDATION_REPORT
     summary_status = _read_status(summary_path)
     validation_status = _read_status(validation_report)
-    completion = _inspect_final_completion(
-        run_root,
-        source_path=str(entry.source),
-        source_sha256=entry.source_sha256 or sha256(entry.source),
-        requested_pages=pages,
-        replay_native=True,
-    )
+    acceptance_started_at = now_iso()
+    acceptance_started = time.monotonic()
+    try:
+        completion = _inspect_final_completion(
+            run_root,
+            source_path=str(entry.source),
+            source_sha256=entry.source_sha256 or sha256(entry.source),
+            requested_pages=pages,
+            replay_native=True,
+            replay_jobs=local_ocr_jobs or 1,
+        )
+    finally:
+        if managed_attempt is not None and timing_batch_root is not None:
+            resource_slots.collection_timing_note(
+                timing_batch_root, "batch-acceptance-check", str(entry.source), managed_attempt,
+                started_at=acceptance_started_at, elapsed_seconds=time.monotonic() - acceptance_started,
+            )
     status = "passed" if returncode == 0 and completion["accepted"] else "failed"
     child_status = None
     if child and child.get("final_status") in STATUS_VALUES:
@@ -1664,8 +1766,19 @@ def run_batch(
     config: dict[str, Any],
     executor: Any = None,
     inherited_fd: int | None = None,
+    experiment_cancelled: Callable[[], bool] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     batch_root = batch_root.expanduser().resolve()
+    experiment_root = resource_slots.experiment_batch_root()
+    if experiment_cancelled is not None and experiment_root is None:
+        raise resource_slots.ExperimentAdmissionError("experiment cancellation requires the offline lease")
+    if experiment_root is not None and (
+        batch_root != experiment_root or inherited_fd is not None
+        or config.get("pages") != "all"
+        or any(entry.route != "hybrid" for entry in entries)
+    ):
+        raise resource_slots.ExperimentAdmissionError("offline experiments require their own managed all-page hybrid arm")
+    _validate_local_ocr_jobs(config.get("local_ocr_jobs"), (entry.route for entry in entries))
     _preflight_entries(entries)
     effective_config = _validate_batch_config(config)
     with acquire_collection_lock(
@@ -1680,6 +1793,8 @@ def run_batch(
             origin=origin,
             config=effective_config,
             executor=executor,
+            managed=inherited_fd is not None or experiment_root is not None,
+            experiment_cancelled=experiment_cancelled,
         )
 
 
@@ -1690,6 +1805,8 @@ def _run_batch_unlocked(
     origin: dict[str, Any],
     config: dict[str, Any],
     executor: Any,
+    managed: bool = False,
+    experiment_cancelled: Callable[[], bool] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     batch_root = batch_root.expanduser().resolve()
     batch_root.mkdir(parents=True, exist_ok=True)
@@ -1718,15 +1835,24 @@ def _run_batch_unlocked(
     run_roots = _registered_run_roots(batch_root, entries, layout, manifest, result_by_source)
     min_free_bytes = config["min_free_bytes"]
     disk_floor_bytes = config.get("disk_floor_bytes")
+    local_ocr_jobs = config.get("local_ocr_jobs")
     if disk_floor_bytes is not None and any(entry.route not in {"hybrid", "vision-only"} for entry in entries):
         raise ValueError("--disk-floor-bytes requires the page-hybrid graph for all sources")
     bases: dict[str, dict[str, Any]] = {}
     results: dict[str, dict[str, Any]] = {}
+    previous_rows: dict[str, dict[str, Any]] = {}
+    unchecked = deque()
+    ready = deque()
+    ready_clocks: dict[str, tuple[str, float]] = {}
+    needs_conversion = reused = 0
+    startup = {
+        "started_at": now_iso(), "finished_at": None,
+        "active_source": None, "active_started_at": None,
+    } if managed else None
     halt_reason = None
     disk_pause = None
-    # Reconcile the entire queue before replacing any checkpoint. A killed
-    # resume must not erase later rows, and final package evidence can have
-    # reached disk before its result row did.
+    # Probe every prior possible writer before dispatch; a residual anywhere
+    # in the collection blocks new conversions, even in unrelated packages.
     for index, entry in enumerate(entries, 1):
         source = str(entry.source)
         previous = result_by_source.get(source)
@@ -1754,31 +1880,95 @@ def _run_batch_unlocked(
             residual = _residual_halt_evidence(entry, Path(base["run_root"]), previous)
             if residual is not None:
                 halt_reason = RESIDUAL_PROCESSES_REASON
+                needs_conversion += 1
                 results[source] = {**previous, **base, **residual, "execution": "blocked-residual"}
                 continue
             previous = dict(previous)
             previous.pop("queue_halted", None)
             previous.pop("halt_reason", None)
             previous["residual_cleared_at"] = now_iso()
-        completion = _reusable_completion(base, requested_pages=pages)
+        if previous is not None:
+            previous_rows[source] = previous
+        unchecked.append(entry)
+
+    def record_recheck(entry: SourceEntry, completion: dict[str, Any] | None) -> None:
+        nonlocal needs_conversion, reused
+        source = str(entry.source)
+        base, previous = bases[source], previous_rows.pop(source, None)
         if completion is not None:
-            item = {
+            reused += 1
+            results[source] = {
                 **(previous or {}), **base, **completion,
                 "status": "passed", "execution": "skipped-existing",
                 "resume_used": bool((previous or {}).get("resume_used")),
                 "error": None,
             }
-            results[source] = item
-        elif previous is not None:
+            return
+        needs_conversion += 1
+        ready.append(entry)
+        if managed:
+            ready_clocks[source] = now_iso(), time.monotonic()
+        if previous is not None:
             item = {**previous, **base}
             if item.get("status") in {"running", "passed"}:
                 status = "interrupted" if item["status"] == "running" else "pending"
                 item.update(status=status, execution=status, accepted=False)
             results[source] = item
 
+    if managed:
+        # Both files and a passed final verdict are mandatory in the strict
+        # inspection. Their absence proves only that the source cannot be
+        # skipped. A previous result row (or no row) proves neither outcome.
+        candidates = deque()
+        for entry in unchecked:
+            root = Path(bases[str(entry.source)]["run_root"])
+            if (root / "index.md").is_file() and _read_status(root / FINAL_VALIDATION_REPORT) == "passed":
+                candidates.append(entry)
+            else:
+                record_recheck(entry, None)
+        unchecked = candidates
+    else:
+        for entry in unchecked:
+            record_recheck(entry, _reusable_completion(
+                bases[str(entry.source)], requested_pages=pages, replay_jobs=local_ocr_jobs or 1,
+            ))
+        unchecked.clear()
+
+    page_limit = resource_slots.local_page_capacity() if managed else 1
+    file_limit = 0
+    page_jobs = 1
+    concurrency = None
+    disk_pause_path = None
+    if managed and disk_floor_bytes is not None:
+        disk_pause_path = batch_root / ".collection-attempts" / f"{uuid.uuid4().hex}.disk-pause.json"
+    scheduled: dict[str, dict[str, str]] = {}
+    registry_updated_at = None
+
+    def select_mode() -> None:
+        nonlocal file_limit, page_jobs, concurrency, config
+        if startup is not None and startup["finished_at"] is None:
+            if needs_conversion < 2:
+                return  # Only the complete replay can establish single-book mode.
+            remaining = None
+            file_limit, page_jobs = page_limit, 1
+        else:
+            remaining = needs_conversion
+            file_limit = min(remaining, page_limit)
+            page_jobs = (local_ocr_jobs or page_limit) if remaining == 1 else 1
+        if managed:
+            concurrency = {
+                "mode": "none" if remaining == 0 else "single-book-pages" if remaining == 1 else "multi-book",
+                "file_limit": file_limit,
+                "pages_per_file_limit": page_jobs if file_limit else 0,
+                "local_page_limit": page_limit,
+                "remaining_at_start": remaining,
+            }
+            config = {**config, "book_concurrency": file_limit, "concurrency": concurrency}
+
     def checkpoint(
-        *, active_source: str | None = None, halt_reason: str | None = None
-    ) -> tuple[tuple[Path, Path, Path], dict[str, Any]]:
+        *, active_source: str | None = None, durable: bool = True,
+    ) -> dict[str, Any]:
+        nonlocal registry_updated_at
         rows = [results[source] for source in bases if source in results]
         summary = _summarise_results(rows, planned_total=len(entries), halt_reason=halt_reason)
         progress = {
@@ -1794,62 +1984,39 @@ def _run_batch_unlocked(
                 for item in rows
             ),
             "halt_reason": halt_reason,
+            **({"concurrency": concurrency, "scheduled_sources": list(scheduled.values())} if managed else {}),
             **({"disk_floor_bytes": disk_floor_bytes} if disk_floor_bytes is not None else {}),
             **({"disk_pause": disk_pause} if halt_reason == DISK_HEADROOM_REASON and disk_pause else {}),
         }
-        paths = persist_batch_state(
-            batch_root=batch_root,
-            batch_id=batch_id,
-            created_at=created_at,
-            package_layout=layout,
-            run_roots=run_roots,
-            entries=entries,
-            origin=origin,
-            config=config,
-            results=rows,
-            progress=progress,
-        )
-        return paths, progress
+        if startup is not None:
+            remaining = len(unchecked) + int(startup["active_source"] is not None)
+            progress["startup_revalidation"] = {
+                **startup, "total": len(entries), "checked": len(entries) - remaining,
+                "remaining": remaining, "reused": reused, "needs_conversion": needs_conversion,
+            }
+        if durable:
+            # Preserve unchecked rows as recovery evidence if this activation
+            # is killed. They do not contribute to its progress or pass count.
+            persist_batch_state(
+                batch_root=batch_root, batch_id=batch_id, created_at=created_at,
+                package_layout=layout, run_roots=run_roots, entries=entries, origin=origin,
+                config=config, results=[(results if source in results else previous_rows)[source]
+                                        for source in bases if source in results or source in previous_rows],
+                progress=progress,
+            )
+            registry_updated_at = progress["updated_at"]
+        else:
+            # A read-only replay does not change package bindings or dispatch.
+            progress["registry_updated_at"] = registry_updated_at
+            _write_json_atomic(batch_root / "progress-current.json", progress)
+        return progress
 
     invoke = invoke_single_conversion if executor is None else executor
-    for index, entry in enumerate(entries, 1):
-        if halt_reason is not None:
-            break
-        source = str(entry.source)
-        base = bases[source]
-        if results.get(source, {}).get("status") == "passed":
-            print(
-                f"BATCH_SKIP index={index}/{len(entries)} source={entry.source}",
-                file=sys.stderr,
-                flush=True,
-            )
-            continue
-        run_root = Path(base["run_root"])
-        if min_free_bytes:
-            free = _free_bytes_for_run_root(run_root)
-            if free < min_free_bytes or (disk_floor_bytes is not None and free == min_free_bytes):
-                halt_reason = DISK_HEADROOM_REASON
-                if disk_floor_bytes is not None:
-                    disk_pause = {"free_bytes": free, "floor_bytes": disk_floor_bytes,
-                                  "phase": "before-book", "page": None, "next_write_bytes": 0}
-                break
-        resume = run_root.exists() and any(run_root.iterdir())
-        print(
-            f"BATCH_RUN index={index}/{len(entries)} resume={str(resume).lower()} source={entry.source}",
-            file=sys.stderr,
-            flush=True,
-        )
-        running_item = {
-            **base,
-            "status": "running",
-            "execution": "running",
-            "resume_used": resume,
-            "final_stage": "invocation",
-            "completion_kind": "incomplete",
-            "started_at": now_iso(),
-        }
-        results[source] = running_item
-        checkpoint(active_source=source)
+
+    def convert(entry: SourceEntry, run_root: Path, resume: bool, running_item: dict[str, Any],
+                dispatched: float):
+        base = bases[str(entry.source)]
+        effective_jobs = (page_jobs if entry.route == "hybrid" else None) if managed else local_ocr_jobs
         try:
             item = invoke(
                 replace(entry, source_sha256=base["source_sha256"]) if executor is None else entry,
@@ -1861,6 +2028,13 @@ def _run_batch_unlocked(
                 resume=resume,
                 **({"disk_floor_bytes": disk_floor_bytes}
                    if executor is None and disk_floor_bytes is not None else {}),
+                **({"local_ocr_jobs": effective_jobs} if effective_jobs is not None else {}),
+                **({"managed_attempt": running_item["attempt"], "disk_pause_path": disk_pause_path,
+                    "timing_batch_root": batch_root,
+                    "managed_page_jobs": page_jobs}
+                   if managed and executor is None else {}),
+                **({"experiment_cancelled": experiment_cancelled}
+                   if executor is None and experiment_cancelled is not None else {}),
             )
             # The production invocation already inspected this exact package.
             # An injected executor's status alone is not independent evidence.
@@ -1883,24 +2057,136 @@ def _run_batch_unlocked(
                 "finished_at": now_iso(),
             }
         residual = _residual_halt_evidence(entry, run_root, item)
-        results[source] = {**item, **base, **(residual or {})}
-        if residual is not None:
-            halt_reason = RESIDUAL_PROCESSES_REASON
-            break
-        if (disk_floor_bytes is not None and item.get("execution") == "paused-for-disk"
-                and item.get("returncode") == PAUSED_EXIT_CODE):
-            disk_pause = item["disk_pause"]
-            halt_reason = DISK_HEADROOM_REASON
-            break
+        if managed:
+            resource_slots.collection_timing_note(
+                batch_root, "book-finished", str(entry.source), running_item["attempt"],
+                started_at=running_item["started_at"], elapsed_seconds=time.monotonic() - dispatched,
+                status=item.get("status"), execution=item.get("execution"),
+                accepted=(item.get("accepted") is True and item.get("full_pdf_coverage") is True
+                          and item.get("status") == "passed" and not residual),
+            )
+        return {**item, **base, **(residual or {}),
+                **({"attempt": running_item["attempt"]} if managed else {})}
+
+    # Only the supervisor publishes checkpoints. A source is queued for
+    # conversion only after its own read-only check has finished.
+    if startup is not None and not unchecked:
+        startup["finished_at"] = now_iso()
+    select_mode()
+    if managed:
         checkpoint()
-    (manifest_path, results_path, mapping_path), progress = checkpoint(halt_reason=halt_reason)
+    replay = None
+    with (
+        ThreadPoolExecutor(max_workers=page_limit, thread_name_prefix="pdf-book") as pool,
+        ThreadPoolExecutor(max_workers=1, thread_name_prefix="pdf-revalidate") as replays,
+    ):
+        inflight = {}
+        while inflight or replay is not None or (halt_reason is None and (ready or unchecked)):
+            if experiment_cancelled is not None and experiment_cancelled():
+                if halt_reason != RESIDUAL_PROCESSES_REASON:
+                    halt_reason = EXPERIMENT_CANCELLED
+            # Reap ready outcomes before dispatch, including pauses and residuals.
+            done = [future for future in inflight if future.done()]
+            for future in done:
+                source = inflight.pop(future)
+                scheduled.pop(source, None)
+                item = results[source] = future.result()
+                if item.get("halt_reason") == RESIDUAL_PROCESSES_REASON:
+                    halt_reason = RESIDUAL_PROCESSES_REASON
+                elif item.get("execution") == "paused-for-disk" and item.get("returncode") == PAUSED_EXIT_CODE:
+                    disk_pause = disk_pause or item["disk_pause"]
+                    halt_reason = halt_reason or DISK_HEADROOM_REASON
+            if done:
+                checkpoint()
+            replay_changed = False
+            if replay is not None and replay.done():
+                completion = replay.result()
+                replay_elapsed = time.monotonic() - replay_started
+                resource_slots.collection_timing_note(
+                    batch_root, "startup-revalidation", str(replay_entry.source), replay_attempt,
+                    started_at=startup["active_started_at"], elapsed_seconds=replay_elapsed,
+                    reused=completion is not None,
+                )
+                record_recheck(replay_entry, completion)
+                print(f"BATCH_REVALIDATE_FINISH at={now_iso()} seconds={replay_elapsed:.3f} "
+                      f"reused={str(completion is not None).lower()} source={replay_entry.source}",
+                      file=sys.stderr, flush=True)
+                replay = None
+                startup.update(active_source=None, active_started_at=None)
+                if not unchecked:
+                    startup["finished_at"] = now_iso()
+                select_mode()
+                replay_changed = True
+            if ready and halt_reason is None and len(inflight) < file_limit:
+                entry = ready[0]
+                source = str(entry.source)
+                base = bases[source]
+                run_root = Path(base["run_root"])
+                paused = _read_json(disk_pause_path) if disk_pause_path is not None else None
+                if paused is not None:
+                    disk_pause, halt_reason = paused, DISK_HEADROOM_REASON
+                    continue
+                if min_free_bytes:
+                    free = _free_bytes_for_run_root(run_root)
+                    if free < min_free_bytes or (disk_floor_bytes is not None and free == min_free_bytes):
+                        halt_reason = DISK_HEADROOM_REASON
+                        if disk_floor_bytes is not None:
+                            disk_pause = {"free_bytes": free, "floor_bytes": disk_floor_bytes,
+                                          "phase": "before-book", "page": None, "next_write_bytes": 0}
+                            if disk_pause_path is not None:
+                                disk_guard.publish_collection_pause(disk_pause_path, disk_pause)
+                        continue
+                resume = run_root.exists() and any(run_root.iterdir())
+                print(f"BATCH_RUN index={base['index']}/{len(entries)} resume={str(resume).lower()} source={source}",
+                      file=sys.stderr, flush=True)
+                running = {
+                    **base, "status": "running", "execution": "running", "resume_used": resume,
+                    "final_stage": "invocation", "completion_kind": "incomplete", "started_at": now_iso(),
+                }
+                dispatched = time.monotonic()
+                if managed:
+                    running["attempt"] = uuid.uuid4().hex
+                    ready_at, ready_clock = ready_clocks.pop(source)
+                    resource_slots.collection_timing_note(
+                        batch_root, "book-dispatched", source, running["attempt"],
+                        ready_at=ready_at, started_at=running["started_at"],
+                        queue_seconds=dispatched - ready_clock, resume=resume,
+                    )
+                    scheduled[source] = {
+                        "source_path": source, "run_root": str(run_root),
+                        "attempt": running["attempt"], "started_at": running["started_at"],
+                    }
+                results[source] = running
+                checkpoint(active_source=None if managed else source)
+                inflight[pool.submit(convert, entry, run_root, resume, running, dispatched)] = source
+                ready.popleft()
+                continue  # Give already-proven work the first available slots.
+            if replay is None and unchecked and halt_reason is None:
+                replay_entry = unchecked.popleft()
+                source = str(replay_entry.source)
+                startup.update(active_source=source, active_started_at=now_iso())
+                checkpoint(durable=False)
+                replay_started = time.monotonic()
+                replay_attempt = uuid.uuid4().hex
+                print(f"BATCH_REVALIDATE_START at={startup['active_started_at']} source={source}",
+                      file=sys.stderr, flush=True)
+                replay = replays.submit(_reusable_completion, bases[source], requested_pages=pages, replay_jobs=1)
+            elif replay_changed:
+                checkpoint(durable=False)
+            waiting = [*inflight, *([replay] if replay is not None else [])]
+            if waiting:
+                wait(waiting, timeout=0.1 if experiment_cancelled is not None else None,
+                     return_when=FIRST_COMPLETED)
+    if experiment_cancelled is not None and experiment_cancelled() and halt_reason != RESIDUAL_PROCESSES_REASON:
+        halt_reason = EXPERIMENT_CANCELLED
+    progress = checkpoint()
     payload = {
         "status": progress["status"],
         "batch_id": batch_id,
         "batch_root": str(batch_root),
-        "manifest": str(manifest_path),
-        "results": str(results_path),
-        "mapping_csv": str(mapping_path),
+        "manifest": str(batch_root / "manifest.json"),
+        "results": str(batch_root / "results.json"),
+        "mapping_csv": str(batch_root / "source-output-map.csv"),
         "progress_current": str(batch_root / "progress-current.json"),
         "summary": progress["summary"],
         "strict_accepted_count": progress["strict_accepted_count"],
@@ -1911,6 +2197,8 @@ def _run_batch_unlocked(
         if disk_pause is not None:
             payload["disk_pause"] = disk_pause
         return PAUSED_EXIT_CODE, payload
+    if halt_reason == EXPERIMENT_CANCELLED:
+        return 143, payload
     return (0 if progress["status"] == "passed" else 1), payload
 
 
@@ -1941,6 +2229,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--pages", help="page selector; defaults to the resumed selection or all")
     parser.add_argument("--evidence-level", default="compact")
     parser.add_argument("--batch-size", type=int, default=1)
+    parser.add_argument("--local-ocr-jobs", type=int, choices=range(1, 5),
+                        help="hybrid route only: first-pass local OCR workers per book (default: 1)")
     parser.add_argument("--timeout-seconds", type=int, default=1800)
     parser.add_argument(
         "--min-free-bytes", type=int, default=0,
@@ -1967,6 +2257,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.min_free_bytes < 0:
         parser.error("--min-free-bytes must be a nonnegative integer")
     try:
+        if args.route is not None:
+            _validate_local_ocr_jobs(args.local_ocr_jobs, (args.route,))
         manifest = _load_manifest(args.batch_root.expanduser().resolve()) if args.batch_root else None
         previous_pages = _manifest_pages(manifest)
         entries, origin = discover_source_entries(
@@ -2022,6 +2314,7 @@ def main(argv: list[str] | None = None) -> int:
                 "timeout_seconds": args.timeout_seconds,
                 "min_free_bytes": args.min_free_bytes,
                 **({"disk_floor_bytes": args.disk_floor_bytes} if args.disk_floor_bytes is not None else {}),
+                **({"local_ocr_jobs": args.local_ocr_jobs} if args.local_ocr_jobs is not None else {}),
                 "order": args.order,
             },
         )

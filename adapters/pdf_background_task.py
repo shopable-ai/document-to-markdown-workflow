@@ -186,7 +186,7 @@ def _process_group_members(pgid: int) -> list[dict[str, Any]]:
         return []
     try:
         result = subprocess.run(
-            ["ps", "-axo", "pid=,pgid=,command="],
+            ["ps", "-axo", "pid=,pgid=,stat=,command="],
             capture_output=True,
             text=True,
             timeout=5,
@@ -196,15 +196,15 @@ def _process_group_members(pgid: int) -> list[dict[str, Any]]:
         raise RuntimeError(f"cannot verify process group {pgid}: {exc}") from exc
     members: list[dict[str, Any]] = []
     for raw in result.stdout.splitlines():
-        parts = raw.strip().split(None, 2)
-        if len(parts) != 3:
+        parts = raw.strip().split(None, 3)
+        if len(parts) != 4:
             continue
         try:
             pid, candidate_pgid = int(parts[0]), int(parts[1])
         except ValueError:
             continue
-        if candidate_pgid == pgid:
-            members.append({"pid": pid, "command": parts[2]})
+        if candidate_pgid == pgid and not parts[2].startswith("Z"):
+            members.append({"pid": pid, "command": parts[3]})
     return members
 
 
@@ -237,13 +237,21 @@ def _collection_progress(state: dict[str, Any]) -> dict[str, Any]:
 
 
 def _refresh_collection_counts(state: dict[str, Any], progress: dict[str, Any]) -> dict[str, Any]:
+    observed_floor = progress.get("disk_floor_bytes")
+    disk_pause = progress.get("disk_pause")
+    concurrency = _collection_concurrency_config(progress.get("concurrency"))
     return {
         **state,
         "work_status": progress.get("status"),
         "batch_summary": progress.get("summary"),
-        "active_source": progress.get("active_source"),
+        "active_source": progress.get("active_source") if concurrency is None else None,
+        "concurrency": concurrency,
         "strict_accepted_count": progress.get("strict_accepted_count", 0),
         "halt_reason": progress.get("halt_reason"),
+        "work_disk_floor_bytes": observed_floor if (
+            type(observed_floor) is int and observed_floor >= COLLECTION_MIN_DISK_FLOOR_BYTES
+        ) else None,
+        "disk_pause": disk_pause if progress.get("status") == "paused" and isinstance(disk_pause, dict) else None,
         "batch_manifest_seen": state.get("batch_manifest_seen", False)
         or (Path(state["run_root"]) / "manifest.json").is_file(),
     }
@@ -278,15 +286,142 @@ def _refresh_page_counts(state: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _collection_observation_json(path: Path) -> dict[str, Any]:
+def _collection_observation_json(path: Path, *, limit: int | None = None) -> dict[str, Any]:
     # Secondary evidence is optional; do not load large failure snapshots
     # that may contain per-page subprocess output.
     try:
-        if path.stat().st_size > COLLECTION_OBSERVATION_JSON_MAX_BYTES:
+        if path.stat().st_size > (COLLECTION_OBSERVATION_JSON_MAX_BYTES if limit is None else limit):
             return {}
     except OSError:
         return {}
     return _read_json(path) or {}
+
+
+def _collection_package_path(batch_root: Path, raw_path: Any) -> Path | None:
+    if not isinstance(raw_path, str) or not Path(raw_path).is_absolute():
+        return None
+    try:
+        package = Path(raw_path).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return package if package != batch_root and package.is_relative_to(batch_root) else None
+
+
+def _collection_concurrency_config(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict) or raw.get("mode") not in ("single-book-pages", "multi-book", "none"):
+        return None
+    fields = ("file_limit", "pages_per_file_limit", "local_page_limit")
+    if any(type(raw.get(key)) is not int or raw[key] < 0 for key in fields):
+        return None
+    remaining = raw.get("remaining_at_start")
+    provisional = ("remaining_at_start" in raw and remaining is None
+                   and raw["mode"] == "multi-book" and raw["file_limit"] == 4)
+    if not provisional and (type(remaining) is not int or remaining < 0):
+        return None
+    return {"mode": raw["mode"], **{key: raw[key] for key in fields}, "remaining_at_start": remaining}
+
+
+def _collection_startup_revalidation(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    observed = {
+        key: raw[key] for key in ("total", "checked", "reused", "needs_conversion", "remaining")
+        if type(raw.get(key)) is int and raw[key] >= 0
+    }
+    for key in ("started_at", "finished_at", "active_started_at"):
+        if key in raw and (raw[key] is None or _timestamp(raw[key]) is not None):
+            observed[key] = raw[key]
+    if "active_source" in raw and (raw["active_source"] is None or isinstance(raw["active_source"], str)):
+        observed["active_source"] = raw["active_source"]
+    return observed or None
+
+
+def _managed_collection_activity(
+    state: dict[str, Any], progress: dict[str, Any],
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    # Only this progress generation can authorize reads for its scheduled invocations.
+    scheduled = progress.get("scheduled_sources")
+    if progress.get("status") != "running" or not isinstance(scheduled, list) or not scheduled:
+        return {}, []
+    batch_root = Path(state["run_root"])
+    manifest = _collection_observation_json(batch_root / "manifest.json")
+    registrations = manifest.get("run_roots")
+    generation = progress.get("registry_updated_at", progress["updated_at"])
+    if (not isinstance(generation, str) or manifest.get("updated_at") != generation
+            or not isinstance(registrations, dict)):
+        return {}, []
+    try:
+        live_pids = {member["pid"] for member in _process_group_members(int(state.get("process_group_id") or 0))}
+    except RuntimeError:
+        live_pids = set()
+
+    started, waiting, local_pages, seen = set(), set(), set(), set()
+    sources = []
+    now = time.time()
+    activation = _timestamp(state.get("resumed_at") or state.get("started_at"))
+    hybrid = state.get("route") == "hybrid"
+    for row in scheduled:
+        if not isinstance(row, dict):
+            continue
+        source, attempt = row.get("source_path"), row.get("attempt")
+        if (not isinstance(source, str) or source in seen or not Path(source).is_absolute()
+                or not isinstance(attempt, str)):
+            continue
+        try:
+            uuid.UUID(attempt)
+        except ValueError:
+            continue
+        registered = registrations.get(source)
+        if not isinstance(registered, dict):
+            continue
+        package = _collection_package_path(batch_root, row.get("run_root"))
+        if package is None or package != _collection_package_path(batch_root, registered.get("path")):
+            continue
+        seen.add(source)
+        active_work, waiting_work = [], []
+        records = resource_slots.read_managed_activity(package, attempt, live_pids) if live_pids else ()
+        for record in records:
+            if record.get("pid") not in live_pids or record.get("attempt") != attempt:
+                continue
+            event = record.get("event")
+            phase, page = record.get("phase"), record.get("page")
+            work_at = _timestamp(record.get("timestamp"))
+            resource = (resource_slots.LOCAL_PDF_SLOT if record.get("local") is True else
+                        resource_slots.VISUAL_MODEL_SLOT if record.get("visual") is True else None)
+            work = {
+                "phase": phase if isinstance(phase, str) else None,
+                "page": page if type(page) is int and page > 0 else None,
+                "resource": resource,
+                "age_seconds": round(max(0, now - work_at), 1) if work_at is not None else None,
+            }
+            if event == "started":
+                started.add(source)
+                if record.get("local") is True and work["page"] is not None:
+                    local_pages.add((source, page))
+                active_work.append(work)
+            elif event == "waiting":
+                waiting.add(source)
+                waiting_work.append(work)
+        dispatched = _timestamp(row.get("started_at"))
+        # Older supervisors omit dispatch time. Bound their observations to
+        # the task activation, even when another book refreshes batch progress.
+        since = max((at for at in (dispatched, activation) if at is not None), default=None)
+        sources.append({
+            "source_path": source,
+            "started_at": row["started_at"] if dispatched is not None else None,
+            "age_seconds": round(max(0, now - dispatched), 1) if dispatched is not None else None,
+            "active_work": active_work,
+            "waiting_work": waiting_work,
+            "progress_checkpoint": _managed_source_checkpoint(
+                package, registered.get("source_sha256"), since, now, hybrid=hybrid,
+            ),
+        })
+    return {
+        "active_file_count": len(started),
+        "active_local_page_count": len(local_pages),
+        "active_sources": sorted(started),
+        "waiting_sources": sorted(waiting - started),
+    }, sources
 
 
 def _collection_active_package(
@@ -294,7 +429,7 @@ def _collection_active_package(
 ) -> tuple[Path, str | None] | None:
     # The batch writes both registries before it publishes progress-current.
     # Prefer the smaller manifest, and don't join different generations.
-    generation = progress["updated_at"]
+    generation = progress.get("registry_updated_at", progress["updated_at"])
     manifest = _collection_observation_json(batch_root / "manifest.json")
     run_roots = manifest.get("run_roots")
     entry = run_roots.get(source) if manifest.get("updated_at") == generation and isinstance(run_roots, dict) else None
@@ -310,13 +445,8 @@ def _collection_active_package(
         if row is None:
             return None
         raw_path, fingerprint = row.get("run_root"), row.get("source_sha256")
-    if not isinstance(raw_path, str) or not Path(raw_path).is_absolute():
-        return None
-    try:
-        package = Path(raw_path).resolve()
-    except (OSError, RuntimeError, ValueError):
-        return None
-    if package != batch_root and package.is_relative_to(batch_root):
+    package = _collection_package_path(batch_root, raw_path)
+    if package is not None:
         return package, fingerprint if isinstance(fingerprint, str) else None
     return None
 
@@ -338,7 +468,7 @@ def _process_option(command: str, option: str) -> str | None:
 
 
 def _collection_process_phase(
-    pgid: int, source: str, package: Path,
+    pgid: int, source: str, package: Path, *, waiting_pid: int | None = None,
 ) -> tuple[str, int | None] | None:
     try:
         members = _process_group_members(pgid)
@@ -367,6 +497,14 @@ def _collection_process_phase(
                 continue
             page = _process_option(command, "--pages") if source_required else None
             return phase, int(page) if page and re.fullmatch(r"[1-9][0-9]{0,8}", page) else None
+    if waiting_pid is not None:
+        graph = "(?:" + "|".join(re.escape(value) for value in (str(GRAPH_ADAPTER), shlex.quote(str(GRAPH_ADAPTER)))) + ")"
+        for member in members:
+            command = member["command"]
+            if (member.get("pid") == waiting_pid and re.search(rf"(?:^|\s){graph}(?=\s|$)", command)
+                    and _process_option(command, "--source") == source
+                    and _process_option(command, "--run-root") == str(package)):
+                return "waiting-local-pdf-slot", None
     return None
 
 
@@ -414,6 +552,46 @@ def _collection_page_checkpoint(
     return updated, page, status
 
 
+def _managed_source_checkpoint(
+    package: Path, fingerprint: Any, since: float | None, now: float, *, hybrid: bool,
+) -> dict[str, Any]:
+    kind = None
+    checkpoint = None
+    if since is not None:
+        fingerprint = fingerprint if isinstance(fingerprint, str) else None
+        checkpoint = _collection_page_checkpoint(package, fingerprint, since, hybrid=hybrid)
+        kind = "page" if checkpoint else None
+        if hybrid:
+            scan = _collection_page_checkpoint(package, fingerprint, since, hybrid=True, scan_ocr=True)
+            if scan and (checkpoint is None or scan[0] > checkpoint[0]):
+                checkpoint, kind = scan, "scan-ocr"
+    at, page, status = checkpoint if checkpoint else (None, None, None)
+    return _collection_checkpoint_snapshot(kind, page, status, at, since, now, active=True)
+
+
+def _collection_checkpoint_snapshot(
+    kind: str | None, page: int | None, status: Any, updated: float | None,
+    activation: float | None, now: float, *, active: bool,
+) -> dict[str, Any]:
+    age = max(0, now - updated) if updated is not None else None
+    waiting_age = age if age is not None else (now - activation if activation is not None else None)
+    if not active:
+        freshness = "not-running"
+    elif waiting_age is not None and waiting_age >= COLLECTION_CHECKPOINT_STALE_SECONDS:
+        freshness = "no-recent-checkpoint"
+    else:
+        freshness = "recent" if age is not None else "awaiting-checkpoint"
+    return {
+        "kind": kind,
+        "page": page,
+        "status": status,
+        "updated_at": datetime.fromtimestamp(updated, timezone.utc).isoformat() if updated is not None else None,
+        "age_seconds": round(age, 1) if age is not None else None,
+        "freshness": freshness,
+        "stale_after_seconds": COLLECTION_CHECKPOINT_STALE_SECONDS,
+    }
+
+
 def _collection_observation(
     state: dict[str, Any], progress: dict[str, Any], *, active: bool,
 ) -> dict[str, Any]:
@@ -422,9 +600,10 @@ def _collection_observation(
     phase = ("between-sources" if progress else "queue-preparing") if active else state["status"]
     phase_source = "queue" if active else "lifecycle"
     current_page = checkpoint_page = None
+    local_pdf_slot_wait = None
     kind = "batch" if updated is not None else None
     checkpoint_status = progress.get("status")
-    source = progress.get("active_source")
+    source = state.get("active_source")
     if active and isinstance(source, str) and updated is not None:
         phase = "source-starting"
         since = updated  # Batch publishes dispatch before invoking the book.
@@ -463,44 +642,53 @@ def _collection_observation(
                     stage = (reader.get("stage") if isinstance(reader, dict) else None) or record.get("current_stage") or record.get("stage")
                     phase, phase_source = stage or fallback, "checkpoint"
                     updated, checkpoint_page, checkpoint_status, kind = at, None, record.get("status"), "book"
-            if hybrid and phase == "reader_visual_projection" and checkpoint_status == "running":
-                audit_mtime = _checkpoint_mtime(package / "reports/reader-visual-audit.json", updated)
-                if audit_mtime is not None:
-                    updated, phase = audit_mtime, "reader-projection-verification"
-                else:
-                    scan = _collection_page_checkpoint(package, fingerprint, updated, hybrid=True, scan_ocr=True)
-                    if scan:
+            if hybrid:
+                # An engineering-complete resume starts reader OCR without rewriting
+                # the last book checkpoint. Bind fresh scan results to this dispatch.
+                scan = _collection_page_checkpoint(package, fingerprint, updated, hybrid=True, scan_ocr=True)
+                reader_running = phase == "reader_visual_projection" and checkpoint_status == "running"
+                if scan or reader_running:
+                    audit_mtime = _checkpoint_mtime(package / "reports/reader-visual-audit.json", scan[0] if scan else updated)
+                    if audit_mtime is not None:
+                        updated, phase, phase_source = audit_mtime, "reader-projection-verification", "checkpoint"
+                        checkpoint_page, checkpoint_status, kind = None, None, "book"
+                    elif scan:
                         updated, checkpoint_page, checkpoint_status = scan
-                        kind, phase = "scan-ocr", "reader-scan-ocr"
-            live = _collection_process_phase(int(state.get("process_group_id") or 0), source, package)
+                        kind, phase, phase_source = "scan-ocr", "reader-scan-ocr", "checkpoint"
+            waiting_pid = wait_started = None
+            if hybrid:
+                path = package / resource_slots.HYBRID_LOCAL_WAIT_RECORD
+                wait_started = _checkpoint_mtime(path, since)
+                if wait_started is not None:
+                    record = _collection_observation_json(path)
+                    pid = record.get("pid")
+                    if (type(pid) is int and pid > 0 and fingerprint and record.get("source_sha256") == fingerprint
+                            and record.get("source") == source):
+                        waiting_pid = pid
+            live = _collection_process_phase(int(state.get("process_group_id") or 0), source, package,
+                                             waiting_pid=waiting_pid)
             if live:
                 phase, current_page = live
                 phase_source = "process"
+                if phase == "waiting-local-pdf-slot" and wait_started is not None:
+                    stage = record.get("stage")
+                    local_pdf_slot_wait = {
+                        "stage": stage if stage in (
+                            "image-probe", "page-conversion", "reader-scan-ocr", "reader-blank-proof",
+                        ) else None,
+                        "age_seconds": round(max(0, time.time() - wait_started), 1),
+                    }
     elif not active and state.get("worker_identity_unverified"):
         phase = "worker-unverified"
 
-    now = time.time()
-    age = max(0, now - updated) if updated is not None else None
-    waiting_age = age if age is not None else (now - activation if activation is not None else None)
-    if not active:
-        freshness = "not-running"
-    elif waiting_age is not None and waiting_age >= COLLECTION_CHECKPOINT_STALE_SECONDS:
-        freshness = "no-recent-checkpoint"
-    else:
-        freshness = "recent" if age is not None else "awaiting-checkpoint"
     return {
         "current_phase": phase,
         "phase_source": phase_source,
         "current_page": current_page,
-        "progress_checkpoint": {
-            "kind": kind,
-            "page": checkpoint_page,
-            "status": checkpoint_status,
-            "updated_at": datetime.fromtimestamp(updated, timezone.utc).isoformat() if updated is not None else None,
-            "age_seconds": round(age, 1) if age is not None else None,
-            "freshness": freshness,
-            "stale_after_seconds": COLLECTION_CHECKPOINT_STALE_SECONDS,
-        },
+        **({"local_pdf_slot_wait": local_pdf_slot_wait} if local_pdf_slot_wait is not None else {}),
+        "progress_checkpoint": _collection_checkpoint_snapshot(
+            kind, checkpoint_page, checkpoint_status, updated, activation, time.time(), active=active,
+        ),
     }
 
 
@@ -583,13 +771,24 @@ def _public_snapshot(
         snapshot.update(
             route=state["route"],
             expected_sources=state["expected_sources"],
+            local_ocr_jobs=state.get("local_ocr_jobs", 1),
             strict_accepted_count=state.get("strict_accepted_count", 0),
             active_source=state.get("active_source") if active else None,
             batch_summary=state.get("batch_summary"),
             halt_reason=state.get("halt_reason"),
         )
-        if "disk_floor_bytes" in state:
-            snapshot["disk_floor_bytes"] = state["disk_floor_bytes"]
+        if state.get("concurrency") is not None:
+            snapshot["concurrency"] = {
+                **state["concurrency"], "active_file_count": 0, "active_local_page_count": 0,
+                "active_sources": [], "waiting_sources": [],
+            }
+        disk_floor = state.get("work_disk_floor_bytes") or state.get("disk_floor_bytes")
+        if disk_floor is not None:
+            snapshot["disk_floor_bytes"] = disk_floor
+        if state.get("disk_pause") is not None:
+            snapshot["disk_pause"] = state["disk_pause"]
+        if state.get("scan_tessdata_dir") is not None:
+            snapshot["scan_tessdata_dir"] = state["scan_tessdata_dir"]
     return snapshot
 
 
@@ -622,6 +821,9 @@ def _spawn_worker(
     if collection_lock_fd is not None:
         command.extend(["--collection-lock-fd", str(collection_lock_fd)])
         pass_fds = (collection_lock_fd,)
+    env = None
+    if state.get("scan_tessdata_dir") is not None:
+        env = {**os.environ, "TESSDATA_PREFIX": state["scan_tessdata_dir"]}
     try:
         with log_path.open("ab", buffering=0) as log_handle:
             process = subprocess.Popen(
@@ -633,6 +835,7 @@ def _spawn_worker(
                 start_new_session=True,
                 close_fds=True,
                 pass_fds=pass_fds,
+                env=env,
             )
     except Exception as exc:
         _transition(
@@ -675,6 +878,7 @@ def start_task(
     collection_sources: list[Path] | None = None,
     collection_route: str | None = None,
     collection_lock_fd: int | None = None,
+    local_ocr_jobs: int | None = None,
 ) -> dict[str, Any]:
     source = source.expanduser().resolve()
     output_root = output_root.expanduser().resolve()
@@ -725,6 +929,8 @@ def start_task(
                 source_list_snapshot=str(frozen_list),
                 batch_manifest_seen=(run_root / "manifest.json").is_file(),
             )
+            if local_ocr_jobs is not None:
+                state["local_ocr_jobs"] = local_ocr_jobs
         _write_json_atomic(task_root / "progress-current.json", state)
         _append_event(task_root / "progress.jsonl", state, "queued")
         state = _spawn_worker(task_root, state_root, state, collection_lock_fd=collection_lock_fd)
@@ -738,7 +944,8 @@ def start_task(
         "task_type": task_type,
         "machine_resource_policy": state["machine_resource_policy"],
         **_control_commands(state_root, run_id, include_resume=collection_sources is not None),
-        **({"route": collection_route, "expected_sources": len(collection_sources)}
+        **({"route": collection_route, "expected_sources": len(collection_sources),
+            "local_ocr_jobs": state.get("local_ocr_jobs", 1)}
            if collection_sources is not None else {}),
     }
 
@@ -763,6 +970,24 @@ def _wait_for_worker_activation(
             return task_root, state
         time.sleep(0.01)
     raise RuntimeError("background worker activation handshake timed out")
+
+
+def _collection_finished_for_review(state: dict[str, Any]) -> bool:
+    summary = state.get("batch_summary")
+    if (state.get("work_status") != "needs-review" or state.get("active_source") is not None
+            or state.get("halt_reason") is not None or not isinstance(summary, dict)
+            or summary.get("status") != "needs-review" or summary.get("halted") is not False
+            or summary.get("halt_reason") is not None):
+        return False
+    expected = state.get("expected_sources")
+    passed = summary.get("passed")
+    review = summary.get("needs_review")
+    if not (type(expected) is int and type(passed) is int and type(review) is int
+            and passed >= 0 and review > 0 and passed + review == expected):
+        return False
+    return (state.get("strict_accepted_count") == passed
+            and all(summary.get(key) == expected for key in ("total", "planned_total", "completed_total"))
+            and all(summary.get(key) == 0 for key in ("failed", "running", "pending_total")))
 
 
 def worker_main(
@@ -804,6 +1029,12 @@ def worker_main(
             elif returncode == 0:
                 status, event = "completed", "completed"
                 error, next_action = None, None
+            elif (returncode == 1 and latest["task_type"] == COLLECTION_TASK
+                  and _collection_finished_for_review(latest)):
+                status, event = "needs-review", "needs-review"
+                error = None
+                results_path = Path(latest["run_root"]) / "results.json"
+                next_action = f"review the unresolved packages in {results_path} before running resume {run_id}"
             elif (returncode == 1 and docx_task
                   and latest.get("work_status") == "needs-review"
                   and latest.get("validation_result_path")):
@@ -863,12 +1094,93 @@ def worker_main(
         return 1
 
 
-def status_task(state_root: Path, run_id: str) -> dict[str, Any]:
+def _collection_timing_report(state, progress, snapshot, *, source, page, history):
+    try:
+        import pdf_collection_timing as timing
+    except ImportError:  # package-style imports in tests/tools
+        from . import pdf_collection_timing as timing
+
+    batch_root = Path(state["run_root"])
+    manifest = _collection_observation_json(batch_root / "manifest.json")
+    registrations, config, inputs = (manifest.get(key) for key in ("run_roots", "config", "inputs"))
+    allowed = {}
+    if (manifest.get("mode") == "lan-pdf-route-aware-batch" and isinstance(config, dict)
+            and config.get("pages") == state.get("pages") and isinstance(inputs, list)):
+        for item in inputs:
+            if isinstance(item, dict) and item.get("route") == state.get("route"):
+                path, fingerprint = item.get("source_path"), item.get("source_sha256")
+                if isinstance(path, str) and Path(path).is_absolute() and (
+                    fingerprint is None or isinstance(fingerprint, str)
+                ):
+                    allowed[path] = fingerprint
+    # Check the frozen registration without opening or re-fingerprinting any PDFs.
+    frozen = Path(state["source_list_snapshot"])
+    if frozen.stat().st_size > COLLECTION_OBSERVATION_JSON_MAX_BYTES:
+        raise ValueError("frozen source list is too large for the timing query")
+    registered_sources = set(frozen.read_text(encoding="utf-8").splitlines())
+    packages = {}
+    if allowed.keys() == registered_sources and isinstance(registrations, dict):
+        for path, fingerprint in allowed.items():
+            row = registrations.get(path)
+            if (not isinstance(row, dict) or not isinstance(row.get("source_sha256"), str)
+                    or (fingerprint is not None and row["source_sha256"] != fingerprint)):
+                continue
+            package = _collection_package_path(batch_root, row.get("path"))
+            if package is not None:
+                packages[path] = package
+    if source is not None and source not in packages:
+        raise ValueError("--source must be the exact absolute path of a registered PDF")
+    active_sources = {row["source_path"] for row in snapshot.get("source_activity", []) if row["active_work"]}
+    active_attempts = {}
+    if snapshot.get("active") and active_sources:
+        for row in progress.get("scheduled_sources", []):
+            if isinstance(row, dict) and isinstance(row.get("source_path"), str) and row["source_path"] in active_sources:
+                active_attempts[row["source_path"]] = row.get("attempt")
+    since = _timestamp(state.get("resumed_at") or state.get("started_at"))
+    # Legacy workers persisted terminal rows, without per-attempt supervisor
+    # timing. Count only current, independently accepted full-book conversions.
+    legacy_accepts = set()
+    legacy_results_bound = False
+    generation = progress.get("registry_updated_at", progress.get("updated_at"))
+    if not history and page is None and generation is not None and manifest.get("updated_at") == generation:
+        rows = _collection_observation_json(batch_root / "results.json", limit=16 * 1024**2)
+        if (rows.get("batch_id") == manifest.get("batch_id") and rows.get("updated_at") == generation
+                and isinstance(rows.get("items"), list)):
+            legacy_results_bound = True
+            for row in rows.get("items", []):
+                if not isinstance(row, dict) or row.get("execution") != "completed":
+                    continue
+                path = row.get("source_path")
+                start = _timestamp(row.get("started_at"))
+                finish = _timestamp(row.get("finished_at"))
+                if (isinstance(path, str) and path in packages and (source is None or path == source)
+                        and row.get("source_sha256") == registrations[path]["source_sha256"]
+                        and _collection_package_path(batch_root, row.get("run_root")) == packages[path]
+                        and row.get("status") == "passed" and row.get("accepted") is True
+                        and row.get("full_pdf_coverage") is True
+                        and None not in (since, start, finish) and since <= start <= finish):
+                    legacy_accepts.add(path)
+    ended_at = (_timestamp(state.get("cancelled_at") or state.get("completed_at") or state.get("updated_at"))
+                if state.get("status") in TERMINAL_STATUSES | {"paused"} else None)
+    data = timing.report(batch_root, packages, since=since, now=time.time(), active_attempts=active_attempts,
+                         source=source, page=page, history=history, legacy_accepts=legacy_accepts, ended_at=ended_at)
+    data["unbound_sources"] = len(registered_sources) - len(packages)
+    data["legacy_results_bound"] = legacy_results_bound
+    return data
+
+
+def status_task(state_root: Path, run_id: str, *, timing: bool = False,
+                source: str | None = None, page: int | None = None, history: bool = False) -> dict[str, Any]:
+    if (source is not None and (not timing or not Path(source).is_absolute())
+            or (page is not None and (source is None or page < 1)) or (history and source is None)):
+        raise ValueError("use --timing with an exact absolute --source; --page and --history require --source")
     task_root = _task_root(state_root, run_id)
     with _task_lock(task_root):
         _, state = _load_state(state_root, run_id)
         stored_state = state
         collection = state.get("task_type") == COLLECTION_TASK
+        if timing and not collection:
+            raise ValueError("--timing is only available for pdf-collection tasks")
         progress = _collection_progress(state) if collection else {}
         state = _refresh_collection_counts(state, progress) if collection else _refresh_page_counts(state)
         active = _task_is_active(state) if state["status"] in {"queued", "running"} else False
@@ -891,6 +1203,24 @@ def status_task(state_root: Path, run_id: str) -> dict[str, Any]:
         # Keep normal collection queries read-only. Only the existing
         # unverified-worker lifecycle transition above writes task state.
         snapshot.update(_collection_observation(state, progress, active=active))
+        startup = _collection_startup_revalidation(progress.get("startup_revalidation"))
+        if startup is not None:
+            snapshot["startup_revalidation"] = startup
+        if (active and progress.get("status") == "running" and startup is not None
+                and startup.get("finished_at") is None and snapshot["active_source"] is None):
+            snapshot.update(current_phase="startup-revalidation", phase_source="queue")
+        if active and (concurrency := snapshot.get("concurrency")):
+            activity, snapshot["source_activity"] = _managed_collection_activity(state, progress)
+            concurrency.update(activity)
+            snapshot["active_source"] = next(iter(concurrency["active_sources"]), None)
+            if concurrency["active_sources"]:
+                snapshot.update(current_phase="source-processing", phase_source="activity")
+            elif concurrency["waiting_sources"]:
+                snapshot.update(current_phase="waiting-for-resources", phase_source="activity")
+        if timing:
+            snapshot["timing"] = _collection_timing_report(
+                state, progress, snapshot, source=source, page=page, history=history,
+            )
     return snapshot
 
 
@@ -1000,8 +1330,7 @@ def cancel_task(
     return snapshot
 
 
-def _with_collection_disk_floor(command: list[str], disk_floor_bytes: int) -> list[str]:
-    flag = "--disk-floor-bytes"
+def _with_collection_option(command: list[str], flag: str, value: int) -> list[str]:
     updated: list[str] = []
     has_pending_value = False
     for arg in command:
@@ -1015,7 +1344,7 @@ def _with_collection_disk_floor(command: list[str], disk_floor_bytes: int) -> li
             updated.append(arg)
     if has_pending_value:
         raise ValueError(f"stored {flag} is missing its value")
-    return [*updated, flag, str(disk_floor_bytes)]
+    return [*updated, flag, str(value)]
 
 
 def resume_task(
@@ -1024,20 +1353,28 @@ def resume_task(
     *,
     no_visual_asset_pruning: bool = False,
     disk_floor_bytes: int | None = None,
+    local_ocr_jobs: int | None = None,
+    scan_tessdata_dir: Path | None = None,
 ) -> dict[str, Any]:
     if disk_floor_bytes is not None and (
         type(disk_floor_bytes) is not int or disk_floor_bytes < COLLECTION_MIN_DISK_FLOOR_BYTES
     ):
         raise ValueError(f"--disk-floor-bytes must be an integer >= {COLLECTION_MIN_DISK_FLOOR_BYTES}")
+    if local_ocr_jobs is not None and (type(local_ocr_jobs) is not int or not 1 <= local_ocr_jobs <= 4):
+        raise ValueError("--local-ocr-jobs must be an integer from 1 to 4")
     task_root, state = _load_state(state_root, run_id)
     with _task_lock(task_root), ExitStack() as admission:
         _, state = _load_state(state_root, run_id)
         collection = state["task_type"] == COLLECTION_TASK
         if disk_floor_bytes is not None and (not collection or state.get("route") != "hybrid"):
             raise ValueError("--disk-floor-bytes is only valid for registered hybrid pdf-collection tasks")
+        if local_ocr_jobs is not None and (not collection or state.get("route") != "hybrid"):
+            raise ValueError("--local-ocr-jobs is only valid for registered hybrid pdf-collection tasks")
+        if scan_tessdata_dir is not None and (not collection or state.get("route") != "hybrid"):
+            raise ValueError("--scan-tessdata-dir is only valid for registered hybrid pdf-collection tasks")
         resumable = {"paused", "cancelled", "failed", "budget-exhausted"}
         if collection:
-            resumable.add("completed")  # Revalidate package evidence before skipping.
+            resumable.update({"completed", "needs-review"})  # Revalidate package evidence before skipping.
         if state["status"] not in resumable:
             raise ValueError(f"run {run_id} cannot resume from status {state['status']}")
         resume_command = state.get("resume_command")
@@ -1065,13 +1402,30 @@ def resume_task(
             if not registered and (
                 disk_floor_bytes is not None
                 or state.get("batch_manifest_seen")
-                or state["status"] in {"completed", "paused"}
+                or state["status"] in {"completed", "paused", "needs-review"}
                 or (run_root.is_dir() and any(path.name != ".DS_Store" for path in run_root.iterdir()))
             ):
                 raise ValueError(f"registered batch manifest is missing: {run_root / 'manifest.json'}; restore it before resume")
+            resume_updates.update(
+                work_disk_floor_bytes=None, disk_pause=None, concurrency=None,
+                machine_resource_policy=resource_slots.resource_policy_summary(),
+            )
             if disk_floor_bytes is not None:
-                active_command = _with_collection_disk_floor(active_command, disk_floor_bytes)
-                resume_updates = {"resume_command": active_command, "disk_floor_bytes": disk_floor_bytes}
+                active_command = _with_collection_option(active_command, "--disk-floor-bytes", disk_floor_bytes)
+                resume_updates["disk_floor_bytes"] = disk_floor_bytes
+            if local_ocr_jobs is not None:
+                active_command = _with_collection_option(active_command, "--local-ocr-jobs", local_ocr_jobs)
+                resume_updates["local_ocr_jobs"] = local_ocr_jobs
+            configured_tessdata = scan_tessdata_dir or state.get("scan_tessdata_dir")
+            if configured_tessdata is not None:
+                directory = Path(configured_tessdata).expanduser().resolve(strict=True)
+                for language in ("chi_sim", "eng"):
+                    model = directory / f"{language}.traineddata"
+                    if not model.is_file() or model.stat().st_size == 0:
+                        raise ValueError(f"missing or empty Tesseract model: {model}")
+                resume_updates["scan_tessdata_dir"] = str(directory)
+            if disk_floor_bytes is not None or local_ocr_jobs is not None:
+                resume_updates["resume_command"] = active_command
         state = _transition(
             task_root,
             state,
@@ -1094,8 +1448,13 @@ def resume_task(
         "log_path": state["log_path"],
         "task_type": state["task_type"],
         "resumed": True,
-        **(_control_commands(state_root, run_id) if collection else {}),
+        **({
+            **_control_commands(state_root, run_id),
+            "local_ocr_jobs": state.get("local_ocr_jobs", 1),
+            "machine_resource_policy": state["machine_resource_policy"],
+        } if collection else {}),
         **({"disk_floor_bytes": state["disk_floor_bytes"]} if "disk_floor_bytes" in state else {}),
+        **({"scan_tessdata_dir": state["scan_tessdata_dir"]} if "scan_tessdata_dir" in state else {}),
     }
 
 
@@ -1175,10 +1534,12 @@ def _reserve_collection_lock(
 def _start_collection(args: argparse.Namespace) -> dict[str, Any]:
     if args.source_list is None or args.route is None:
         raise ValueError("pdf-collection requires --source-list and an explicit --route")
+    if args.local_ocr_jobs is not None and args.route != "hybrid":
+        raise ValueError("--local-ocr-jobs is only valid for hybrid pdf-collection tasks")
     if args.run_id is not None:
         raise ValueError("pdf-collection assigns a stable run_id for its exact batch root")
     if args.batch_size != 1:
-        raise ValueError("pdf-collection runs one book at a time; --batch-size must be 1")
+        raise ValueError("pdf-collection requires an invocation page batch size of 1 (--batch-size 1)")
     if args.timeout_seconds < 1:
         raise ValueError("--timeout-seconds must be positive")
     min_free_bytes = args.min_free_bytes if args.min_free_bytes is not None else COLLECTION_MIN_FREE_BYTES
@@ -1243,6 +1604,8 @@ def _start_collection(args: argparse.Namespace) -> dict[str, Any]:
         # not reconstruct metadata from a user's loose list of paths.
         if not existing_manifest:
             command.extend(["--source-list", str(task_root / "source-list.txt")])
+        if args.local_ocr_jobs is not None:
+            command.extend(["--local-ocr-jobs", str(args.local_ocr_jobs)])
         return start_task(
             source=source_list,
             output_root=output_root,
@@ -1257,6 +1620,7 @@ def _start_collection(args: argparse.Namespace) -> dict[str, Any]:
             collection_sources=sources,
             collection_route=args.route,
             collection_lock_fd=lock_fd,
+            local_ocr_jobs=args.local_ocr_jobs,
         )
 
 
@@ -1405,7 +1769,8 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
     )
     start.add_argument("--evidence-level", default="compact")
-    start.add_argument("--batch-size", type=int, default=1)
+    start.add_argument("--batch-size", type=int, default=1,
+                       help="page batch size per conversion invocation (pdf-collection requires 1)")
     start.add_argument("--jobs", type=int, default=2)
     start.add_argument("--timeout-seconds", type=int, default=7200)
     start.add_argument("--state-root", type=Path, default=DEFAULT_STATE_ROOT)
@@ -1420,10 +1785,22 @@ def build_parser() -> argparse.ArgumentParser:
         child = subparsers.add_parser(action, help=action_help[action])
         child.add_argument("run_id")
         child.add_argument("--state-root", type=Path, default=DEFAULT_STATE_ROOT)
+    status = subparsers.choices["status"]
+    status.add_argument("--timing", action="store_true", help="project recorded collection timing and throughput")
+    status.add_argument("--source", help="exact absolute registered PDF path; show one book in detail")
+    status.add_argument("--page", type=int, help="show the measured stages of one source page")
+    status.add_argument("--history", action="store_true", help="show earlier attempts for the specified source separately")
     cancel = subparsers.choices["cancel"]
     cancel.add_argument("--timeout-seconds", type=float, default=5.0)
     resume = subparsers.choices["resume"]
     resume.add_argument("--no-visual-asset-pruning", action="store_true")
+    resume.add_argument("--scan-tessdata-dir", type=Path,
+                        help="registered hybrid pdf-collection only: persist a task-local Tesseract chi_sim+eng directory")
+    for collection_action in (start, resume):
+        collection_action.add_argument(
+            "--local-ocr-jobs", type=int, choices=range(1, 5),
+            help="hybrid pdf-collection only: override the single-book local page limit (ignored in multi-book mode)",
+        )
     resume.add_argument(
         "--disk-floor-bytes", type=int,
         help=("registered hybrid pdf-collection only: persist the disk pause floor for this run "
@@ -1452,6 +1829,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.action == "start" and args.task_type == COLLECTION_TASK:
             payload = _start_collection(args)
         elif args.action == "start":
+            if args.local_ocr_jobs is not None:
+                raise ValueError("--local-ocr-jobs is only valid for hybrid pdf-collection tasks")
             if args.source is None or args.route is not None or args.min_free_bytes is not None:
                 raise ValueError("single-source tasks require --source; list, route and headroom flags are collection-only")
             source = args.source.expanduser().resolve()
@@ -1470,7 +1849,8 @@ def main(argv: list[str] | None = None) -> int:
                 run_id=run_id,
             )
         elif args.action == "status":
-            payload = status_task(args.state_root, args.run_id)
+            payload = status_task(args.state_root, args.run_id, timing=args.timing,
+                                  source=args.source, page=args.page, history=args.history)
         elif args.action == "cancel":
             payload = cancel_task(
                 args.state_root,
@@ -1483,6 +1863,8 @@ def main(argv: list[str] | None = None) -> int:
                 args.run_id,
                 no_visual_asset_pruning=args.no_visual_asset_pruning,
                 disk_floor_bytes=args.disk_floor_bytes,
+                local_ocr_jobs=args.local_ocr_jobs,
+                scan_tessdata_dir=args.scan_tessdata_dir,
             )
     except (
         KeyError,

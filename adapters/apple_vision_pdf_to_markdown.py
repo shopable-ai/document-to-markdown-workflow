@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -24,12 +25,16 @@ try:
     import lan_pdf_vision_to_markdown as package
     import ocr_markdown_structure as structure
     import pdf_disk_guard as disk_guard
+    import pdf_experimental_render as experimental_render
     import pdf_resource_slots as resource_slots
+    from pdf_task_guard import source_stat_signature
 except ImportError:  # pragma: no cover - package-style imports in tests/tools
     from . import lan_pdf_vision_to_markdown as package
     from . import ocr_markdown_structure as structure
     from . import pdf_disk_guard as disk_guard
+    from . import pdf_experimental_render as experimental_render
     from . import pdf_resource_slots as resource_slots
+    from .pdf_task_guard import source_stat_signature
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -48,24 +53,32 @@ def _relative(run_root: Path, path: Path) -> str:
     return str(path.resolve().relative_to(run_root.resolve()))
 
 
-def _run_apple_vision(image: Path, timeout_seconds: int) -> tuple[dict[str, Any], float]:
-    swift = shutil.which("swift")
-    if not swift:
-        raise OcrRunFailure("找不到 swift；无法运行本机 Apple Vision OCR")
-    if not APPLE_VISION_SCRIPT.is_file():
-        raise OcrRunFailure(f"缺少 Apple Vision OCR 适配器：{APPLE_VISION_SCRIPT}")
-    started = time.monotonic()
-    try:
-        completed = subprocess.run(
-            [swift, str(APPLE_VISION_SCRIPT), str(image)],
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise OcrRunFailure(f"Apple Vision OCR 执行失败：{exc}") from exc
-    wall_seconds = time.monotonic() - started
+def _run_apple_vision(
+    image: Path, timeout_seconds: int, *, page: int | None = None,
+) -> tuple[dict[str, Any], float]:
+    helper = os.environ.get("WORKFLOW_APPLE_VISION_COMPILED_HELPER")
+    if helper and Path(helper).is_absolute() and os.access(helper, os.X_OK):
+        command = [helper, str(image)]
+    else:
+        swift = shutil.which("swift")
+        if not swift:
+            raise OcrRunFailure("找不到 swift；无法运行本机 Apple Vision OCR")
+        if not APPLE_VISION_SCRIPT.is_file():
+            raise OcrRunFailure(f"缺少 Apple Vision OCR 适配器：{APPLE_VISION_SCRIPT}")
+        command = [swift, str(APPLE_VISION_SCRIPT), str(image)]
+    with (resource_slots.managed_work("apple-vision", page, optional=True) if page is not None else nullcontext()):
+        started = time.monotonic()
+        try:
+            completed = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise OcrRunFailure(f"Apple Vision OCR 执行失败：{exc}") from exc
+        wall_seconds = time.monotonic() - started
     try:
         payload = json.loads(completed.stdout)
     except json.JSONDecodeError as exc:
@@ -128,16 +141,23 @@ def _convert_page(
     page: int,
     dpi: int,
     timeout_seconds: int,
+    staged_render: dict | None = None,
 ) -> dict[str, Any]:
     page_started = time.monotonic()
     paths = package.page_paths(run_root, page)
-    render = package.render_or_reuse_page(
-        source, page, dpi, paths["asset"], fast_png=os.environ.get(FAST_PNG_ENV) == "1",
-    )
+    with resource_slots.managed_work("ocr-render", page, optional=True):
+        render = experimental_render.verify(
+            staged_render, source=source, source_sha=source_sha256,
+            source_stamp=source_stat_signature(source), page=page, dpi=dpi, image=paths["asset"],
+        ) if staged_render is not None else package.render_or_reuse_page(
+            source, page, dpi, paths["asset"], fast_png=os.environ.get(FAST_PNG_ENV) == "1",
+        )
+        if render.get("reused") is True:
+            resource_slots.managed_note("render-reused", page, pid=os.getpid())
     raw_path = run_root / "evidence" / f"apple-vision-p{page:03d}.json"
     structure_path = run_root / "evidence" / f"ocr-markdown-structure-p{page:03d}.json"
     try:
-        payload, wall_seconds = _run_apple_vision(paths["asset"], timeout_seconds)
+        payload, wall_seconds = _run_apple_vision(paths["asset"], timeout_seconds, page=page)
         package.write_json(raw_path, payload)
         projected = (
             structure.reconstruct(payload, page=page)
@@ -282,6 +302,7 @@ def _process_page(
     dpi: int,
     timeout_seconds: int,
     resume: bool,
+    staged_render: dict | None = None,
 ) -> tuple[int, dict[str, Any]]:
     result_path = package.page_paths(run_root, page)["result"]
     if resume and result_path.is_file():
@@ -305,6 +326,7 @@ def _process_page(
             page=page,
             dpi=dpi,
             timeout_seconds=timeout_seconds,
+            **({"staged_render": staged_render} if staged_render is not None else {}),
         )
     return page, result
 
@@ -368,6 +390,7 @@ def run(
     timeout_seconds: int,
     progress_every: int,
     jobs: int,
+    staged_render: dict | None = None,
 ) -> dict[str, Any]:
     source = source.expanduser().resolve()
     run_root = run_root.expanduser().resolve()
@@ -377,9 +400,18 @@ def run(
         raise OcrRunFailure("DPI 必须位于 150-250")
     if jobs < 1:
         raise OcrRunFailure("jobs 必须大于等于 1")
+    if staged_render is not None:
+        managed = resource_slots.managed_attempt()
+        if (resource_slots.experiment_variant() not in {"B", "C"} or managed is None
+                or not run_root.is_relative_to(managed[1]) or not page_selector.isdecimal()
+                or jobs != 1 or resume):
+            raise OcrRunFailure("staged renders require a new single-page isolated benchmark worker")
     existing = run_root.exists() and any(run_root.iterdir())
     if existing and not resume:
-        raise OcrRunFailure(f"运行目录非空；继续时必须显式使用 --resume：{run_root}")
+        if staged_render is None or {
+            path.relative_to(run_root).as_posix() for path in run_root.rglob("*")
+        } != {"assets", f"assets/page-{int(page_selector):03d}.png"}:
+            raise OcrRunFailure(f"运行目录非空；继续时必须显式使用 --resume：{run_root}")
     for directory in (
         run_root / "assets",
         run_root / "page-units",
@@ -433,6 +465,7 @@ def run(
                 dpi=dpi,
                 timeout_seconds=timeout_seconds,
                 resume=resume,
+                **({"staged_render": staged_render} if staged_render is not None else {}),
             )
             pending[future] = next_page
 
@@ -539,6 +572,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--timeout-seconds", type=int, default=120)
     parser.add_argument("--progress-every", type=int, default=10)
     parser.add_argument("--jobs", type=int, default=default_jobs())
+    parser.add_argument("--isolated-staged-render", type=json.loads, help=argparse.SUPPRESS)
     return parser
 
 
@@ -554,6 +588,7 @@ def main(argv: list[str] | None = None) -> int:
             timeout_seconds=args.timeout_seconds,
             progress_every=args.progress_every,
             jobs=args.jobs,
+            **({"staged_render": args.isolated_staged_render} if args.isolated_staged_render is not None else {}),
         )
     except disk_guard.DiskFloorReached as exc:
         print(json.dumps({"status": "paused", "reason": disk_guard.PAUSE_REASON,

@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from adapters import pdf_hybrid_reader_export as reader
 from adapters.pdf_hybrid_reader_export import export_reader, validate_reader
 
 
@@ -133,8 +134,70 @@ def test_export_removes_only_the_authorized_line_and_copies_references(tmp_path:
     for relative, content in kept.items():
         assert not (destination / relative).is_symlink()
         assert (destination / relative).read_bytes() == content
+        assert not (destination / relative).samefile(package / relative)
     _assert_status(validate_reader(package, report, destination), "passed")
     assert _snapshot(package) == original
+
+
+@pytest.mark.parametrize("stop", ["plan", "asset", "index"])
+def test_export_disk_pause_keeps_source_and_cleans_only_owned_staging(tmp_path: Path, monkeypatch, stop):
+    suffix = b"\n<!-- page:2 -->\n\n![Page 2](assets/page-002.png)\n"
+    package = _package(tmp_path, PAGE_START + PAGE_LINE + b"\n" + suffix)
+    retained = "assets/page-002.png"
+    _put(package, retained, DETAIL_PNG)
+    report = _report(package, _decision(package), _decision(package, 2, retained, decision="retain"))
+    destination = tmp_path / "reader"
+    original = _snapshot(package)
+    index_size = len(PAGE_START + suffix)
+    blocked_path, blocked_bytes, blocked_page = {
+        "plan": (destination, index_size, None),
+        "asset": (destination / retained, len(DETAIL_PNG), 2),
+        "index": (destination / "index.md", index_size, None),
+    }[stop]
+    guard = reader.disk_guard
+    floor = guard.MINIMUM_FLOOR_BYTES
+    monkeypatch.setenv(guard.ENV, str(floor))
+    if stop == "asset":
+        monkeypatch.setattr(reader, "try_clone_render", lambda *_: False)
+
+    def available(path):
+        if path == blocked_path:
+            assert not path.exists()
+            if stop == "index":
+                assert (destination / retained).read_bytes() == DETAIL_PNG
+            return floor + blocked_bytes - 1
+        return floor + 100_000
+
+    monkeypatch.setattr(guard, "free_bytes_at", available)
+    with pytest.raises(guard.DiskFloorReached) as paused:
+        export_reader(package, report, destination)
+    assert paused.value.details == {"phase": f"reader-export-{stop}", "page": blocked_page,
+                                    "free_bytes": floor + blocked_bytes - 1, "floor_bytes": floor,
+                                    "next_write_bytes": blocked_bytes}
+    assert not destination.exists()
+    assert _snapshot(package) == original
+
+
+def test_clone_uses_disk_floor_without_charging_logical_asset_size(tmp_path, monkeypatch):
+    relative = "assets/page-001.png"
+    package = _package(tmp_path, PAGE_START + PAGE_LINE)
+    asset = package / relative
+    content = asset.read_bytes() * 65_536
+    asset.write_bytes(content)
+    report = _report(package, _decision(package, decision="retain"))
+    destination = tmp_path / "reader"
+    guard = reader.disk_guard
+    monkeypatch.setenv(guard.ENV, str(guard.MINIMUM_FLOOR_BYTES))
+    monkeypatch.setattr(guard, "free_bytes_at", lambda _: guard.MINIMUM_FLOOR_BYTES + 4096)
+    probe = tmp_path / "probe.png"
+    if not reader.try_clone_render(asset, probe):
+        pytest.skip("test volume does not support cloning")
+
+    _assert_status(export_reader(package, report, destination), "passed")
+    export = destination / relative
+    assert export.stat().st_nlink == 1 and not export.samefile(asset)
+    export.write_bytes(b"reader edit")
+    assert asset.read_bytes() == content
 
 
 def test_text_only_projection_does_not_create_an_assets_directory(tmp_path: Path):
@@ -196,17 +259,71 @@ def test_link_like_code_and_comment_do_not_change_page_ownership_or_assets(tmp_p
     _assert_status(validate_reader(package, report, destination), "passed")
 
 
+def test_literal_backticks_preserve_body_page_order_and_real_links(tmp_path: Path):
+    detail = "assets/detail.png"
+    second_page = "assets/page-002.png"
+    index = (
+        PAGE_START + "正文中的 ` [图](assets/detail.png)\n下一行正文\n\n".encode()
+        + PAGE_LINE + b"\n\n<!-- page:2 -->\n\n"
+        + b"Another literal `\n\n`![not a link](assets/missing.png)`\n\n"
+        + b"![Page 2](assets/page-002.png)\n"
+    )
+    package = _package(tmp_path, index)
+    _put(package, detail, DETAIL_PNG)
+    _put(package, second_page, PNG)
+    report = _report(package, _decision(package, decision="retain"),
+                     _decision(package, 2, second_page, decision="needs-review"))
+    destination = tmp_path / "reader"
+    original = _snapshot(package)
+
+    result = export_reader(package, report, destination)
+    _assert_status(result, "passed")
+    assert result["removed_pages"] == []
+    assert set(result["retained_files"]) == {detail, PAGE_IMAGE, second_page}
+    assert (destination / "index.md").read_bytes() == index
+    assert (destination / detail).read_bytes() == DETAIL_PNG
+    _assert_status(validate_reader(package, report, destination), "passed")
+    assert _snapshot(package) == original
+
+
+@pytest.mark.parametrize("closer", [b"`", b"\\`"], ids=["raw", "backslash-before-closer"])
+def test_potential_multiline_code_span_still_fails_closed(tmp_path: Path, closer: bytes):
+    # A link on the continuation line could be inside a code span. Don't infer
+    # its ownership or copy it; backslash escapes are not interpreted inside code.
+    package = _package(tmp_path, PAGE_START + b"`code\n" + PAGE_LINE + b" " + closer + b"\n")
+    report = _report(package, _decision(package, decision="retain"))
+    destination = tmp_path / "reader"
+    _assert_export_fails(package, report, destination)
+    result = export_reader(package, report, destination)
+    assert "multi-line inline code" in result["diagnostics"][0]
+
+
 @pytest.mark.parametrize(
     "syntax",
     [b"[Report][r]\n\n[r]: reports/validation-result.json",
      b"<a href='reports/validation-result.json'>report</a>",
+     b"<a\n  href='reports/validation-result.json'>report</a>",
+     "微博正文 <Back（返回） <img src='reports/validation-result.json'>".encode(),
      b"[[reports/validation-result.json]]",
      b"[Report](\nreports/validation-result.json)"],
-    ids=["reference-link", "html-link", "wiki-link", "multiline-link"],
+    ids=["reference-link", "html-link", "multiline-html", "html-after-literal",
+         "wiki-link", "multiline-link"],
 )
 def test_unsupported_markdown_link_syntax_fails_closed(tmp_path: Path, syntax: bytes):
     package = _package(tmp_path, PAGE_START + PAGE_LINE + b"\n\n" + syntax + b"\n")
     _assert_export_fails(package, _report(package, _decision(package)), tmp_path / "reader")
+
+
+@pytest.mark.parametrize("text", ["＜返回 微博正文 <Back（系阅）", "If <O，盈利模型初步验证不可行"])
+def test_ocr_less_than_before_fullwidth_punctuation_preserves_literal_bytes(tmp_path: Path, text: str):
+    index = PAGE_START + PAGE_LINE + f"\n\n{text}\n".encode()
+    package = _package(tmp_path, index)
+    report = _report(package, _decision(package, decision="retain"))
+    destination = tmp_path / "reader"
+    _assert_status(export_reader(package, report, destination), "passed")
+    _assert_status(validate_reader(package, report, destination), "passed")
+    assert (destination / "index.md").read_bytes() == index
+    assert (destination / PAGE_IMAGE).read_bytes() == (package / PAGE_IMAGE).read_bytes()
 
 
 def test_candidate_must_be_under_its_declared_page_marker(tmp_path: Path):

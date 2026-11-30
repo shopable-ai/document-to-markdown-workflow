@@ -43,6 +43,7 @@ profile:
     adjacent_line_window: positive-integer
   discovery:
     basis: repeated-normalized-boundary-lines
+    allowed_delete_zones: [header, footer]
     fuzzy_attachment: low-frequency-variant-to-confirmed-repeated-template-only
     never_promote:
       - protected_page_unit_section
@@ -53,8 +54,9 @@ profile:
 deletion_rules:
   header_template:
     - 只匹配完整物理行。
-    - 只在页首安全区、页尾安全区或至少两个不同模板规则相邻的模板块中删除。
-    - profile 命中但不在安全区的独立行保留为 suspect。
+    - 自动发现规则只在页首或页尾安全区删除；仅显式 profile 规则可以授权至少两个不同规则相邻的模板块。
+    - PDF page-hybrid 正式路线仅记录自动发现的行，不将重复视作删除授权；保留原文供独立验收。
+    - 显式 profile 命中但不在允许区的行保留为 suspect；未获删除依据的自动发现命中逐字保留，并记录在 retained_discovery_matches。
   footer_page_number:
     - 只删除由数字、空格和横线组成的独立行。
     - 必须位于原始页面图 Markdown 链接之前的页尾区域。
@@ -84,6 +86,7 @@ evidence:
     - discovered_rules
     - files
     - suspects
+    - retained_discovery_matches
     - retained_internal_delimiters
     - residual_high_confidence
     - checks

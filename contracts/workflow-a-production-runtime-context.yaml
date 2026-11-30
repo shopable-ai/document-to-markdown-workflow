@@ -1,6 +1,6 @@
 contract: workflow-a-production-runtime-context
 id: workflow-a-production-runtime-context
-version: 1.3.0
+version: 1.7.0
 human_reference: contracts/CONTRACTS.md#contract-workflow-a-production-runtime-context
 lifecycle_status: active
 status: active
@@ -52,10 +52,18 @@ execution:
         environment: WORKFLOW_APPLE_VISION_FAST_PNG=1
         activation: inherited-at-safe-worker-start-or-resume; leave-already-running-worker-alone
         raster: same Poppler RGB pixels and DPI; bounded in-memory frame, lossless PNG, legacy-render fallback
+        raw_frame_budget: at-most-96-MiB-per-worker-checked-against-the-declared-exact-frame-length
         evidence: reuse-existing-assets-without-reencoding; hash-and-validate-new-bytes-in-their-own-package
         applies_to: newly-rendered Apple Vision pages only; no changes to route, OCR, or acceptance
       reader_visual_gate: verify-final-page-text-and-order-including-unrendered-pages; lock-v3-local-second-ocr-for-eligible-scans; preserve-scan-fallback-without-independent-transcription
+      pdf_annotation_image: bind-new-annotation-candidate-evidence-to-page-route-and-retain-source-render; keep-otherwise-selected-engine-and-reader-OCR
+      sparse_native_page_image: retain-a-source-render-for-new-nonblank-native-only-pages-with-insufficient-native-body; preserve-native-text-and-route; check-the-page-image-link-and-hash-on-reuse
+      reader_automatic_blank_proof: at-first-windowed-reader-commit; only-if-all-unprotected-pages-are-at-most-16-unproven-native-fast-path-pages; verify-live-zero-objects-annotations-and-text-plus-white-220-dpi-raster; independently-replay-and-publish-a-separate-proof; preserve-original-audit-and-reader-receipt; otherwise-retain-needs-review
+      native_with_embedded_images: retain-a-source-render-if-the-existing-route-keeps-a-new-page-native-only-despite-embedded-images; no-OCR-or-route-change; check-the-page-image-link-and-hash-on-reuse
       reader_scan_collection_concurrency: up-to-four-local-pages-within-one-book; independent-validation-replays-offline
+      reader_scan_cache_resume: pages-known-to-need-no-new-ocr-audit-read-only-outside-the-machine-slot; reader-gates-unchanged
+      reader_scan_slot_scheduling: inspect-up-to-32-consecutive-source-pages; at-most-16-candidate-pages-per-lease; preserve-source-page-order-in-audit-and-page-local-cache-commits
+      reader_visual_raster_reuse: prepare-the-locked-page-raster-once-per-audit-and-keep-independent-per-engine-coverage-masks
       explicit_full_visual: --visual-only
       existing_run_resume: pass-the-exact-run-root-and---resume
       no_prompt_rule_repetition: true
@@ -91,7 +99,31 @@ execution:
     hybrid_mode: existing-page-hybrid
     native_only_requires: route-preflight-approval
     full_visual_supported: false
-    queue: serial; one-independent-package-per-source
+    queue: managed-automatic-concurrency; one-independent-package-and-writer-per-source
+    concurrency:
+      select: per-activation-after-deduplication; start-multi-book-once-two-sources-are-proven-not-reusable; decide-zero-or-one-only-after-all-checks-finish
+      no_remaining_sources: none; no conversions scheduled
+      single_book: single-book-pages; one source; up to four local page tasks
+      multi_book: multi-book; up to four distinct sources; one page pipeline per source; refill each freed book slot
+      shared_machine_local_page_leases: 4
+      independent_machine_lan_visual_requests: 1
+      page_routing: preserve-native-text-quality-checks; OCR-or-visual-fallback-only-when-the-page-route-requires-it
+      invocation_batch_size: 1; page batch size per invocation
+      legacy_direct_batch: serial-by-book; retains-legacy-local-slot
+    startup_revalidation:
+      before_dispatch: verify-all-source-fingerprints-and-package-bindings-and-rule-out-previous-residual-writers
+      definitely_not_reusable: missing-index-or-missing-unreadable-or-nonpassed-final-validation-report; no-current-acceptance-inferred-from-old-result-rows
+      remaining_candidates: one-read-only-strict-replay-worker; dispatch-only-sources-whose-own-check-has-finished; no-OCR-or-LAN-leases-for-replay
+      skip: only-current-independent-strict-replay-pass; unchanged-route-evidence-and-acceptance-requirements
+      interruption: preserve-prior-rows-as-recovery-evidence-without-counting-unchecked-rows-as-passed; recheck-on-resume
+    hybrid_local_ocr_workers:
+      flag: --local-ocr-jobs <1..4>
+      default_single_book_limit: 4
+      scope: explicit-override-for-managed-single-book-hybrid-local-page-limit; ignored-in-multi-book-mode
+      apply: explicit-on-start-or-inactive-resume; retain-on-subsequent-resume
+      publish: page-units-and-route-records-in-original-page-order
+      page_task_locks: exclusive-per-page; retain-the-shared-lock-directory-between-releases
+      reader_replay: read-only; all-page-exact-comparison-in-original-order; no-fresh-OCR
     pages: all by default; explicit selectors allowed but do not imply full-source acceptance
     mixed_inputs: 按类型分流；单份 PDF 与非 PDF 继续使用对应单来源入口，不自动配对。
     forbidden_substitutes: [ad-hoc-conversion-loop, ad-hoc-background-script, native-pdf-batch, blocked-generic-workflow-a-batch]
@@ -105,15 +137,46 @@ execution:
         active_other_route_holding_collection_lock: collection-busy
         unmanaged_queue: report existing lock owner without fabricating run_id or cancel_command
         inactive_registered: already-registered; return existing_status and resume_command
-      resume: retain route, source list and packages; revalidate original batch registration evidence; completed queues may also resume in place and skip strictly accepted sources
+      resume: retain route, source list and packages; revalidate original batch registration evidence; completed and needs-review queues may also resume in place and skip strictly accepted sources
+      needs_review_terminal: all-sources-attempted-with-at-least-one-needing-review-and-no-failed-source; requires-a-fresh-batch-snapshot; never-counts-as-strict-acceptance
       missing_registration: once-registered-refuse-resume-without-manifest
       disk_precheck: --min-free-bytes defaults to 2147483648; check only before starting the next PDF; pause if below threshold and resume with the same setting after freeing space; no in-book guarantee
+      explicit_hybrid_disk_floor: resume <run_id> --disk-floor-bytes <bytes>; 500000000 minimum; replaces default pre-book threshold and checks safe in-book write boundaries; keep original task ID and committed evidence
+      explicit_hybrid_scan_tessdata: resume <run_id> --scan-tessdata-dir <dir>; existing chi_sim and eng traineddata; persists for this task only; preserves previous OCR evidence
       status_command: status <run_id>
-      status_fields: [batch_summary, active_source, strict_accepted_count, halt_reason, current_phase, phase_source, current_page, progress_checkpoint]
+      status_timing_diagnostic:
+        command: status <run_id> --timing [--source <absolute-pdf> [--page <number>] [--history]]
+        default: off
+        journals: [reports/local-page-activity.jsonl, .collection-attempts/timing.jsonl]
+        max_bytes_per_journal: 33554432
+        max_journal_bytes_per_query: 100663296
+        aggregation: source-and-attempt; completed intervals and distinct fresh checkpoints; keep overlap, retries and cache hits separate
+        eta: current exact reader scan window only; at least 25 comparable recent cache commits; exclude unclassified pages and book finish stages
+        guarantee: read-only observation; no new slots, route changes or acceptance evidence
+      status_fields: [batch_summary, concurrency, startup_revalidation, source_activity, active_source, strict_accepted_count, halt_reason, current_phase, phase_source, current_page, progress_checkpoint, local_pdf_slot_wait, local_ocr_jobs, machine_resource_policy, scan_tessdata_dir]
+      status_concurrency_fields: [mode, file_limit, pages_per_file_limit, local_page_limit, remaining_at_start, active_file_count, active_local_page_count, active_sources, waiting_sources]
+      status_count_basis: current-attempt-started-records-in-the-live-process-group-for-manifest-registered-packages; exclude-scheduled-and-waiting-work; zero-at-terminal
+      active_source: one-actually-active-source-or-null-in-managed-snapshots; legacy-observation-otherwise
+      legacy_hybrid_slot_wait_phase: waiting-local-pdf-slot; reports-current-wait-stage-and-age-without-advancing-progress-checkpoint
+      legacy_reader_scan_checkpoint: report-recent-source-bound-reader-OCR-cache; ignore-cache-older-than-current-dispatch
+      committed_hybrid_reader_replay: uses-the-package-task-lock-and-independent-validator-without-claiming-an-OCR-lease
       mode: detached-silent
     acceptance:
+      refresh_source_ledger: python3 adapters/consolidate_pdf_collection_sources.py --output-root <root>
+      ledger_refresh_precondition: no-active-collection-writer; replay-strict-acceptance-from-registered-packages
+      hybrid_audit_replay_jobs: ledger refresh and official reader export accept --replay-jobs 1..4 (default 1); read-only audit per package; retains full strict replay and collection locks
+      publish_retained_native_render: --publish-retained-render SOURCE REGISTERED_PACKAGE ISOLATED_CANDIDATE; repeatable-for-distinct-packages; macOS only; collection-and-package-locks; all-and-only-audit-bound-unprotected-native-pages; same-source-DPI-route-text-and-raw-evidence; fresh-render-byte-comparison; source_render_recovery_retained records this recovery without claiming sparse text or embedded image objects; strict-replay-before-and-after-atomic-exchange; preserve-original-package-and-rollback-on-failed-replay
+      publish_native_literal: --publish-native-literal SOURCE REGISTERED_PACKAGE ISOLATED_CANDIDATE; repeatable-for-distinct-packages; macOS only; collection-and-package-locks; all-audit-bound-unprotected-native-pages-share-the-source-list-marker-encoding-cause; only-the-source-line-literal-encoding-and-deterministic-soft-wraps-may-change; preserve-routes-raw-evidence-and-original-plan; strict-replay-before-and-after-atomic-exchange-with-rollback
       before_cross_route_continuation: read _current, refresh _consolidated/source-consolidation.json from all registered run roots, and continue only sources not strict accepted
       reader_collection_export: requires 100-percent source-level strict acceptance; one route batch completing is not collection acceptance
+      reader_collection_export_command: python3 adapters/export_pdf_markdown_collection.py --output-root <root> --source-root <original-source-root>
+      reader_collection_publication: freshly replay the original source list and all registered packages while holding the collection locks; publish to a new Markdown成品 directory as one staged result only after every source passes
+    page_asset_storage:
+      scope: page-hybrid engineering assets, internal reader projection, official collection export, and registered hybrid repair staging
+      copy: clone supported same-volume assets using copy-on-write; use an independent byte copy only if cloning is unavailable or crosses volumes
+      validation: retain original evidence, package-relative standalone assets, exact hashes, independent files, collection locks, and atomic official publication
+      guarded_hybrid_writes: check the configured disk floor before cloning; include full file bytes before fallback writes
+      repair_headroom: retain the 2 GiB plus full candidate byte size precheck
   parameter_discovery: python3 adapters/workflow_a_source_runner.py --help
   default_pages: all
   source_isolation: one-source-per-run

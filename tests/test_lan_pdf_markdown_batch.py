@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import csv
 import fcntl
 import json
@@ -7,6 +8,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -27,10 +29,110 @@ def _read_json(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+@pytest.mark.parametrize("fresh_count", [0, 1, 2])
+def test_managed_dispatch_requires_proven_mode_while_strict_replay_is_active(tmp_path, monkeypatch, fresh_count):
+    sources = [_write_pdf(tmp_path / f"book-{i}.pdf", str(i).encode()) for i in range(fresh_count + 2)]
+    entries = batch.entries_from_paths(sources, source_root=tmp_path, route="hybrid")
+    root = tmp_path / "batch"
+    config = batch._validate_batch_config({**BATCH_CONFIG, "local_ocr_jobs": 3})
+    for entry in entries[:2]:
+        _write_complete_hybrid_run(batch.run_root_for_entry(root, entry, layout=batch.FLAT_LAYOUT),
+                                   source=entry.source, selected_pages=[1], total_pages=1)
+    rechecking, release_replay, converting = Event(), Event(), Event()
+    conversions = []
+
+    def replay(package, source, **kwargs):
+        assert not converting.is_set() or fresh_count == 2
+        rechecking.set()
+        assert release_replay.wait(5)
+        return _read_json(package / "reports/validation-result.json")
+
+    def convert(entry, *, local_ocr_jobs, **kwargs):
+        conversions.append((entry.source, local_ocr_jobs))
+        converting.set()
+        assert release_replay.wait(5)
+        return {"status": "needs-review"}
+
+    monkeypatch.setattr(batch.hybrid_validator, "validate_package", replay)
+    with ThreadPoolExecutor(max_workers=1) as supervisor:
+        future = supervisor.submit(batch._run_batch_unlocked, entries, batch_root=root, origin={},
+                                   config=config, managed=True, executor=convert)
+        try:
+            assert rechecking.wait(5)
+            if fresh_count == 2:
+                assert converting.wait(5)
+            else:
+                assert not converting.is_set()
+            snapshot = _read_json(root / "progress-current.json")
+            assert snapshot["strict_accepted_count"] == 0
+            startup = snapshot["startup_revalidation"]
+            assert (startup["checked"], startup["remaining"], startup["active_source"]) == (
+                fresh_count, 2, str(sources[0]),
+            )
+            assert snapshot["registry_updated_at"] == _read_json(root / "manifest.json")["updated_at"]
+            if fresh_count == 2:
+                assert snapshot["concurrency"]["mode"] == "multi-book"
+                assert snapshot["concurrency"]["remaining_at_start"] is None
+                assert all(row["started_at"] for row in snapshot["scheduled_sources"])
+            else:
+                assert snapshot["concurrency"] is None
+        finally:
+            release_replay.set()
+        _, result = future.result(timeout=5)
+
+    assert sorted(conversions) == [(source, 3 if fresh_count == 1 else 1) for source in sources[2:]]
+    assert result["strict_accepted_count"] == 2
+    final = _read_json(root / "progress-current.json")
+    assert final["concurrency"]["remaining_at_start"] == fresh_count
+    assert final["startup_revalidation"]["finished_at"] is not None
+
+
 def test_document_routes_map_to_explicit_graph_modes():
     assert batch._graph_route_arguments("native-only") == ["--no-model"]
     assert batch._graph_route_arguments("hybrid") == []
     assert batch._graph_route_arguments("vision-only") == []
+
+
+@pytest.mark.parametrize("jobs", [None, 4])
+def test_hybrid_batch_cli_passes_explicit_local_ocr_jobs_to_graph(tmp_path, monkeypatch, capsys, jobs):
+    source = _write_pdf(tmp_path / "book.pdf")
+    root = tmp_path / "batch"
+    flags = ["--local-ocr-jobs", str(jobs)] if jobs is not None else []
+    calls = []
+
+    def fake_graph(command, **kwargs):
+        calls.append(command)
+        assert kwargs["env"][batch.disk_guard.ENV] == "500000000"
+        run_root = Path(command[command.index("--run-root") + 1])
+        _write_complete_hybrid_run(run_root, source=source, selected_pages=[1], total_pages=1)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(batch.subprocess, "run", fake_graph)
+    monkeypatch.setattr(batch, "_active_conversion_processes", lambda *_: [])
+    monkeypatch.setattr(batch, "_free_bytes_for_run_root", lambda _: 1_000_000_000)
+    assert batch.main([
+        "--source", str(source), "--batch-root", str(root), "--route", "hybrid",
+        "--disk-floor-bytes", "500000000", *flags,
+    ]) == 0
+    command, = calls
+    assert command[1] == str(batch.GRAPH_ADAPTER)
+    assert command.count("--local-ocr-jobs") == int(jobs is not None)
+    if flags:
+        index = command.index(flags[0])
+        assert command[index:index + 2] == flags
+    assert json.loads(capsys.readouterr().out)["strict_accepted_count"] == 1
+
+
+@pytest.mark.parametrize("route", [None, "native-only", "vision-only"])
+def test_batch_cli_rejects_explicit_local_ocr_jobs_for_non_hybrid_inputs(tmp_path, capsys, route):
+    source = _write_pdf(tmp_path / "book.pdf")
+    root = tmp_path / "batch"
+    route_args = ["--route", route] if route is not None else []
+    assert batch.main([
+        "--source", str(source), "--batch-root", str(root), *route_args, "--local-ocr-jobs", "1",
+    ]) == 2
+    assert "requires the hybrid route" in capsys.readouterr().err
+    assert not root.exists()
 
 
 def test_shortest_first_orders_by_real_page_count(tmp_path: Path, monkeypatch):
@@ -1175,7 +1277,7 @@ def test_interrupted_resume_keeps_later_rows_and_recovers_registered_packages(tm
     monkeypatch.setattr(batch, "_active_conversion_processes", lambda *_: [])
     # This queue test supplies the separate validator's verdict; the page-unit
     # replay itself is exercised with engineering evidence in another fixture.
-    monkeypatch.setattr(batch.hybrid_validator, "validate_package", lambda package, _: _read_json(
+    monkeypatch.setattr(batch.hybrid_validator, "validate_package", lambda package, _, **_kwargs: _read_json(
         package / "reports" / "validation-result.json"
     ))
 

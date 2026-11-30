@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from adapters import pdf_hybrid_output_validator as validator
+from adapters import pdf_hybrid_visual_audit as audit
 from adapters import run_pdf_batches as batch
 
 
@@ -73,7 +74,7 @@ def reader_workers(engineering_package, monkeypatch):
         counts["audit"] += 1
         return expected_report(package, pdf, selected_pages)
 
-    def validate_audit(package, pdf, report, selected_pages):
+    def validate_audit(package, pdf, report, selected_pages, *, replay_jobs=1):
         return {"status": "passed" if report == expected_report(package, pdf, selected_pages) else "failed"}
 
     def export_reader(package, report, destination):
@@ -91,7 +92,7 @@ def reader_workers(engineering_package, monkeypatch):
         return {"status": "passed", "index_sha256": batch.sha256(destination / "index.md")}
 
     monkeypatch.setattr(validator, "reader_components", lambda: (
-        SimpleNamespace(audit_package=audit_package, validate_audit=validate_audit),
+        SimpleNamespace(audit_package=audit_package, validate_audit=validate_audit, SCAN_VERSIONS=audit.SCAN_VERSIONS),
         SimpleNamespace(export_reader=export_reader, validate_reader=validate_reader),
     ))
     return counts

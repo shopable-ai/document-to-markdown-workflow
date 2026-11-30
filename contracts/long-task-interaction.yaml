@@ -1,6 +1,6 @@
 contract: long-task-interaction
 id: long-task-interaction
-version: 1.3.0
+version: 1.6.0
 human_reference: contracts/CONTRACTS.md#contract-long-task-interaction
 lifecycle_status: active
 status: active
@@ -37,6 +37,7 @@ task_state:
     - paused
     - cancelled
     - failed
+    - needs-review
     - completed
     - budget-exhausted
   process_truth:
@@ -66,7 +67,14 @@ dialogue_policy:
       hybrid-pdf: outer lifecycle plus page route and completion snapshots
       visual-pdf: outer lifecycle plus the runner current page snapshot
       workflow-a: outer lifecycle while running; terminal scope comes from final runner JSON; DOCX reports the exact package, independent validator status and document count, not rendered pages
-      pdf-collection: outer lifecycle and read-only current source, phase, checkpoint freshness, file counts and halt reason; no page history
+      pdf-collection: outer lifecycle and read-only current source, phase, checkpoint freshness, file counts and halt reason; ordinary status does not replay page records
+    timing_diagnostic:
+      opt_in: --timing for pdf-collection only
+      scope: current activation; exact registered --source may narrow to --page or show --history by attempt
+      input: frozen sources and manifest; bounded timing journals in the registered batch and packages; no PDF reads
+      output: per-stage distributions, wait, overlap, checkpoint and acceptance rates, and conditional scan-window ETA
+      unknown_when: absent or incomplete receipts; no ETA for unclassified workload or dissimilar cadence
+      independent_of: lifecycle decisions, route selection and strict acceptance
   terminal:
     max_messages: 1
     allowed_when: [completed, needs-review, cancelled, failed, budget-exhausted]
@@ -89,7 +97,7 @@ agent_orchestration:
 commands:
   entrypoint: python3 adapters/pdf_background_task.py
   start: start --task-type <approved-route> --source <file> --output-root <dir> --pages <selector>
-  status: status <run_id>
+  status: status <run_id> [--timing [--source <absolute-pdf> [--page <number>] [--history]]]
   cancel: cancel <run_id>
   resume: resume <run_id>
   resume_support:
@@ -115,6 +123,23 @@ pdf_collection:
     manual_run_id_supported: false
   admission: acquire-and-inherit-official-collection-lock-before-started
   pages: all by default; explicit selection is not proof of whole-PDF acceptance
+  concurrency_policy:
+    select_after: source-deduplication-and-strict-replay-on-each-start-or-resume; skip-still-accepted-sources
+    none: zero-remaining-sources
+    single-book-pages: one remaining PDF; up to four local page tasks within the book
+    multi-book: two or more remaining PDFs; up to four distinct books; one page pipeline per book; refill freed book slots
+    local_page_leases: four shared machine-wide leases; per-book and per-batch limits do not multiply
+    lan_visual_capacity: one independent machine-wide request slot
+    source_writers: one per registered package
+    page_extraction: native-text-quality-checks-first; use-OCR-or-visual-fallback-only-when-required-by-page-route
+    invocation_batch_size: 1; pages per invocation
+    legacy_direct_batch: stays serial by book
+  hybrid_local_ocr_jobs:
+    flag: --local-ocr-jobs <1..4>
+    default_single_book_limit: 4
+    scope: explicit override of the managed single-book hybrid local page limit; ignored in multi-book mode
+    ordered_commit: page-unit-then-route-record-in-source-page-order
+    on_disk_pause: stop-new-page-admissions; preserve-verified-page-evidence-for-resume
   start_without_launch:
     # These outcomes do not change the existing queue's lifecycle status.
     active_same_root: already-running
@@ -125,16 +150,50 @@ pdf_collection:
       fields: [existing_status, resume_command]
   resume:
     command: resume <run_id>
-    retain: [route, source_list, run_root, source_packages, min_free_bytes]
+    retain: [route, source_list, run_root, source_packages, min_free_bytes, local_ocr_jobs, scan_tessdata_dir]
+    explicit_hybrid_local_ocr_jobs_override: --local-ocr-jobs <1..4>; persist for subsequent single-book hybrid activations of this inactive task
+    explicit_hybrid_disk_floor_override: --disk-floor-bytes <bytes>; minimum 500000000; persist for later resumes of the same task
+    explicit_hybrid_scan_tessdata: --scan-tessdata-dir <dir>; require nonempty chi_sim and eng traineddata; scope TESSDATA_PREFIX to the detached task; fail before relaunch if persisted directory is unavailable
     verify_before_continuing: original-batch-registration-evidence
     refuse_if_registered_manifest_missing: true
     completed_supported: true
+    needs_review_supported: true
     completed_behavior: revalidate-in-place-and-skip-still-strict-accepted-sources
-  snapshot_fields: [batch_summary, active_source, strict_accepted_count, halt_reason, current_phase, phase_source, current_page, progress_checkpoint]
+  needs_review_scope: fresh-terminal-batch-snapshot-with-all-sources-attempted-and-only-passed-or-needs-review; does-not-increase-strict-acceptance
+  snapshot_fields: [batch_summary, concurrency, startup_revalidation, source_activity, active_source, strict_accepted_count, halt_reason, current_phase, phase_source, current_page, progress_checkpoint, local_pdf_slot_wait, local_ocr_jobs, machine_resource_policy, scan_tessdata_dir]
+  managed_snapshot:
+    batch_scheduled_sources: internal current progress list; each entry has absolute source_path, absolute package run_root, per-invocation attempt UUID and dispatch started_at
+    startup_revalidation:
+      counters: [total, checked, reused, needs_conversion, remaining]
+      timing: [started_at, finished_at, active_source, active_started_at]
+      scope: fresh-activation-only; rechecks-neither-conversion-work-nor-newly-converted-passes
+    source_activity:
+      fields: [source_path, started_at, age_seconds, active_work, waiting_work, progress_checkpoint]
+      current_work_fields: [phase, page, resource, age_seconds]
+      checkpoint: latest-source-bound-page-or-reader-OCR-cache-committed-since-dispatch; older-managed-rows-use-activation-as-lower-bound
+      scope: registered-current-dispatches-only; no-page-journal-replay; empty-work-does-not-prove-idle-or-stuck
+    concurrency:
+      mode: [single-book-pages, multi-book, none]
+      file_limit: configured-maximum-in-flight-source-invocations-for-this-activation
+      pages_per_file_limit: configured-page-pipeline-limit-per-source
+      local_page_limit: configured-shared-local-page-lease-capacity
+      remaining_at_start: distinct-sources-found-to-need-conversion-for-this-activation; null-in-early-multi-book-until-all-checks-finish
+      active_file_count: count-of-distinct-sources-with-started-work
+      active_local_page_count: count-of-distinct-source-page-pairs-with-started-local-work
+      active_sources: absolute-source-paths-with-started-work
+      waiting_sources: absolute-source-paths-waiting-for-resources-with-no-started-work
+    evidence: join-current-scheduled-invocations-with-the-bound-batch-manifest-generation; count-only-current-attempt-records-from-live-process-group-members
+    scheduled_only: not-active-or-waiting
+    active_source: compatibility-field; one-actually-active-source-or-null
+    terminal: retain-current-configuration-if-published; zero-active-counts-and-empty-source-lists
+    machine_resource_policy: refreshed-on-resume
+    current_phase: source-processing-when-active; waiting-for-resources-when-only-waiting; startup-revalidation-when-checks-are-incomplete-and-no-conversion-work-is-observed
+  legacy_snapshot: without-managed-concurrency-configuration-use-existing-single-source-observation
+  legacy_hybrid_slot_wait_phase: waiting-local-pdf-slot; requires the current package record and matching live graph worker; reports stage and wait age separately from the conversion checkpoint
   snapshot_freshness: suppress-old-inner-snapshot-counts-and-reasons-until-this-attempt-writes-one
   snapshot_observation:
-    current_page: only-from-a-matching-live-child; null-when-not-observable
-    progress_checkpoint: latest-observed-page-scan-ocr-book-or-batch checkpoint; not-acceptance-evidence
+    current_page: legacy-observation-only-from-a-matching-live-child; null-when-not-observable
+    progress_checkpoint: current-batch-checkpoint-for-managed-snapshots; latest-observed-page-scan-ocr-book-or-batch-checkpoint-for-legacy-snapshots; not-acceptance-evidence
     no_recent_checkpoint_seconds: 300
     no_recent_checkpoint_is_not_a_hang_verdict: true
     recentness_sources: current dispatch and checkpoints; no historical log replay
@@ -146,6 +205,12 @@ pdf_collection:
     below_threshold_status: paused
     recovery: free-space-then-resume-with-original-setting
     guarantees_space_during_single_pdf: false
+  explicit_hybrid_disk_floor:
+    replaces_prebook_threshold: true
+    check_when: before-book and at protected page, OCR and reader-write boundaries
+    pause_status: paused; an interrupted book is not failed or accepted
+    pause_diagnostics: disk_pause records floor, actual free bytes, phase, page when available, and projected next write
+    budget_estimate: pause before a known write would cross floor; other processes and unbounded OS writes can change space between checks
   completed_scope: one-route-batch-only; does-not-imply-cross-route-strict-acceptance
   interaction_mode: detached-silent; reuse status/cancel/resume
 

@@ -12,13 +12,22 @@ from pathlib import Path
 import re
 import shutil
 import sys
+import tempfile
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-try:
-    from lan_pdf_markdown_batch import _inspect_final_completion
-except ImportError:  # pragma: no cover - package-style imports in tests/tools
+if __package__:
+    from . import consolidate_pdf_collection_sources as consolidation
+    from . import pdf_hybrid_output_validator as hybrid
+    from . import pdf_hybrid_reader_export as projection
     from .lan_pdf_markdown_batch import _inspect_final_completion
+    from .pdf_render_clone import try_clone_render
+else:
+    import consolidate_pdf_collection_sources as consolidation
+    import pdf_hybrid_output_validator as hybrid
+    import pdf_hybrid_reader_export as projection
+    from lan_pdf_markdown_batch import _inspect_final_completion
+    from pdf_render_clone import try_clone_render
 
 
 FORMAT_VERSION = "0.2.0"
@@ -61,18 +70,15 @@ def _write_csv_atomic(path: Path, rows: list[dict[str, Any]]) -> None:
     os.replace(temporary, path)
 
 
-def _link_or_copy_atomic(source: Path, destination: Path) -> None:
+def _publish_asset_atomic(source: Path, destination: Path) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
-    temporary = destination.with_name(destination.name + ".tmp")
-    if temporary.exists():
-        temporary.unlink()
-    try:
-        os.link(source, temporary)
-    except OSError:
-        shutil.copy2(source, temporary)
-    os.replace(temporary, destination)
-    if _sha256(source) != _sha256(destination):
-        raise RuntimeError(f"published asset hash mismatch: {destination}")
+    with tempfile.TemporaryDirectory(prefix=".pdf-asset-", dir=destination.parent) as staging:
+        temporary = Path(staging) / destination.name
+        if not try_clone_render(source, temporary):
+            shutil.copy2(source, temporary)
+        if temporary.stat().st_nlink != 1 or _sha256(source) != _sha256(temporary):
+            raise RuntimeError(f"published asset hash or independence check failed: {destination}")
+        temporary.replace(destination)
 
 
 def _publish_markdown_assets(
@@ -101,8 +107,9 @@ def _publish_markdown_assets(
             raise ValueError(
                 f"multiple source assets map to one delivery path: {asset_relative}"
             )
-        published[asset_key] = source_asset
-        _link_or_copy_atomic(source_asset, delivery_root / asset_relative)
+        if previous is None:
+            _publish_asset_atomic(source_asset, delivery_root / asset_relative)
+            published[asset_key] = source_asset
         rewritten = Path(
             os.path.relpath(delivery_root / asset_relative, start=destination.parent)
         ).as_posix()
@@ -334,24 +341,143 @@ def build_collection(
     return manifest
 
 
+def _official_book(package: Path) -> tuple[Path, str, dict[str, str]]:
+    if hybrid.reader_stage_expected(package):
+        if _read_json(package / "reports/validation-result.json").get("validator") != hybrid.VALIDATOR:
+            raise ValueError(f"reader projection was not covered by hybrid replay: {package}")
+        # Consolidation already replayed the audit. Reconstruct the expected
+        # retained files and hashes so the subsequent copy can be checked.
+        audit, audit_sha = hybrid.read_reader_audit(package / hybrid.READER_AUDIT)
+        record = _read_json(package / hybrid.READER_VALIDATION)
+        expected = projection._project(package, audit)
+        index_sha = hashlib.sha256(expected.index).hexdigest()
+        if (record.get("bytes_verified") is not True or record.get("audit_sha256") != audit_sha
+                or record.get("projection_index_sha256") != index_sha):
+            raise ValueError(f"reader projection differs from replayed evidence: {package}")
+        return package / hybrid.READER_PROJECTION, index_sha, expected.files
+
+    index = projection._file(package, "index.md").read_bytes()
+    index_sha = hashlib.sha256(index).hexdigest()
+    if _read_json(package / "reports/heading-repair.json").get("index_sha256") != index_sha:
+        raise ValueError(f"index differs from replayed heading evidence: {package}")
+    _, refs = projection._scan(re.split(r"(?<=\n)|(?<=\r)(?!\n)", index.decode("utf-8")))
+    paths = {ref.target for ref in refs if ref.target != "index.md"}
+    return package, index_sha, {name: _sha256(projection._file(package, name)) for name in sorted(paths)}
+
+
+def _stage_official_collection(ledger: dict[str, Any], source_root: Path | None,
+                               delivery: Path) -> dict[str, Any]:
+    sources = ledger["sources"]
+    if not sources or ledger["status"] != "complete" or ledger["strict_accepted_count"] != len(sources):
+        raise ValueError(f"collection not published: {ledger['strict_accepted_count']}/{len(sources)} sources strictly accepted")
+    source_root = source_root or Path(os.path.commonpath([str(Path(p).parent) for p in sources]))
+    protected = [Path(p) for p in (*ledger["registered_run_roots"], ledger["source_list"],
+                                   ledger["directory_registry"], ledger["ledger_path"], *sources)]
+    conversions = Path(ledger["directory_registry"]).parent.parent
+    protected.extend((conversions / "_current", conversions / "_consolidated"))
+    if any(consolidation._overlap([delivery, path]) for path in protected):
+        raise ValueError(f"delivery root overlaps collection evidence: {delivery}")
+    if delivery.exists() or delivery.is_symlink():
+        raise FileExistsError(f"official delivery root must be new: {delivery}")
+
+    entries = []
+    for source, row in sources.items():
+        if row["status"] != "strict-accepted" or not row["selected_package_root"]:
+            raise ValueError(f"no strictly accepted registered package: {source}")
+        relative = _relative_pdf_path(Path(source), source_root)
+        entries.append((source, row, relative, relative.with_suffix("")))
+    reserved = [Path("collection-manifest.json"), Path("source-output-map.csv")]
+    if consolidation._overlap([book for _, _, _, book in entries] + reserved):
+        raise ValueError("source paths collide in official delivery layout")
+
+    rows = []
+    with tempfile.TemporaryDirectory(prefix=".pdf-collection-", dir=delivery.parent) as temporary:
+        staging = Path(temporary) / "collection"
+        staging.mkdir()
+        for number, (source, row, relative, book) in enumerate(entries, 1):
+            package = Path(row["selected_package_root"])
+            origin, index_sha, files = _official_book(package)
+            for name, digest in {"index.md": index_sha, **files}.items():
+                original = projection._file(origin, name)
+                target = staging / book / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if name == "index.md" or not try_clone_render(original, target):
+                    with original.open("rb") as reader, target.open("xb") as writer:
+                        shutil.copyfileobj(reader, writer)
+                metadata = target.stat()
+                if metadata.st_size == 0 or metadata.st_nlink != 1 or _sha256(target) != digest:
+                    raise ValueError(f"invalid or changed export file: {original}")
+            rows.append({
+                "index": number, "source_path": source, "relative_path": relative.as_posix(),
+                "source_sha256": row["source_sha256"], "run_root": str(package),
+                "source_markdown": str(origin / "index.md"), "markdown_sha256": index_sha,
+                "delivery_markdown": str(delivery / book / "index.md"),
+                "delivery_relative_path": (book / "index.md").as_posix(),
+                "delivery_asset_count": len(files), "delivery_asset_sha256": files,
+                "index_bytes": (staging / book / "index.md").stat().st_size, "status": "passed",
+            })
+        manifest = {
+            "format_version": FORMAT_VERSION, "status": "passed", "mode": "official",
+            "created_at": datetime.now().astimezone().isoformat(), "source_root": str(source_root),
+            "source_list": ledger["source_list"], "directory_registry": ledger["directory_registry"],
+            "registered_run_roots": ledger["registered_run_roots"], "ledger_path": ledger["ledger_path"],
+            "delivery_root": str(delivery), "expected_count": len(sources), "published_count": len(rows),
+            "markdown_total_bytes": sum(row["index_bytes"] for row in rows),
+            "asset_count": sum(row["delivery_asset_count"] for row in rows),
+            "mapping_csv": str(delivery / "source-output-map.csv"), "items": rows,
+        }
+        _write_csv_atomic(staging / "source-output-map.csv", rows)
+        _write_json_atomic(staging / "collection-manifest.json", manifest)
+        if delivery.exists() or delivery.is_symlink():
+            raise FileExistsError(f"official delivery root must be new: {delivery}")
+        staging.rename(delivery)
+    return manifest
+
+
+def build_official_collection(*, output_root: Path, source_root: Path | None = None,
+                              delivery_root: Path | None = None, replay_jobs: int = 1) -> dict[str, Any]:
+    output_root = output_root.expanduser().resolve(strict=True)
+    source_root = source_root.expanduser().resolve(strict=True) if source_root is not None else None
+    destination = (delivery_root or output_root / "Markdown成品").expanduser().absolute()
+    delivery = destination.parent.resolve(strict=True) / destination.name
+    manifest: dict[str, Any] = {}
+
+    def publish(ledger: dict[str, Any]) -> None:
+        manifest.update(_stage_official_collection(ledger, source_root, delivery))
+
+    consolidation.consolidate(output_root, after_refresh=publish, replay_jobs=replay_jobs)
+    return manifest
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--route-report", type=Path, required=True)
-    parser.add_argument("--results", type=Path, action="append", required=True)
-    parser.add_argument("--source-root", type=Path, required=True)
-    parser.add_argument("--delivery-root", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--output-root", type=Path, help="replay the official collection registry before publishing")
+    mode.add_argument("--route-report", type=Path, help="legacy route report (requires --results)")
+    parser.add_argument("--results", type=Path, action="append")
+    parser.add_argument("--source-root", type=Path)
+    parser.add_argument("--delivery-root", type=Path, help="official default: OUTPUT_ROOT/Markdown成品")
+    parser.add_argument("--replay-jobs", type=int, choices=consolidation.REPLAY_JOB_COUNTS,
+                        help="official read-only hybrid audit replay workers per package (default: 1)")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.output_root and args.results:
+        parser.error("--output-root cannot be combined with --results")
+    if args.route_report and args.replay_jobs is not None:
+        parser.error("--replay-jobs requires --output-root")
+    if args.route_report and not (args.results and args.source_root and args.delivery_root):
+        parser.error("legacy mode requires --results, --source-root and --delivery-root")
     try:
-        manifest = build_collection(
-            route_report=args.route_report,
-            result_paths=args.results,
-            source_root=args.source_root,
-            delivery_root=args.delivery_root,
-        )
+        if args.output_root:
+            manifest = build_official_collection(output_root=args.output_root, source_root=args.source_root,
+                                                 delivery_root=args.delivery_root, replay_jobs=args.replay_jobs or 1)
+        else:
+            manifest = build_collection(route_report=args.route_report, result_paths=args.results,
+                                        source_root=args.source_root, delivery_root=args.delivery_root)
     except Exception as exc:
         print(f"ERROR handled=true {exc}", file=sys.stderr)
         return 1

@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from adapters import page_markdown_noise_cleanup as cleanup
 
 
@@ -43,6 +45,16 @@ def explicit_profile() -> dict:
             {"id": "knowledge-library", "kind": "exact", "value": "管理知识库"},
         ],
     }
+
+
+def test_cleanup_accepts_four_digit_page_and_keeps_original_image(tmp_path: Path):
+    page = write_page(tmp_path, 1000, "<!-- page:1000 -->\n\n正文。\n\n- -1000-\n\n![原图](../assets/page-1000.png)\n")
+
+    cleanup.cleanup_directory(tmp_path, pages="1000", apply=True)
+
+    assert page.read_text(encoding="utf-8") == (
+        "<!-- page:1000 -->\n\n正文。\n\n\n![原图](../assets/page-1000.png)\n"
+    )
 
 
 def test_plan_then_apply_removes_only_confirmed_template_lines(tmp_path: Path):
@@ -176,7 +188,8 @@ def test_standalone_header_word_inside_body_is_retained_for_review(tmp_path: Pat
     ]
 
 
-def test_auto_discovery_learns_repeated_boundary_headers_and_ocr_variants(tmp_path: Path):
+@pytest.mark.parametrize("retain", [False, True])
+def test_auto_discovery_learns_repeated_boundary_headers_and_ocr_variants(tmp_path: Path, retain: bool):
     page_units = tmp_path / "page-units"
     banners = [
         "ACME Management Handbook",
@@ -210,18 +223,92 @@ Corporate Knowledge Base
         },
     }
 
-    result = cleanup.cleanup_directory(page_units, profile=profile, apply=True)
+    before = {path.name: path.read_bytes() for path in page_units.glob("*.md")}
+    result = cleanup.cleanup_directory(page_units, profile=profile, apply=True, retain_discovered_templates=retain)
 
     assert result["status"] == "passed"
+    assert result["discovered_rules"]
+    if retain:
+        assert result["counts"]["deleted_lines"] == 0
+        assert len(result["retained_discovery_matches"]) == 12
+        assert {path.name: path.read_bytes() for path in page_units.glob("*.md")} == before
+        return
     assert result["counts"]["changed_files"] == 6
     assert result["counts"]["deleted_lines"] == 12
-    assert result["discovered_rules"]
     for page in range(1, 7):
         text = (page_units / f"p{page:03d}.md").read_text(encoding="utf-8")
         assert "ACME" not in text
         assert "Corporate Knowledge Base" not in text
         assert f"# 第 {page} 页真正标题" in text
         assert f"../assets/page-{page:03d}.png" in text
+
+
+def test_discovery_keeps_repeated_body_at_both_edges_of_candidate_pool(tmp_path: Path):
+    header = "Field Guide Series\nReference Edition\n\n"
+    footer = "\nArchive Reference\nPublisher Imprint\n"
+    repeated = ("The first part of the reading exercise", "Continues onto a second wrapped line")
+    before = {}
+    expected = {}
+    paths = []
+    for page in (11, 12, 13):
+        exercise = "\n".join((*repeated, f"The exercise ends on page {page}.")) + "\n"
+        other_body = "".join(f"Other text on page {page}, row {n}.\n" for n in range(6))
+        middle = (other_body + exercise) if page != 13 else (exercise + other_body)
+        body = f"Introduction for page {page}.\n\n" + middle
+        image = f"![Original](../assets/page-{page:03d}.png)\n"
+        path = write_page(tmp_path, page, header + body + footer + image)
+        paths.append(path)
+        before[path.name] = path.read_bytes()
+        expected[path.name] = ("\n" + body + "\n" + image).encode()
+
+    scan = cleanup.cleanup_directory(tmp_path)
+
+    assert {path.name: path.read_bytes() for path in paths} == before
+    discovered = {rule["value"]: rule for rule in scan["discovered_rules"]}
+    for line in repeated:
+        assert discovered[line]["page_count"] == 3
+    assert scan["status"] == "passed"
+    assert scan["suspects"] == []
+    assert {(item["file"], item["raw"]) for item in scan["retained_discovery_matches"]} == {
+        (path.name, line) for path in paths for line in repeated
+    }
+    assert all(
+        [item["raw"] for item in file["deletions"]]
+        == ["Field Guide Series", "Reference Edition", "Archive Reference", "Publisher Imprint"]
+        for file in scan["files"]
+    )
+
+    applied = cleanup.cleanup_directory(tmp_path, apply=True)
+
+    assert applied["status"] == "passed"
+    assert applied["files"] == scan["files"]
+    assert applied["suspects"] == scan["suspects"]
+    assert applied["retained_discovery_matches"] == scan["retained_discovery_matches"]
+    assert applied["residual_high_confidence"] == scan["residual_high_confidence"] == []
+    assert all(applied["checks"].values())
+    assert {path.name: path.read_bytes() for path in paths} == expected
+
+
+def test_discovered_header_cannot_skip_a_footer_only_match(tmp_path: Path):
+    profile = {
+        "header_rules": [
+            {"id": "credits", "kind": "exact", "value": "Page Credits", "zones": ["footer"]},
+        ],
+    }
+    for page in (1, 2, 3):
+        prefix = "Page Credits\n" if page == 1 else ""
+        write_page(tmp_path, page, prefix + f"Field Guide Series\nReference Edition\n\nText for page {page}.\n")
+    first = tmp_path / "p001.md"
+    before = first.read_bytes()
+
+    applied = cleanup.cleanup_directory(tmp_path, profile=profile, apply=True)
+
+    assert applied["status"] == "needs-review"
+    assert first.read_bytes() == before
+    assert [item["raw"] for item in applied["suspects"]] == ["Page Credits"]
+    assert [item["raw"] for item in applied["retained_discovery_matches"]] == ["Field Guide Series", "Reference Edition"]
+    assert applied["residual_high_confidence"] == []
+    assert [len(file["deletions"]) for file in applied["files"]] == [0, 2, 2]
 
 
 def test_page_number_is_deleted_only_in_footer_before_original_image(tmp_path: Path):

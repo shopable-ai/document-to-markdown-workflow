@@ -105,9 +105,10 @@
 
 ## contract-long-task-interaction
 
-- contract_id: long-task-interaction；contract_version: 1.3.0；lifecycle: active；YAML: [long-task-interaction.yaml](long-task-interaction.yaml)
+- contract_id: long-task-interaction；contract_version: 1.6.0；lifecycle: active；YAML: [long-task-interaction.yaml](long-task-interaction.yaml)
 - 目的与范围：隔离后台资源消耗和对话消息预算；支持显式路线的单来源长任务及正式 `pdf-collection`。
-- I/O：输入 source 或 PDF 来源清单、pages；队列按准确批次根生成稳定 ID，不接受手工 `--run-id`。队列 `status` 返回 `batch_summary`（文件级计数）、`active_source`、`strict_accepted_count` 和 `halt_reason`。
+- I/O：输入 source 或 PDF 来源清单、pages；队列按准确批次根生成稳定 ID，不接受手工 `--run-id`。队列状态分开显示启动复验计数、逐书当前页活动与最近提交、文件级严格通过和停队原因。
+- 查询计时：`status <run_id> --timing` 只读已登记计时记录；可按书、页、尝试查墙钟、等待、缓存、重试和吞吐。旧记录缺失保持未知。[后台任务说明](../references/pdf-background-task.zh.md#按需查询计时)列出字段和 ETA 条件。
 - 状态/案例：正常 detached-silent；同根活动返回 `already-running`，其他路线持同集合锁返回 `collection-busy`，未活动已登记返回 `already-registered` 和 `existing_status`、`resume_command`。启动下一本前空间低于 `--min-free-bytes`（默认 `2147483648`）则暂停，释放空间后续跑。
 - 不变量/失效/示例：不静默改路线、不周期刷屏；取消需身份匹配，不为非托管旧队列伪造 ID 或取消命令。续跑沿用原路线、清单及包并核验登记证据；`completed` 也可原地重验并跳过仍严格验收通过的来源。磁盘检查不保证单本运行中空间充足。
 
@@ -169,9 +170,10 @@
 
 ## contract-page-markdown-unit
 
-- contract_id: page-markdown-unit；contract_version: 0.5.0；lifecycle: active；YAML: [page-markdown-unit.yaml](page-markdown-unit.yaml)
+- contract_id: page-markdown-unit；contract_version: 0.5.1；lifecycle: active；YAML: [page-markdown-unit.yaml](page-markdown-unit.yaml)
 - 目的与范围：定义单页 reader Markdown、图级回填、阶段门、确定性合并和派生预览。
 - I/O：输入当前页 Markdown/图及 metadata；输出 pNNN.md、document-temp preview 和 merge record。
+- 混合 PDF 可按实际页标把第 1 页原样提取到隔离新文件；此基线不作结构验收或后续阶段凭据。
 - 状态/案例：第1页→2–5→6–total；守卫失败停止；恢复只读取当前页。
 - 不变量/失效/示例：raw Evidence 只读、固定页序、preview 非事实源；示例 p001.md passed 后解锁小批量。
 
@@ -305,12 +307,16 @@
 
 ## contract-visual-asset-pruning
 
-- contract_id: visual-asset-pruning；contract_version: 0.6.0；lifecycle: active；YAML: [visual-asset-pruning.yaml](visual-asset-pruning.yaml)
+- contract_id: visual-asset-pruning；contract_version: 0.9.0；lifecycle: active；YAML: [visual-asset-pruning.yaml](visual-asset-pruning.yaml)
 - 目的与范围：读者视觉资产 preview/apply 决策和同步结果。
 - I/O：输入 source/pages/assets/hash；输出 kept/excluded、reason、synchronization 和 Evidence。
 - 状态/案例：preview 正常；apply 需 hash-lock 和质量门；冲突 needs-review；恢复为删除零项。
 - 不变量/失效/示例：原 source 禁删，复杂视觉 fail closed；hash 变化计划失效；示例移除纯文字冗余截图。
-- Page-hybrid：工程验收后复核终稿每一页（含原本无图页）。3.0.0 对合格扫描候选使用本地 Tesseract 与原 Apple Vision 交叉验证精确文字、阅读顺序和独立像素遮罩；验收离线重放绑定到同页终稿的证据，历史 2.0.0 不变。省图仅发生在内部 reader/ 投影，无可靠证据又无图保底的页为 needs-review；不改工程正文或旧交付。
+- Page-hybrid：工程验收后复核终稿每一页（含原本无图页）。对合格扫描候选，用本地 Tesseract 与原 Apple Vision 交叉验证精确文字、阅读顺序和独立像素遮罩。3.1.0 允许无图原生页保留纸面页码，但须有明确的无可见批注证据，且含页码的全文与来源按原序完全一致。验收离线重放同页证据；历史版本按原规则复验，不改工程正文或旧交付。没有可靠证据又无图保底的页仍为 needs-review。
+- 已核对 SHA-256 的页图超过 Pillow 的硬像素上限时，不解码，原样保留 PNG，并记录 `render-exceeds-pixel-limit`；该页不通过任何删图门。
+- 白底原生段落试验是独立的包外投影。先重放历史审计和正式副本，再要求锁定的 Poppler 证据和现场 PDFium 与完整页正文逐字同序，并核对段落边界；源页只容许不改变任何像素的白色路径与可见普通正文，锁定页图须无剩余墨迹或规则线。有插图、批注、表格、可见结构或任何未证明的页保留。每次占一个本机页名额，无新增 OCR。用 `inventory` 初筛、`build` 生成新副本、`verify` 独立重放。正式集合导出不采纳该试验；历史证据、正文和既有交付原样保留。命令见[原生段落试验](../references/pdf-hybrid-prose-trial.zh.md)。
+
+- 包外试验 v2 让旧 OCR 只因残余墨迹而漏掉、其余信号符合的页进入同一组严格证明。它单列正文已完整而视觉补充造成全文冲突的诊断；未经证实或引用非独占的页保留。复验按记录版本重放，并核对与正式副本之间只差获准省略的图行和资产。v1 与正式导出规则仍按原版本运行。
 
 ## contract-visual-reconstruction-profile
 
@@ -346,10 +352,12 @@
 
 ## contract-workflow-a-production-runtime-context
 
-- contract_id: workflow-a-production-runtime-context；contract_version: 1.3.0；lifecycle: active；YAML: [workflow-a-production-runtime-context.yaml](workflow-a-production-runtime-context.yaml)
+- contract_id: workflow-a-production-runtime-context；contract_version: 1.7.0；lifecycle: active；YAML: [workflow-a-production-runtime-context.yaml](workflow-a-production-runtime-context.yaml)
 - 目的与范围：生产执行最小上下文，避免重读需求史、完整 Workflow 和源码。
 - I/O：输入 source 或 PDF 来源清单、output/pages 和稳定接口；输出允许加载的精简契约/状态摘要。
-- 状态/案例：两份及以上 PDF（含混合输入的 PDF 子集）使用正式 `pdf-collection`；显式逐页 `hybrid`，只有预检批准才用 `native-only`。设计或 debug 不适用本契约。
+- 显式计时诊断有读取上限。只在已确定本窗口扫描工作且近期进度可比时估计剩余扫描，不把样本推广到全书或全批。记录与查询不改变资源预算、路线或验收。
+- 页图副本在支持克隆的同一卷上写时共享数据块，跨卷或不支持时复制字节。工程证据、包内读者稿和集合成品保留独立普通文件，并按原哈希和原验收规则复核。受磁盘下限保护的混合转换在实际复制前计入文件大小，登记修复继续为整包复制预留空间。
+- 状态/案例：两份及以上 PDF（含混合输入的 PDF 子集）使用正式 `pdf-collection`；显式逐页 `hybrid`，只有预检批准才用 `native-only`。确认至少两本不能跳过即可启动多书模式；其他包继续接受严格复验。设计或 debug 不适用本契约。
 - 不变量/失效/示例：不加载 discovery/.audit/archive；contract version 变化更新 snapshot；混合输入按类型分流，一来源一包；单路线批次完成不替代来源级 strict acceptance 总账。
 
 ## contract-workflow-a-source-runner

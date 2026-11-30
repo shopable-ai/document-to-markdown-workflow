@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
+
 import copy
 from dataclasses import asdict, replace
 import errno
@@ -59,6 +61,39 @@ def draw_page(path: Path, kind: str):
         draw.text((105, 315), "Visible pale letters", fill="#e5e5e5", font=font)
     im.save(path)
     return boxes
+
+
+def test_continuous_rules_respect_row_boundaries_and_keep_gaps():
+    import numpy as np
+
+    ink = np.zeros((8, 18), dtype=bool)
+    ink[0, :5] = ink[1, 1:6] = True
+    ink[2, 14:] = ink[3, :3] = True
+    ink[4, 2:7] = ink[4:6, 8:14] = True
+    ink[6, 13:] = ink[7, :] = True
+
+    assert audit._rules(ink, 5) == [
+        (0, 0, 6, 2), (2, 4, 7, 5), (8, 4, 14, 6), (13, 6, 18, 7), (0, 7, 18, 8),
+    ]
+
+
+def test_rgb_render_preserves_png_transparent_color(tmp_path):
+    import numpy as np
+
+    transparent, white = tmp_path / "transparent.png", tmp_path / "white.png"
+    key = (215, 8, 25)
+    with Image.new("RGB", (200, 240), key) as image:
+        ImageDraw.Draw(image).rectangle((42, 65, 155, 168), fill="#252589")
+        image.save(transparent, transparency=key)
+    with Image.new("RGB", (200, 240), "white") as image:
+        ImageDraw.Draw(image).rectangle((42, 65, 155, 168), fill="#252589")
+        image.save(white)
+    reference, composed = map(audit._prepare_page_raster, (white, transparent))
+
+    assert np.array_equal(composed.ink, reference.ink)
+    assert np.array_equal(composed.rule_ink, reference.rule_ink)
+    assert composed.horizontal == reference.horizontal
+    assert composed.vertical == reference.vertical
 
 
 @pytest.mark.parametrize(("kind", "body", "expected"), [
@@ -161,7 +196,7 @@ def scan_resume_package(tmp_path, monkeypatch):
                       image_size=[640, 820], rows=[[asdict(b)] for b in boxes])
 
     monkeypatch.setattr(pdf_scan_ocr, "_recognize", recognize)
-    monkeypatch.setattr(audit, "SCAN_AUDIT_MAX_WORKERS", 1)
+    monkeypatch.setattr(audit.resource_slots, "local_page_capacity", lambda: 1)
 
     def pdfinfo(command, **_kwargs):
         assert command == ["pdfinfo", str(source)]
@@ -175,6 +210,25 @@ def scan_resume_package(tmp_path, monkeypatch):
                                                   write_book_markdown=False)
 
     return root, source, pages, log, stage
+
+
+def test_resume_keeps_oversized_original_renders_without_decoding(scan_resume_package, monkeypatch):
+    root, source, pages, log, stage = scan_resume_package
+    expected = {page: audit.digest(root / f"assets/page-{page:03d}.png") for page in pages}
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 100_000)
+
+    code, result = stage()
+
+    assert (code, result["status"]) == (0, "passed")
+    report = audit.read_json(root / batch.hybrid_validator.READER_AUDIT)
+    assert not log.exists()
+    for row in report["pages"]:
+        page = row["page"]
+        assert (row["decision"], row["reader_action"], row["reason_code"]) == (
+            "retain", "retain", "render-exceeds-pixel-limit")
+        assert not any(row["gates"].values())
+        assert audit.digest(root / f"reader/assets/page-{page:03d}.png") == expected[page]
+    assert batch.hybrid_validator.validate_package(root, source)["status"] == "passed"
 
 
 def test_sigkill_in_secondary_ocr_reuses_completed_cache_and_verifies_reader(scan_resume_package):
@@ -227,6 +281,18 @@ def test_sigkill_in_secondary_ocr_reuses_completed_cache_and_verifies_reader(sca
     assert log.read_text().splitlines() == ["1", "2", "2"]
 
 
+def test_reader_replay_follows_admitted_page_capacity(scan_resume_package, monkeypatch):
+    root, source, pages, log, stage = scan_resume_package
+    assert stage()[0] == 0
+    report = audit.read_json(root / batch.hybrid_validator.READER_AUDIT)
+    monkeypatch.setattr(audit.resource_slots, "local_page_capacity", lambda: 4)
+    rejected = audit.validate_audit(root, source, report, pages, replay_jobs=5)
+    assert rejected["status"] == "failed" and rejected["diagnostics"] == ["reader audit replay jobs must be from 1 to 4"]
+    monkeypatch.setattr(audit.resource_slots, "local_page_capacity", lambda: 5)
+    assert audit.validate_audit(root, source, report, pages, replay_jobs=5)["status"] == "passed"
+    assert log.read_text().splitlines() == ["1", "2"]
+
+
 def test_secondary_ocr_disk_write_failure_does_not_commit_reader(scan_resume_package, monkeypatch):
     root, _, _, log, stage = scan_resume_package
     real_publish = pdf_scan_ocr._publish
@@ -248,6 +314,115 @@ def test_secondary_ocr_disk_write_failure_does_not_commit_reader(scan_resume_pac
     assert code == 0 and result["status"] == "passed"
     assert result["summary"]["reader_visual"]["bytes_verified"] is True
     assert log.read_text().splitlines() == ["1", "2", "2"]
+
+
+def test_scan_audit_pauses_before_uncached_ocr_and_reuses_completed_page(scan_resume_package, monkeypatch):
+    root, source, pages, log, _ = scan_resume_package
+    guard = audit.disk_guard
+    floor = guard.MINIMUM_FLOOR_BYTES
+    monkeypatch.setenv(guard.ENV, str(floor))
+    monkeypatch.setattr(guard, "free_bytes_at", lambda path: floor if path.name == "p002.json" else floor + 100_000)
+
+    with pytest.raises(guard.DiskFloorReached) as paused:
+        audit.audit_package(root, source, pages, collect_scan=True)
+
+    assert (paused.value.details["phase"], paused.value.details["page"]) == ("reader-scan-ocr", 2)
+    cache = root / audit.SCAN_CACHE
+    preserved = (cache / "p001.json").read_bytes()
+    assert sorted(p.name for p in cache.iterdir()) == ["p001.json", "p001.json.lock"]
+    assert log.read_text().splitlines() == ["1"]
+
+    slot_calls = []
+    events = []
+
+    def record_timing(phase, page, **details):
+        if phase in {"reader-scan-reused", "reader-scan-committed"}:
+            assert (cache / f"p{page:03d}.json").is_file()
+        events.append((phase, page, details))
+
+    monkeypatch.setattr(audit.resource_slots, "managed_note", record_timing)
+
+    @contextmanager
+    def scan_window():
+        slot_calls.append(("acquired", log.read_text().splitlines()))
+        try:
+            yield
+        finally:
+            slot_calls.append(("released", log.read_text().splitlines()))
+
+    windowed = dict(collect_scan=True, collect_window_pages=1, collect_window_slot=scan_window)
+    monkeypatch.setattr(guard, "free_bytes_at", lambda _path: floor + 100_000)
+    report = audit.audit_package(root, source, pages, **windowed)
+    assert (cache / "p001.json").read_bytes() == preserved
+    assert log.read_text().splitlines() == ["1", "2"]
+    assert slot_calls == [("acquired", ["1"]), ("released", ["1", "2"])]
+    assert events == [
+        ("reader-scan-reused", 1, {"status": "ok"}),
+        ("reader-scan-plan", 1, {"pages": [2], "last_source_page": 2}),
+        ("reader-scan-committed", 2, {"status": "ok"}),
+    ]
+    slot_calls.clear()
+    events.clear()
+    monkeypatch.setattr(guard, "free_bytes_at", lambda _path: pytest.fail("cached OCR is read-only"))
+    assert audit.audit_package(root, source, pages, **windowed) == report
+    assert slot_calls == []
+    assert events == [("reader-scan-reused", page, {"status": "ok"}) for page in pages]
+    events.clear()
+    assert audit.validate_audit(root, source, report, pages)["status"] == "passed"
+    assert events == []
+
+
+@pytest.mark.parametrize("protection", ["native-with-image", "known-visual-structure"])
+def test_reader_slot_only_for_eligible_uncached_scans(scan_resume_package, protection):
+    root, source, pages, log, _ = scan_resume_package
+    route_path = root / "evidence/page-routes/p001.json"
+    route = audit.read_json(route_path)
+    if protection == "native-with-image":
+        route["route"] = "native-plus-visual"
+    else:
+        route["rendered_structure"] = {"visual_structure_present": True}
+    route_path.write_text(json.dumps(route), encoding="utf-8")
+    slot_calls = []
+    observed = []
+    active = False
+    audit_page = audit.audit_page
+
+    def observe(root, page, *args, **kwargs):
+        observed.append((page, active))
+        return audit_page(root, page, *args, **kwargs)
+
+    collect_page = pdf_scan_ocr.collect
+
+    def observe_collection(*args, page, **kwargs):
+        observed.append((page, active))
+        return collect_page(*args, page=page, **kwargs)
+
+    # Cover a mixed window, where the old implementation moved both pages
+    # inside the lease because one of them required OCR.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(audit, "audit_page", observe)
+        patch.setattr(pdf_scan_ocr, "collect", observe_collection)
+
+        @contextmanager
+        def scan_window():
+            nonlocal active
+            slot_calls.append("acquired")
+            active = True
+            try:
+                yield
+                assert log.read_text().splitlines() == ["2"]
+            finally:
+                active = False
+
+        report = audit.audit_package(root, source, pages, collect_scan=True,
+                                     collect_window_pages=1, collect_window_slot=scan_window)
+    assert slot_calls == ["acquired"]
+    assert sorted(observed) == [(1, False), (2, False), (2, True)]
+    assert report["pages"][0]["reader_action"] == "retain"
+    assert not (root / audit.SCAN_CACHE / "p001.json").exists()
+    assert (root / audit.SCAN_CACHE / "p002.json").is_file()
+    assert audit.audit_package(root, source, pages) == report
+    assert audit.validate_audit(root, source, report, pages)["status"] == "passed"
 
 
 def test_empty_apple_ocr_retains_render_without_aborting_collection_or_replay(tmp_path, monkeypatch):
@@ -292,11 +467,14 @@ def test_empty_apple_ocr_retains_render_without_aborting_collection_or_replay(tm
     assert audit.digest(target / "assets/page-001.png") == image_sha
 
 
-def test_collection_is_bounded_and_ordered_but_replay_is_sequential(tmp_path, monkeypatch):
+def test_collection_and_opt_in_replay_are_bounded_and_ordered(tmp_path, monkeypatch):
     sequence = list(range(1, 10))
     source = put(tmp_path, "source.pdf", "fixture PDF")
     root = tmp_path / "engineering"
-    put(root, "index.md", "".join(f"<!-- page:{i} -->\nBody {i}\n" for i in sequence))
+    def body(page):
+        return f"Body {page}\n![Page](assets/page-{page:03d}.png)"
+
+    put(root, "index.md", "".join(f"<!-- page:{i} -->\n{body(i)}\n" for i in sequence))
     source_sha = audit.digest(source)
     caller = get_ident()
     lock = Lock()
@@ -305,11 +483,18 @@ def test_collection_is_bounded_and_ordered_but_replay_is_sequential(tmp_path, mo
     active = peak = 0
     finished = []
     sequential = []
+    parallel_replay = False
 
-    def audit_page(package, page, body, sha, *, version, collect_scan):
+    def audit_page(package, page, section, sha, *, version, collect_scan, defer_scan=None):
+        if defer_scan is not None:
+            result = {"page": page}
+            defer_scan(lambda: result.update(audit_page(package, page, section, sha, version=version,
+                                                        collect_scan=collect_scan)))
+            return result
         nonlocal active, peak
-        assert (package, body.strip(), sha) == (root, f"Body {page}", source_sha)
-        if version == audit.VERSION and collect_scan:
+        assert (package, section.strip(), sha) == (root, body(page), source_sha)
+        if version == audit.VERSION and (collect_scan or parallel_replay):
+            assert collect_scan is not parallel_replay
             with lock:
                 active += 1
                 peak = max(peak, active)
@@ -335,8 +520,37 @@ def test_collection_is_bounded_and_ordered_but_replay_is_sequential(tmp_path, mo
     assert [row["page"] for row in report["pages"]] == report["page_numbers_by_decision"]["retain"] == sequence
     assert sequential == []
 
+    slot_stages = []
+
+    @contextmanager
+    def scan_window():
+        assert active == 0
+        slot_stages.append(("acquired", len(finished)))
+        try:
+            yield
+        finally:
+            assert active == 0
+            slot_stages.append(("released", len(finished)))
+
+    finished.clear()
+    second_finished.clear()
+    windowed = audit.audit_package(root, source, sequence, collect_scan=True,
+                                   collect_window_pages=4, collect_window_slot=scan_window)
+    assert report == windowed
+    assert slot_stages == [("acquired", 0), ("released", 4), ("acquired", 4),
+                           ("released", 8), ("acquired", 8), ("released", 9)]
+
     assert audit.validate_audit(root, source, report, sequence)["status"] == "passed"
     assert sequential == [(i, audit.VERSION, False) for i in sequence]
+    parallel_replay = True
+    finished.clear()
+    second_finished.clear()
+    peak = 0
+    assert audit.validate_audit(root, source, report, sequence, replay_jobs=4)["status"] == "passed"
+    assert peak == 4
+    assert sorted(finished) == sequence and finished.index(2) < finished.index(1)
+    assert sequential == [(i, audit.VERSION, False) for i in sequence]
+    parallel_replay = False
     for version in (audit.PREVIOUS_VERSION, audit.LEGACY_VERSION):
         sequential.clear()
         audit.audit_package(root, source, sequence, version=version, collect_scan=True)
@@ -412,6 +626,9 @@ def test_package_gate_reuses_locked_coordinate_evidence_and_revalidates(tmp_path
         monkeypatch.setattr(pdf_scan_ocr, "collect", collect)
         with_second = audit.audit_package(root, source, collect_scan=True)
         assert with_second["page_numbers_by_decision"]["candidate-remove"] == [1]
+        first_scan = audit.audit_package(root, source, version=audit.FIRST_SCAN_VERSION)
+        assert first_scan == {**with_second, "version": audit.FIRST_SCAN_VERSION}
+        assert audit.validate_audit(root, source, first_scan)["status"] == "passed"
         assert audit.validate_audit(root, source, with_second)["status"] == "passed"
         assert audit.audit_package(root, source, collect_scan=True) == with_second
         copy_root = tmp_path / "reader"
@@ -420,10 +637,23 @@ def test_package_gate_reuses_locked_coordinate_evidence_and_revalidates(tmp_path
         assert not (copy_root / "assets").exists()
         assert (copy_root / "index.md").read_bytes() == index.read_bytes().replace(b"![Page](assets/page-001.png)\n", b"")
         cache = root / audit.SCAN_CACHE / "p001.json"
+        original_cache = cache.read_bytes()
+        annotation_signal = {"version": 1, "status": "complete", "candidate_count": 1}
+        route["signals"][audit.PAGE_ANNOTATION_SIGNAL] = annotation_signal
+        put(root, "evidence/page-routes/p001.json", route)
+        cache.unlink()
+        protected = audit.audit_package(root, source, collect_scan=True)
+        assert calls == [image, image] and cache.read_bytes() == original_cache
+        assert protected["pages"][0]["reader_action"] == "retain"
+        assert protected["pages"][0]["reason_code"] == "pdf-page-annotations-require-source-image"
+        assert protected["pages"][0]["gates"]["visual_clear"] is False
+        assert audit.validate_audit(root, source, protected)["status"] == "passed"
+        route["signals"].pop(audit.PAGE_ANNOTATION_SIGNAL)
+        put(root, "evidence/page-routes/p001.json", route)
         cache.write_text(cache.read_text().replace(audit.digest(evidence), "0"*64), encoding="utf-8")
         assert audit.validate_audit(root, source, with_second)["status"] == "failed"
         assert audit.audit_package(root, source, collect_scan=True)["counts"]["candidate-remove"] == 0
-        assert calls == [image]
+        assert calls == [image, image]
     evidence.write_text("{}", encoding="utf-8")
     assert audit.validate_audit(root, source, report)["status"] == "failed"
     assert audit.audit_package(root, source)["page_numbers_by_decision"]["needs-review"] == [1]
@@ -451,6 +681,20 @@ def test_scan_requires_verbatim_text_order_and_visual_clearance(tmp_path, kind, 
     assert (audit.assess_scan(primary, second, text_edit(body), image)["reader_action"] == "omit") is omit
     with pytest.raises(ValueError, match="independent"):
         audit.assess_scan(primary, primary, body, image)
+
+
+def test_scan_raster_reuse_keeps_each_ocr_mask_independent(tmp_path):
+    image = tmp_path / "page.png"
+    boxes = draw_page(image, "plain")
+    primary = audit.TextEvidence("apple-vision-cached", [[box] for box in boxes])
+    # The second engine transcribes the same text but locates a line in the
+    # wrong part of the image. The first engine's boxes cannot cover for it.
+    wrong = replace(boxes[0], y0=boxes[0].y0 - .10, y1=boxes[0].y1 - .10)
+    second = audit.TextEvidence("tesseract", [[wrong], *[[box] for box in boxes[1:]]])
+    result = audit.assess_scan(primary, second, BODY, image)
+    assert result["visual"]["clear"] is True
+    assert result["scan_comparison"]["independent_visual"]["clear"] is False
+    assert result["reader_action"] == "retain"
 
 
 @pytest.mark.parametrize(("edit", "action"), [
@@ -494,6 +738,12 @@ def test_final_native_text_gate_checks_already_unreferenced_pages(tmp_path, edit
             route["signals"]["pdf_vector_objects"] = unsafe_vector_signal
             put(root, "evidence/page-routes/p001.json", route)
             assert audit.audit_package(root, source)["unverified_no_page_image"] == [1]
+        route["signals"]["pdf_vector_objects"] = NO_VECTORS
+        route["signals"][audit.PAGE_ANNOTATION_SIGNAL] = {"version": 1, "status": "complete", "candidate_count": 1}
+        put(root, "evidence/page-routes/p001.json", route)
+        protected = audit.audit_package(root, source)
+        assert protected["unverified_no_page_image"] == [1]
+        assert protected["pages"][0]["reason_code"] == "pdf-page-annotations-require-source-image"
 
 
 def test_new_run_does_not_accept_legacy_audit_version(tmp_path):
@@ -501,3 +751,47 @@ def test_new_run_does_not_accept_legacy_audit_version(tmp_path):
     result = audit.validate_audit(tmp_path, None, {"version": audit.LEGACY_VERSION})
     assert result["status"] == "failed"
     assert "acceptance policy" in result["diagnostics"][0]
+
+
+def test_native_footer_transcription_requires_exact_source_and_annotation_clearance(tmp_path):
+    source = put(tmp_path, "input.pdf", "fixture PDF")
+    root = tmp_path / "engineering"
+    source_sha = audit.digest(source)
+    text = "Temperature -2.5 °C.\n1"
+    index = put(root, "index.md", f"<!-- page:1 -->\n\n{text}\n")
+    unit = put(root, "page-units/p001.md", index.read_text())
+    native = {"status": "passed", "page": 1, "source_sha256": source_sha,
+              "text": text, "pdf_vector_objects": NO_VECTORS, "layout": {"status": "complete",
+              "command": {"stdout": '<html><page width="100" height="100">'
+                          '<line><word xMin="10" yMin="20" xMax="90" yMax="30">Temperature -2.5 °C.</word></line>'
+                          '<line><word xMin="48" yMin="94" xMax="52" yMax="98">1</word></line></page></html>'}}}
+    route = {"page": 1, "status": "passed", "source_sha256": source_sha, "route": "native-only",
+             "page_unit_sha256": audit.digest(unit), "native_evidence": "native/p001.json",
+             "native_body_sufficient": True, "image_stats": {"image_count": 0},
+             "rendered_structure": {"status": "not-run"}, "signals": {"pdf_vector_objects": NO_VECTORS}}
+
+    def record_annotations(count):
+        if count is not None:
+            signal = {"version": 1, "status": "complete", "candidate_count": count}
+            native[audit.PAGE_ANNOTATION_SIGNAL] = route["signals"][audit.PAGE_ANNOTATION_SIGNAL] = signal
+        route["native_evidence_sha256"] = audit.digest(put(root, "native/p001.json", native))
+        put(root, "evidence/page-routes/p001.json", route)
+
+    record_annotations(None)
+    assert audit.audit_package(root, source)["unverified_no_page_image"] == [1]
+    record_annotations(0)
+    current = audit.audit_package(root, source)
+    assert current["verified_no_page_image"] == [1]
+    assert current["pages"][0]["text"]["ignored_footer_numbers"] == 0
+    assert audit.validate_audit(root, source, current)["status"] == "passed"
+    older = audit.audit_package(root, source, version=audit.FIRST_SCAN_VERSION)
+    assert older["unverified_no_page_image"] == [1]
+    assert audit.validate_audit(root, source, older)["status"] == "passed"
+    for bad in (text.replace("\n1", "\n2"), text.replace("-2.5", "2.5"), "1\nTemperature -2.5 °C."):
+        index.write_text(f"<!-- page:1 -->\n\n{bad}\n")
+        assert audit.audit_package(root, source)["unverified_no_page_image"] == [1]
+    index.write_text(f"<!-- page:1 -->\n\n{text}\n")
+    record_annotations(1)
+    protected = audit.audit_package(root, source)
+    assert protected["unverified_no_page_image"] == [1]
+    assert protected["pages"][0]["reason_code"] == "pdf-page-annotations-require-source-image"

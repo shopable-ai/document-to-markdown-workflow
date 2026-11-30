@@ -62,6 +62,16 @@ order: 11
 pytest 或独立 validator；下一阶段只要求上一阶段的页面结构守卫通过，并在规定阶段完成
 人工查看证据。失败或 `needs-review` 不能解锁下一阶段。
 
+拆分后续页时传 `--prior-gate`：第 2–5 页使用适配器 `validate` 生成的第 1 页报告；第 6 页
+起使用 `validate-small-batch` 生成的第 2、3、4、5 页完整报告，每页各传一个 `--unit`。
+只有对应页面实际完成了人工可读性检查，才在生成报告时传 `--manual-readability-passed`。
+
+混合 PDF 读者稿用 `<!-- page:N -->` 标记页界。用 `split --source-format hybrid-markers --source-document <包内 reader/index.md> --pages 1 --output <隔离新文件>` 提取原样首页；章标题不作为页界。输出只用于首页复核，不是带结构元数据的工作单元或阶段报告，不能直接传给 `merge` 或用来解锁后续页。
+
+混合 PDF 首页候选保留 `<!-- page:1 -->` 并放在隔离目录，用 `validate-hybrid-first-page --source-document <包内 reader/index.md> --candidate <隔离 p001.md> --report <包外新报告>` 比较。该命令只读取来源投影第 1 页，检查标记、链接行和原稿字符顺序，只允许版式空白与 ATX 标题前缀变化，并记录基线与候选的哈希。它不核实原稿读序是否忠实于 PDF、旧 OCR 未收录的文字或视觉事实，不写回候选与原包，也不能生成后续页的阶段凭据。
+
+历史混合包的原生第 1 页如果缺少含批注的来源图，可以单独核对补图证据。在隔离候选中逐字节复制旧读者第 1 页，在空行后追加 `![原 PDF 第 1 页（含批注）](assets/page-001.png)`，并在候选目录下存放这张含批注的 220 DPI PNG。运行 `verify-hybrid-first-page-annotation-image --package <正式包> --source <原 PDF> --candidate <隔离 p001.md> --report <包外新报告>`。它核对来源、路由、旧稿和原图像素，并确认隐藏批注时图像确有变化。回执只供第 1 页人工核对，不改变原有图片处置，不是进入下一阶段的凭据。
+
 页面修复的结构守卫由修复适配器在写回前完成，检查当前页非空、页面图链接、页面编号、
 `Unknown`/`needs-review` 边界、来源文字原子和当前页写回范围。完整资产包的独立验收仍由
 Workflow A 的 A7 负责，不属于单页 Markdown 修复步骤。

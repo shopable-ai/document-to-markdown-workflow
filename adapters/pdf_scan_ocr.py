@@ -21,6 +21,11 @@ import subprocess
 import tempfile
 import time
 
+try:
+    import pdf_disk_guard as disk_guard
+except ImportError:  # package import
+    from . import pdf_disk_guard as disk_guard
+
 
 SCHEMA = "pdf-scan-ocr"
 VERSION = "1.0.0"
@@ -310,10 +315,12 @@ def _recognize(data: bytes, record: dict) -> None:
 
 def _publish(output: Path, record: dict) -> None:
     # Atomically publish completed JSON without replacing even a non-cooperating writer.
+    payload = (json.dumps(record, ensure_ascii=False, allow_nan=False, indent=2) + "\n").encode("utf-8")
+    disk_guard.check(output, phase="reader-scan-ocr-cache", page=record["page"], write_bytes=len(payload))
     with tempfile.NamedTemporaryFile(dir=output.parent, prefix=f".{output.name}.", delete=False) as handle:
         temporary = Path(handle.name)
         try:
-            handle.write((json.dumps(record, ensure_ascii=False, allow_nan=False, indent=2) + "\n").encode("utf-8"))
+            handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
             os.link(temporary, output)

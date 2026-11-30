@@ -5,6 +5,7 @@ import multiprocessing
 import os
 from pathlib import Path
 import signal
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -18,13 +19,22 @@ class _ProcResult:
 
 
 @pytest.fixture
-def interrupted_hybrid(tmp_path, monkeypatch):
+def interrupted_hybrid(tmp_path, monkeypatch, request):
+    jobs = getattr(request, "param", 1)
     source = tmp_path / "fixture.pdf"
     source.write_bytes(b"synthetic PDF identity; no PDF tool reads it")
     source_hash = batch.sha256(source)
     log = tmp_path / "worker-calls"
     root = tmp_path / "book-package"
     root.mkdir()
+    first_page_committed = threading.Event()
+    third_page_prepared = threading.Event()
+    write_json = batch._write_json_atomic
+
+    def track_commit(path, value):
+        write_json(path, value)
+        if path == root / "evidence/page-routes/p001.json":
+            first_page_committed.set()
 
     def pdfinfo(command, **_kwargs):
         assert command == ["pdfinfo", str(source)]
@@ -48,6 +58,8 @@ def interrupted_hybrid(tmp_path, monkeypatch):
                 "text": f"Native fixture page {page}.", "nonempty_line_ids": [f"native-{page}"],
                 "table_count_pdfplumber_find_tables": 0,
             })
+            if page == 3:
+                third_page_prepared.set()
         elif adapter == str(batch.APPLE_OCR_ADAPTER):
             assert command[command.index("--pages") + 1] == "2"
             with log.open("a") as handle:
@@ -66,8 +78,10 @@ def interrupted_hybrid(tmp_path, monkeypatch):
                 "asset": {"sha256": batch.sha256(asset)}, "ocr_evidence_sha256": batch.sha256(raw),
                 "markdown": {"current_sha256": batch.sha256(unit)},
             })
-            # The worker committed its page; the book route and next page have not run.
+            # Kill after page-local evidence is saved, before the ordered route can commit.
             assert os.getpid() != parent_pid, "the resumed process must not invoke primary OCR again"
+            if jobs > 1:
+                assert first_page_committed.wait(5) and third_page_prepared.wait(5)
             os.kill(os.getpid(), signal.SIGKILL)
         elif adapter == str(batch.HEADING_REPAIR_ADAPTER):
             index = root / "index.md"
@@ -85,10 +99,12 @@ def interrupted_hybrid(tmp_path, monkeypatch):
     monkeypatch.setattr(batch, "_page_route_decision", route)
     monkeypatch.setattr(batch, "_background_process_matches", lambda *_: [])
     monkeypatch.setattr(batch, "_run_command", worker)
+    monkeypatch.setattr(batch, "_write_json_atomic", track_commit)
 
-    def run():
+    def run(*, slot_progress=None):
         return batch.run_page_batches.__wrapped__(source, tmp_path, resume_package=root, hybrid=True,
-                                                  write_book_markdown=False)
+                                                  write_book_markdown=False, local_ocr_jobs=jobs,
+                                                  hybrid_slot_progress=slot_progress)
 
     parent_pid = os.getpid()
     child = multiprocessing.get_context("fork").Process(target=run)
@@ -104,10 +120,12 @@ def interrupted_hybrid(tmp_path, monkeypatch):
 
     assert (root / "evidence/page-routes/p001.json").is_file()
     assert not (root / "evidence/page-routes/p002.json").exists()
-    assert not (root / "pages/page-003").exists()
+    assert not (root / "evidence/page-routes/p003.json").exists()
+    assert (root / "pages/page-003").is_dir() == (jobs > 1)
     return source, root, log, run
 
 
+@pytest.mark.parametrize("interrupted_hybrid", [1, 4], indirect=True)
 def test_sigkill_resumes_same_package_using_routed_page_and_primary_ocr(interrupted_hybrid, monkeypatch):
     source, root, log, run = interrupted_hybrid
     native_unit = root / "page-units/p001.md"
@@ -116,12 +134,16 @@ def test_sigkill_resumes_same_package_using_routed_page_and_primary_ocr(interrup
     raster = visual / "assets/page-002.png"
     stable_hashes = {path: batch.sha256(path) for path in (native_unit, raw, raster)}
     monkeypatch.setattr(batch, "_finalize_hybrid_reader", lambda *_a, **_k: {"status": "needs-review"})
+    monkeypatch.setenv(batch.resource_slots.SLOT_ROOT_ENV, str(root.parent / "test-slots"))
+    monkeypatch.setattr(batch, "HYBRID_LOCAL_WINDOW_PAGES", 1)
+    admissions = []
 
-    code, result = run()
+    code, result = run(slot_progress=admissions.append)
 
     assert (code, result["status"]) == (1, "needs-review")  # Fixture does not adjudicate reader semantics.
+    assert admissions == [None, None, None]  # Image probe and pages 2–3; page 1 is already routed.
     assert (result["run_id"], result["output"]) == (root.name, str(root))
-    assert log.read_text().splitlines() == ["native:1", "native:2", "primary:2", "native:3"]
+    assert sorted(log.read_text().splitlines()) == ["native:1", "native:2", "native:3", "primary:2"]
     assert {path: batch.sha256(path) for path in stable_hashes} == stable_hashes
     assert batch._read_json(root / "evidence/page-routes/p001.json")["resume_reused"] is True
     scan_route = batch._read_json(root / "evidence/page-routes/p002.json")
@@ -134,6 +156,58 @@ def test_sigkill_resumes_same_package_using_routed_page_and_primary_ocr(interrup
     assert "OCR fixture page 2." in final and "![第2页原始页面图](assets/page-002.png)" in final
     assert "Native fixture page 2." not in final
     assert batch._read_json(root / "reports/validation-result.json")["status"] == "passed"
+
+
+@pytest.mark.parametrize("decision_fields,signal", [
+    ({"native_body_sufficient": False, "native_text_chars": 20}, "sparse_native_image_retained"),
+    ({"native_body_sufficient": True, "image_stats": {"image_count": 2, "total_area_ratio": 0.01}},
+     "native_image_objects_retained"),
+])
+def test_native_retains_source_image_and_checks_it_on_resume(interrupted_hybrid, monkeypatch, decision_fields, signal):
+    source, root, log, run = interrupted_hybrid
+    original_route = batch._page_route_decision
+
+    def route(*, page, **kwargs):
+        result = original_route(page=page, **kwargs)
+        if page == 3:
+            result.update(decision_fields)
+        return result
+
+    def render(pdf, page, dpi, assets):
+        assert (pdf, page, dpi) == (source, 3, 220)
+        asset = assets / "page-003.png"
+        asset.write_bytes(b"stubbed source render")
+        return asset
+
+    monkeypatch.setattr(batch, "_page_route_decision", route)
+    monkeypatch.setattr(batch, "_render_native_source_asset", render)
+    monkeypatch.setattr(batch, "_finalize_hybrid_reader", lambda *_a, **_k: {"status": "needs-review"})
+    run()
+
+    route_path = root / "evidence/page-routes/p003.json"
+    page_path = root / "page-units/p003.md"
+    asset = root / "assets/page-003.png"
+    row = batch._read_json(route_path)
+    assert row["route"] == "native-only" and row["model_called"] is False
+    assert row["signals"][signal] is True
+    assert row["visual_asset_sha256"] == batch.sha256(asset)
+    assert page_path.read_text() == (
+        "<!-- page:3 -->\n\n![第3页原始页面图](../assets/page-003.png)\n\nNative fixture page 3.\n"
+    )
+    assert sorted(log.read_text().splitlines()) == ["native:1", "native:2", "native:3", "primary:2"]
+    reuse = dict(page=3, source_sha256=batch.sha256(source), page_unit_path=page_path, route_record_path=route_path)
+    assert batch._reusable_routed_page(**reuse)["resume_reused"] is True
+    native_evidence = Path(row["native_evidence"])
+    row["native_evidence"] = native_evidence.relative_to(root).as_posix()
+    batch._write_json_atomic(route_path, row)
+    assert batch._reusable_routed_page(**reuse)["resume_reused"] is True
+    outside = root.parent / "outside-native-evidence.json"
+    outside.write_bytes(native_evidence.read_bytes())
+    batch._write_json_atomic(route_path, {**row, "native_evidence": "../outside-native-evidence.json"})
+    assert batch._reusable_routed_page(**reuse) is None
+    batch._write_json_atomic(route_path, row)
+    asset.write_bytes(b"replaced page image")
+    assert batch._reusable_routed_page(**reuse) is None
 
 
 def test_failed_retry_cannot_rehash_stale_passed_route(interrupted_hybrid, monkeypatch):
@@ -194,8 +268,9 @@ def test_hybrid_reader_starts_only_after_final_index_and_engineering_gate(tmp_pa
 
     entered = []
 
-    def finalize(package, pdf, selected, *, previously_verified=False):
+    def finalize(package, pdf, selected, *, previously_verified=False, replay_jobs=1, slot_progress=None):
         entered.append(True)
+        assert replay_jobs == 4
         assert (package, pdf, selected) == (root, source, [1])
         assert batch._read_json(root / "reports/validation-result.json")["status"] == "passed"
         assert batch._read_json(root / "acceptance.json")["status"] == "passed"
@@ -207,13 +282,14 @@ def test_hybrid_reader_starts_only_after_final_index_and_engineering_gate(tmp_pa
 
     monkeypatch.setattr(batch, "_run_command", helper)
     monkeypatch.setattr(batch, "_finalize_hybrid_reader", finalize)
-    code, result = batch.run_page_batches.__wrapped__(source, tmp_path, resume_package=root, hybrid=True)
+    code, result = batch.run_page_batches.__wrapped__(source, tmp_path, resume_package=root,
+                                                     hybrid=True, local_ocr_jobs=4)
     assert (code, result["status"]) == ((0, "passed") if reader_passed else (1, "failed"))
     assert entered == ([True] if engineering_passed else [])
     acceptance = batch._read_json(root / "acceptance.json")
     assert acceptance["status"] == ("passed" if engineering_passed else "failed")
     if engineering_passed:
-        assert acceptance[batch.hybrid_validator.READER_AUDIT_VERSION] == "3.0.0"
+        assert acceptance[batch.hybrid_validator.READER_AUDIT_VERSION] == "3.1.0"
         assert result["summary"]["engineering_status"] == "passed"
         assert result["summary"]["reader_visual"]["status"] == ("passed" if reader_passed else "failed")
     else:
@@ -227,7 +303,8 @@ def test_hybrid_reader_starts_only_after_final_index_and_engineering_gate(tmp_pa
         assert result["summary"]["source_named_markdown"] == str(copy)
         copy.write_text("手工排版", encoding="utf-8")
 
-        code, resumed = batch.run_page_batches.__wrapped__(source, tmp_path, resume_package=root, hybrid=True)
+        code, resumed = batch.run_page_batches.__wrapped__(source, tmp_path, resume_package=root,
+                                                            hybrid=True, local_ocr_jobs=4)
 
         assert code == 0 and resumed["summary"]["source_named_markdown"] == str(copy)
         assert copy.read_text(encoding="utf-8") == "手工排版"
@@ -405,6 +482,39 @@ def test_vector_signal_corroborates_visual_even_without_raster_grid(tmp_path, mo
         assert renders == []
         assert decision["route"] == "native-only"
         assert "page_image_required" not in decision["signals"]
+
+
+@pytest.mark.parametrize("annotation, required", [
+    ({"Subtype": "Link", "Border": [0, 0, 0]}, False),
+    ({"Subtype": "Link", "BS": {"W": 0}}, False),
+    ({"Subtype": "Link", "BS": {"W": 0}, "AP": {"N": {}}}, True),
+    ({"Subtype": "Link", "Border": [0, 0, 1]}, True),
+    ({"Subtype": "Ink"}, True),
+    ({"Subtype": "Ink", "F": 2}, False),
+    (None, True),  # An unresolved element must not authorize omission.
+])
+def test_pdf_annotations_preserve_only_potentially_painted_source_marks(tmp_path, monkeypatch, annotation, required):
+    from pdfminer.psparser import LIT
+
+    if annotation is not None:
+        annotation = {**annotation, "Subtype": LIT(annotation["Subtype"])}
+    signal = batch.page_router.page_annotation_evidence([annotation])
+    assert signal["candidate_count"] == int(required)
+    monkeypatch.setattr(batch.page_router, "inspect_rendered_structure",
+                        lambda *args: pytest.fail("ordinary text does not need a structure probe"))
+    decision = batch._page_route_decision(
+        source=tmp_path / "book.pdf", page=1,
+        native_evidence={"text": "Plain text body with normal reading order. " * 8,
+                         "table_count_pdfplumber_find_tables": 0,
+                         batch.page_router.PAGE_ANNOTATION_SIGNAL: signal},
+        images=batch.page_router.PageImageStats(), image_probe={"status": "passed"},
+    )
+    assert decision["signals"][batch.page_router.PAGE_ANNOTATION_SIGNAL] == signal
+    assert decision["visual_model_required"] is False
+    assert decision["native_body_sufficient"] is True
+    assert decision["route"] == ("native-plus-visual" if required else "native-only")
+    assert decision["signals"].get("page_image_required", False) is required
+    assert decision["signals"].get("annotation_native_body_only", False) is required
 
 
 @pytest.mark.parametrize("worker_fault", [None, "missing-link", "missing-image", "missing-ocr"])
@@ -670,6 +780,171 @@ def test_page_job_failures_do_not_stop_later_pages():
     assert results[1]["page"] == 2
 
 
+def test_four_page_workers_publish_in_order_after_out_of_order_work():
+    first_window = threading.Barrier(4, timeout=5)
+    later_page_finished = threading.Event()
+    published = []
+
+    def worker(page):
+        if page <= 4:
+            first_window.wait()
+        if page == 4:
+            later_page_finished.set()
+        if page == 1 and not later_page_finished.wait(5):
+            raise TimeoutError("page 4 did not run alongside page 1")
+        if page == 2:
+            raise RuntimeError("OCR worker exited unexpectedly")
+        return {"status": "passed"}
+
+    results = batch._run_page_jobs_continue(list(range(1, 7)), worker, jobs=4, commit=published.append)
+
+    assert [record["page"] for record in published] == list(range(1, 7))
+    assert results == published
+    assert [record["status"] for record in results] == ["passed", "failed", "passed", "passed", "passed", "passed"]
+    assert results[1]["error_type"] == "RuntimeError"
+
+
+def test_four_page_workers_stop_admission_on_disk_pause_without_publishing_later_pages():
+    first_window = threading.Barrier(4, timeout=5)
+    started = []
+    published = []
+
+    def worker(page):
+        started.append(page)
+        first_window.wait()
+        if page == 1:
+            raise batch.disk_guard.DiskFloorReached(free_bytes=500_000_000, floor_bytes=500_000_000,
+                                                   phase="primary-render", page=page)
+        return {"status": "passed"}
+
+    with pytest.raises(batch.disk_guard.DiskFloorReached) as pause:
+        batch._run_page_jobs_continue(list(range(1, 9)), worker, jobs=4, commit=published.append)
+
+    assert pause.value.details["page"] == 1
+    assert sorted(started) == [1, 2, 3, 4]
+    assert published == []
+
+
+def test_hybrid_windows_release_after_ordered_commit_and_reacquire_before_more_work(tmp_path, monkeypatch):
+    monkeypatch.setenv(batch.resource_slots.SLOT_ROOT_ENV, str(tmp_path))
+    monkeypatch.setattr(batch, "HYBRID_LOCAL_WINDOW_PAGES", 4)
+    starts = threading.Barrier(4, timeout=5)
+    commits = []
+    acquisitions = []
+
+    def on_slot(stage):
+        assert stage is None
+        acquisitions.append(len(commits))
+
+    def prepare(page):
+        starts.wait()
+        if page == 5:
+            raise batch.disk_guard.DiskFloorReached(free_bytes=500_000_000, floor_bytes=500_000_000,
+                                                   phase="primary-render", page=page)
+        return {"status": "passed"}
+
+    with pytest.raises(batch.disk_guard.DiskFloorReached):
+        batch._run_hybrid_page_windows(list(range(1, 13)), prepare, jobs=4, commit=commits.append,
+                                      slot_progress=on_slot)
+    assert acquisitions == [0, 4]
+    assert [commit["page"] for commit in commits] == [1, 2, 3, 4]
+    with batch.resource_slots.acquire_local_pdf_slot(purpose="contender", blocking=False) as lease:
+        assert not lease.inherited
+
+
+@pytest.mark.parametrize(("jobs", "admitted_after"), [
+    (1, [0, 4, 8, 12, 16]), (2, [0, 8, 16]), (3, [0, 12]), (4, [0, 16]),
+])
+def test_hybrid_visual_window_counts_sequential_worker_waves(tmp_path, monkeypatch, jobs, admitted_after):
+    monkeypatch.setenv(batch.resource_slots.SLOT_ROOT_ENV, str(tmp_path))
+    committed = []
+    admissions = []
+    pages = list(range(1, 20))
+    actual = batch._run_hybrid_page_windows(
+        pages, lambda page: {"status": "passed", "route": "visual-only"},
+        jobs=jobs, commit=committed.append,
+        slot_progress=lambda stage: admissions.append(len(committed)),
+    )
+    assert admissions == admitted_after
+    assert actual == committed
+    assert [row["page"] for row in committed] == pages
+
+
+@pytest.mark.parametrize(
+    ("stop_at", "acquisitions"),
+    [(None, [0, 16]), ("render", [0, 8]), ("failure", [0, 8]), ("budget", [0, 8])],
+)
+def test_hybrid_renews_only_short_verified_native_windows(tmp_path, monkeypatch, stop_at, acquisitions):
+    from types import SimpleNamespace
+
+    monkeypatch.setenv(batch.resource_slots.SLOT_ROOT_ENV, str(tmp_path))
+    monkeypatch.setattr(batch, "HYBRID_LOCAL_WINDOW_PAGES", 4)
+    clock = [0.0]
+    monkeypatch.setattr(batch, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    admitted_after = []
+    committed = []
+
+    def prepare(page):
+        if page == 5 and stop_at == "failure":
+            raise RuntimeError("isolated page worker failure")
+        return {"status": "passed", "route": "native-only", "rendered_structure": {
+            "status": "passed" if page == 5 and stop_at == "render" else "not-run",
+        }}
+
+    def commit(item):
+        committed.append(item)
+        if item["page"] == 8 and stop_at == "budget":
+            clock[0] += batch.HYBRID_NATIVE_BURST_SECONDS
+
+    actual = batch._run_hybrid_page_windows(
+        list(range(1, 21)), prepare, jobs=4, commit=commit,
+        slot_progress=lambda stage: admitted_after.append(len(committed)),
+    )
+
+    assert admitted_after == acquisitions
+    assert [item["page"] for item in committed] == list(range(1, 21))
+    assert actual == committed
+    assert [item["page"] for item in actual if item["status"] == "failed"] == (
+        [5] if stop_at == "failure" else []
+    )
+
+
+@pytest.mark.parametrize("pause_in_cache", [False, True])
+def test_hybrid_reuse_windows_only_request_slot_for_unverified_work(tmp_path, monkeypatch, pause_in_cache):
+    monkeypatch.setenv(batch.resource_slots.SLOT_ROOT_ENV, str(tmp_path))
+    monkeypatch.setattr(batch, "HYBRID_LOCAL_WINDOW_PAGES", 4)
+    committed = []
+    acquired = []
+
+    def use_cache(page):
+        if pause_in_cache and page == 10:
+            raise batch.disk_guard.DiskFloorReached(
+                free_bytes=500_000_000, floor_bytes=500_000_000, phase="page-start", page=page,
+            )
+        return {"status": "passed", "resume_reused": True, "route": "visual-only"}
+
+    def needs_slot(page):
+        assert 5 <= page <= 8
+        return {"status": "failed" if page == 6 else "passed", "route": "visual-only"}
+
+    def run():
+        return batch._run_hybrid_page_windows(
+            list(range(1, 13)), needs_slot, jobs=4, commit=committed.append,
+            slot_progress=lambda stage: acquired.append((stage, len(committed))),
+            cached_window=lambda window: None if 6 in window else use_cache,
+        )
+
+    if pause_in_cache:
+        with pytest.raises(batch.disk_guard.DiskFloorReached) as paused:
+            run()
+        assert paused.value.details["page"] == 10
+    else:
+        assert run() == committed
+    assert acquired == [(None, 4)]
+    assert [row["page"] for row in committed] == list(range(1, 10 if pause_in_cache else 13))
+    assert [row["page"] for row in committed if row["status"] != "passed"] == [6]
+
+
 def test_completed_page_route_is_reused_without_conversion(tmp_path: Path):
     unit = tmp_path / "page-units" / "p057.md"
     route = tmp_path / "evidence" / "page-routes" / "p057.json"
@@ -793,7 +1068,7 @@ def test_completed_visual_page_uses_nested_source_hash_from_current_summary_sche
     ) == (visual, True)
 
 
-def test_copy_visual_asset_creates_the_book_level_asset(tmp_path: Path):
+def test_copy_visual_asset_creates_the_book_level_asset(tmp_path: Path, monkeypatch):
     visual = tmp_path / "visual"
     source = visual / "assets" / "page-001.png"
     source.parent.mkdir(parents=True)
@@ -805,6 +1080,39 @@ def test_copy_visual_asset_creates_the_book_level_asset(tmp_path: Path):
 
     assert copied == assets / "page-001.png"
     assert copied.read_bytes() == b"page-image"
+    assert not copied.samefile(source)
+    monkeypatch.setattr(batch, "try_clone_render", lambda *_: pytest.fail("valid existing asset must be reused"))
+    assert batch._copy_visual_asset(visual, assets, 1) == copied
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_copy_visual_asset_charges_payload_only_for_copy_fallback(tmp_path, monkeypatch, supported):
+    visual = tmp_path / "visual"
+    source = visual / "assets/page-001.png"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"page-image")
+    assets = tmp_path / "book-assets"
+    assets.mkdir()
+    target = assets / source.name
+    floor = batch.disk_guard.MINIMUM_FLOOR_BYTES
+    monkeypatch.setenv(batch.disk_guard.ENV, str(floor))
+    monkeypatch.setattr(batch.disk_guard, "free_bytes_at", lambda _: floor + 1)
+
+    def clone(original, copy):
+        if supported:
+            copy.write_bytes(original.read_bytes())
+        return supported
+
+    monkeypatch.setattr(batch, "try_clone_render", clone)
+    if supported:
+        assert batch._copy_visual_asset(visual, assets, 1) == target
+        assert target.read_bytes() == source.read_bytes()
+    else:
+        with pytest.raises(batch.disk_guard.DiskFloorReached) as paused:
+            batch._copy_visual_asset(visual, assets, 1)
+        assert paused.value.details["next_write_bytes"] == source.stat().st_size
+        assert not list(assets.iterdir())
+    assert source.read_bytes() == b"page-image"
 
 
 def test_merge_page_units_projects_visual_asset_paths_to_book_root(tmp_path: Path):
@@ -875,6 +1183,39 @@ def test_native_and_visual_supplement_merge_into_one_page_unit_without_overwrite
     assert "### 视觉补充" in merged
     assert "| 象限 | 含义 |" in merged
     assert merged.index(native) < merged.index("### 视觉补充")
+
+
+def test_native_plain_text_list_prefixes_remain_visible_to_strict_coverage():
+    from adapters import pdf_hybrid_visual_audit as audit
+
+    lines = ["来源原生正文", "- 原文中的短横", "+ 原文中的加号", "* 原文中的星号",
+             "  12. 原文序号", " 7) 另一个编号", "1.25 是小数", "    3. 四格缩进"]
+    evidence = audit.TextEvidence("poppler", [
+        [audit.Box(line, 1.0, .1, .1 + i * .1, .9, .15 + i * .1)]
+        for i, line in enumerate(lines)
+    ])
+    merged = batch._merge_page_route_unit(
+        page=69, route="native-only", native_text="\n".join(lines), visual_markdown=None,
+    )
+
+    gates, metrics = audit.coverage(evidence, merged, strict=True)
+    assert all(gates.values())
+    assert metrics["matched_rows"] == len(lines)
+    assert "  12&#46; 原文序号" in merged and " 7&#41; 另一个编号" in merged
+    assert all(line in merged for line in lines[-2:])
+    for changed in (merged.replace("&#45;", "", 1), merged.replace("12&#46;", "12.", 1),
+                    merged.replace("短横", "横", 1)):
+        rejected, _ = audit.coverage(evidence, changed, strict=True)
+        assert not rejected["character_coverage"] and not rejected["reading_order_coverage"]
+
+
+def test_visual_markdown_keeps_intended_ordered_list():
+    visual = "<!-- page:1 -->\n\n1. 核对来源\n2) 复核结果\n"
+    merged = batch._merge_page_route_unit(
+        page=1, route="native-plus-visual", native_text="另一个编号\n3. 来源原文", visual_markdown=visual,
+    )
+    assert "3&#46; 来源原文" in merged
+    assert merged.endswith("1. 核对来源\n2) 复核结果\n")
 
 
 def test_visual_only_keeps_ocr_text_that_matches_partial_native_layer():
@@ -1083,5 +1424,9 @@ def test_failed_lan_page_uses_verified_ocr_without_overwriting_attempts(
     if ocr_verified:
         unit = root / "page-units/p001.md"
         assert "OCR caption." in unit.read_text() and "../assets/page-001.png" in unit.read_text()
-        assert batch._reusable_routed_page(page=1, source_sha256=fingerprint, page_unit_path=unit,
-                                          route_record_path=route_path)["resume_reused"] is True
+        reuse = dict(page=1, source_sha256=fingerprint, page_unit_path=unit, route_record_path=route_path)
+        assert batch._reusable_routed_page(**reuse)["resume_reused"] is True
+        for key in ("native_evidence", "visual_page_unit", "visual_run_root"):
+            route[key] = Path(route[key]).relative_to(root).as_posix()
+        batch._write_json_atomic(route_path, route)
+        assert batch._reusable_routed_page(**reuse)["resume_reused"] is True

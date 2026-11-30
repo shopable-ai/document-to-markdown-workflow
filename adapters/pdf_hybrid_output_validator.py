@@ -18,6 +18,7 @@ VALIDATOR = "pdf-hybrid-output-validator"
 READER_AUDIT = Path("reports/reader-visual-audit.json")
 READER_VALIDATION = Path("reports/reader-visual-validation.json")
 READER_PROJECTION = Path("reader")
+READER_BLANK_PROOF = Path("reports/reader-blank-page-proof.v1.json")
 READER_REQUIRED = "reader_visual_projection_required"
 READER_AUDIT_VERSION = "reader_visual_audit_version"
 PAGE_MARKER = re.compile(r"^\s*<!--\s*page:\s*(\d+)\s*-->\s*$", re.MULTILINE)
@@ -147,7 +148,8 @@ def check_reader_paths(root: Path) -> None:
     reports = root / READER_AUDIT.parent
     if reports.is_symlink() or not reports.is_dir():
         raise ValueError("reader reports directory is missing or is a symlink")
-    for relative, is_directory in ((READER_AUDIT, False), (READER_VALIDATION, False), (READER_PROJECTION, True)):
+    for relative, is_directory in ((READER_AUDIT, False), (READER_VALIDATION, False),
+                                   (READER_PROJECTION, True), (READER_BLANK_PROOF, False)):
         path = root / relative
         if path_present(path) and (path.is_symlink() or not (path.is_dir() if is_directory else path.is_file())):
             raise ValueError(f"invalid reader artifact path: {relative}")
@@ -182,7 +184,44 @@ def reader_acceptance(audit_sha: str, audit: dict, reader_result: dict) -> dict:
     }
 
 
-def validate_reader_stage(root: Path, source: Path, selected_pages: list[int]) -> dict:
+def _verify_blank_proof(
+    root: Path, source: Path, audit: dict, audit_sha: str, baseline: dict, *, candidate: Path | None = None,
+) -> dict:
+    proof_path = root / READER_BLANK_PROOF
+    if candidate is not None:
+        if (candidate.is_symlink() or not candidate.is_file() or candidate.resolve().is_relative_to(root)
+                or path_present(proof_path)):
+            raise ValueError("expected a regular candidate outside the package, with no committed blank proof")
+        proof_path = candidate
+    if not path_present(proof_path):
+        return baseline
+    if baseline["status"] != "needs-review":
+        raise ValueError("blank proof cannot supplement an already complete reader stage")
+    prefix = f"{__package__}." if __package__ else ""
+    worker = import_module(prefix + "pdf_hybrid_blank_page_proof")
+    record, proof_sha = read_reader_audit(proof_path)
+    rows = record.get("pages")
+    if (record.get("schema") != worker.SCHEMA or type(record.get("version")) is not int
+            or record["version"] != 1 or not isinstance(rows, list) or not rows
+            or any(not isinstance(row, dict) or type(row.get("page")) is not int for row in rows)):
+        raise ValueError("invalid blank proof schema or page records")
+    pages = [row["page"] for row in rows]
+    actual = worker.build(root, source, audit, audit_sha, pages)
+    if json.dumps(actual, sort_keys=True) != json.dumps(record, sort_keys=True) or _digest(proof_path) != proof_sha:
+        raise ValueError("blank proof differs from independent replay")
+    remaining = [page for page in audit["unverified_no_page_image"] if page not in pages]
+    unresolved = [row for row in baseline["unresolved_pages"] if row["page"] not in pages]
+    return {**baseline, "status": "needs-review" if remaining else "passed",
+            "semantic_status": "needs-review" if unresolved else "resolved", "unresolved_pages": unresolved,
+            "blank_page_proof": str(candidate) if candidate is not None else READER_BLANK_PROOF.as_posix(),
+            "blank_page_proof_sha256": proof_sha,
+            "verified_blank_pages": pages, "unverified_no_page_image": remaining}
+
+
+def validate_reader_stage(
+    root: Path, source: Path, selected_pages: list[int], *, blank_proof_candidate: Path | None = None,
+    replay_jobs: int = 1,
+) -> dict:
     """Re-verify persisted audit and projection without trusting their acceptance record."""
     try:
         check_reader_paths(root)
@@ -194,7 +233,7 @@ def validate_reader_stage(root: Path, source: Path, selected_pages: list[int]) -
         if recorded.get("audit_sha256") != audit_sha:
             raise ValueError("reader visual audit does not match its acceptance record")
         audit_worker, export_worker = reader_components()
-        audit_check = audit_worker.validate_audit(root, source, audit, selected_pages=selected_pages)
+        audit_check = audit_worker.validate_audit(root, source, audit, selected_pages=selected_pages, replay_jobs=replay_jobs)
         if audit_check.get("status") != "passed":
             return {"status": "failed", "bytes_verified": False, "audit_validation": audit_check}
         reader_check = export_worker.validate_reader(root, audit, destination)
@@ -203,19 +242,21 @@ def validate_reader_stage(root: Path, source: Path, selected_pages: list[int]) -
         verified = reader_acceptance(audit_sha, audit, reader_check)
         if json.dumps(recorded, sort_keys=True) != json.dumps(verified, sort_keys=True):
             raise ValueError("reader visual acceptance record does not match independent verification")
-        return verified
-    except (OSError, ValueError, ImportError, RuntimeError, KeyError) as exc:
+        return _verify_blank_proof(root, source, audit, audit_sha, verified, candidate=blank_proof_candidate)
+    except (OSError, ValueError, ImportError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         return {"status": "failed", "bytes_verified": False, "error": str(exc)}
 
 
-def validate_package(root: Path, source: Path) -> dict:
+def validate_package(root: Path, source: Path, *, blank_proof_candidate: Path | None = None,
+                     replay_jobs: int = 1) -> dict:
     root, source = root.resolve(), source.resolve()
     engineering = validate_engineering_package(root, source)
-    if not reader_stage_expected(root):
+    if not reader_stage_expected(root) and blank_proof_candidate is None:
         return engineering
     if engineering["status"] != "passed":
         return {**engineering, "engineering_status": "failed", "reader_visual": {"status": "not-run"}}
-    reader = validate_reader_stage(root, source, engineering["selected_pages"])
+    reader = validate_reader_stage(root, source, engineering["selected_pages"],
+                                   blank_proof_candidate=blank_proof_candidate, replay_jobs=replay_jobs)
     return {
         **engineering,
         "status": reader["status"],
@@ -229,8 +270,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run_root", type=Path)
     parser.add_argument("--source", required=True, type=Path)
+    parser.add_argument("--blank-proof-candidate", type=Path,
+                        help="verify a candidate outside the package, without writing or accepting it in the collection")
     args = parser.parse_args()
-    result = validate_package(args.run_root, args.source)
+    result = validate_package(args.run_root, args.source, blank_proof_candidate=args.blank_proof_candidate)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result["status"] == "passed" else 1
 

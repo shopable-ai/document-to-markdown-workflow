@@ -288,7 +288,7 @@ def test_page_unit_contract_uses_minimum_edit_surface_and_preserves_fallback():
     backfill = joined(contract["rules"]["visual_asset_backfill"])
     merge = joined(contract["rules"]["deterministic_merge"])
 
-    assert contract["version"] == "0.5.0"
+    assert contract["version"] == "0.5.3"
     assert "结构化图示（Mermaid）" in contract["optional_sections"]
     assert "page-unit" in backfill
     assert "Mermaid" in backfill and "PNG fallback" in backfill

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import asdict, dataclass
 import errno
 import hashlib
@@ -17,15 +18,34 @@ from pathlib import Path
 import re
 import tempfile
 import unicodedata
+from typing import TYPE_CHECKING, Callable, TypeVar
 from urllib.parse import unquote
 import xml.etree.ElementTree as ET
 
+if TYPE_CHECKING:
+    import numpy as np
+
+try:
+    import pdf_disk_guard as disk_guard
+    import pdf_resource_slots as resource_slots
+except ImportError:  # package import
+    from . import pdf_disk_guard as disk_guard
+    from . import pdf_resource_slots as resource_slots
+
+try:
+    from pdf_route_detection import PAGE_ANNOTATION_SIGNAL, page_annotations_require_image
+except ImportError:  # package import
+    from .pdf_route_detection import PAGE_ANNOTATION_SIGNAL, page_annotations_require_image
+
 SCHEMA = "pdf-hybrid-reader-visual-audit"
-VERSION = "3.0.0"
+VERSION = "3.1.0"
+FIRST_SCAN_VERSION = "3.0.0"
 PREVIOUS_VERSION = "2.0.0"
 LEGACY_VERSION = "1.0.0"
+SCAN_VERSIONS = frozenset({VERSION, FIRST_SCAN_VERSION})
+SUPPORTED_VERSIONS = SCAN_VERSIONS | {PREVIOUS_VERSION, LEGACY_VERSION}
 SCAN_CACHE = Path("evidence/reader-scan-ocr")
-SCAN_AUDIT_MAX_WORKERS = 4
+_T = TypeVar("_T")
 MARKER = re.compile(r"^[ \t]*<!--\s*page:(\d+)\s*-->[ \t]*\r?$", re.M)
 IMAGE = re.compile(r"!\[[^\]\n]*\]\([ \t]*(?:<([^>\n]+)>|([^\s)]+))(?:[ \t]+[^)\n]*)?\)")
 PAGE_IMAGE = re.compile(r"(?:^|/)page-(\d+)\.png$", re.I)
@@ -108,8 +128,9 @@ def footer_number(row: list[Box]) -> bool:
             and re.fullmatch(r"(?:[0-9]{1,4}|[-–—·•][0-9]{1,4}[-–—·•]|\([0-9]{1,4}\))", value) is not None)
 
 
-def coverage(evidence: TextEvidence, markdown: str, *, strict: bool = False) -> tuple[dict, dict]:
-    rows = [row for row in evidence.rows if not footer_number(row)]
+def coverage(evidence: TextEvidence, markdown: str, *, strict: bool = False,
+             include_footer_numbers: bool = False) -> tuple[dict, dict]:
+    rows = evidence.rows if include_footer_numbers else [row for row in evidence.rows if not footer_number(row)]
     body = markdown_text(markdown, strict=strict)
     normalization = strict_norm if strict else norm
     lines = [normalization("".join(box.text for box in row)) for row in rows]
@@ -188,30 +209,60 @@ def _rules(mask, minimum: int) -> list[tuple[int, int, int, int]]:
     """Find genuine continuous thin rules, including one-pixel lines."""
     import numpy as np
 
-    prefix = np.pad(np.cumsum(mask, axis=1, dtype=np.uint16), ((0, 0), (1, 0)))
-    hits = prefix[:, minimum:] - prefix[:, :-minimum] == minimum
+    height, width = mask.shape
+    if not height or not width or minimum > width:
+        return []
+    # Outside each row the mask is false. The transitions therefore come in
+    # start/end pairs within that row, even when a rule reaches either edge.
+    stride = width + 1
+    transitions = np.empty((height, stride), dtype=bool)
+    transitions[:, 0], transitions[:, -1] = mask[:, 0], mask[:, -1]
+    np.logical_xor(mask[:, :-1], mask[:, 1:], out=transitions[:, 1:-1])
+    edges = np.flatnonzero(transitions)
+    starts, ends = edges[::2], edges[1::2]
+    long_enough = ends - starts >= minimum
     out = []
-    for y in np.flatnonzero(hits.any(axis=1)):
-        span = np.flatnonzero(hits[y])
-        for group in np.split(span, 1 + np.flatnonzero(np.diff(span) > 1)):
-            x0, x1 = int(group[0]), int(group[-1]) + minimum
-            if out and out[-1][3] == y and abs(out[-1][0] - x0) < 5 and abs(out[-1][2] - x1) < 5:
-                a, b, c, _ = out.pop()
-                out.append((min(a, x0), b, max(c, x1), int(y) + 1))
-            else:
-                out.append((x0, int(y), x1, int(y) + 1))
+    for start, end in zip(starts[long_enough], ends[long_enough]):
+        y, x0 = divmod(int(start), stride)
+        x1 = int(end) % stride
+        if out and out[-1][3] == y and abs(out[-1][0] - x0) < 5 and abs(out[-1][2] - x1) < 5:
+            a, b, c, _ = out.pop()
+            out.append((min(a, x0), b, max(c, x1), y + 1))
+        else:
+            out.append((x0, y, x1, y + 1))
     return out
 
 
-def visual_metrics(image_path: Path, evidence: TextEvidence, *, scan_guard: bool = False) -> dict:
+@dataclass(frozen=True)
+class _PageRaster:
+    ink: np.ndarray
+    rule_ink: np.ndarray
+    horizontal: list[tuple[int, int, int, int]]
+    vertical: list[tuple[int, int, int, int]]
+
+
+class _OversizedPageRaster(ValueError):
+    pass
+
+
+def _prepare_page_raster(image_path: Path) -> _PageRaster:
     import numpy as np
     from PIL import Image, ImageFilter
 
-    with Image.open(image_path) as source:
+    try:
+        source_image = Image.open(image_path)
+    except Image.DecompressionBombError as exc:
+        raise _OversizedPageRaster(str(exc)) from exc
+    with source_image as source:
         source.thumbnail((1800, 1800), Image.Resampling.LANCZOS)
-        rgba = source.convert("RGBA")
-        rgb = Image.new("RGB", rgba.size, "white")
-        rgb.paste(rgba, mask=rgba.getchannel("A"))
+        if source.mode == "RGB" and source.info.get("transparency") is None:
+            # A fully opaque RGB render is unchanged by white compositing.
+            source.load()
+            rgb = source
+        else:
+            rgba = source.convert("RGBA")
+            rgb = Image.new("RGB", rgba.size, "white")
+            rgb.paste(rgba, mask=rgba.getchannel("A"))
     gray = rgb.convert("L")
     lum = np.asarray(gray, dtype=np.int16)
     h, w = lum.shape
@@ -225,6 +276,24 @@ def visual_metrics(image_path: Path, evidence: TextEvidence, *, scan_guard: bool
     colored = chroma >= max(24, tint + 16)
     ink = (contrast >= 16) | (lum <= min(170, int(np.percentile(lum[::8, ::8], 88)) - 38)) | colored
     rule_ink = (contrast >= 8) | ink
+    horizontal = _rules(rule_ink, max(24, round(w * .075)))
+    vertical = [(y0, x0, y1, x1) for x0, y0, x1, y1 in _rules(rule_ink.T, max(24, round(h * .055)))]
+    return _PageRaster(ink, rule_ink, horizontal, vertical)
+
+
+def visual_metrics(image_path: Path, evidence: TextEvidence, *, scan_guard: bool = False) -> dict:
+    return _visual_metrics(_prepare_page_raster(image_path), evidence, scan_guard=scan_guard)
+
+
+def _visual_metrics(raster: _PageRaster, evidence: TextEvidence, *, scan_guard: bool = False) -> dict:
+    import numpy as np
+
+    # Edge exclusions depend on this engine's rows. Never share mutated masks
+    # between the primary and independent coverage checks.
+    ink = raster.ink.copy()
+    rule_ink = raster.rule_ink.copy() if scan_guard else raster.rule_ink
+    h, w = ink.shape
+    horizontal, vertical = raster.horizontal, raster.vertical
     covered = np.zeros((h, w), dtype=bool)
     pad = max(2, round(min(w, h) * .004))
     body = [b for row in evidence.rows if not footer_number(row) for b in row]
@@ -234,8 +303,6 @@ def visual_metrics(image_path: Path, evidence: TextEvidence, *, scan_guard: bool
             y0, y1 = max(0, int(b.y0*h)-pad), min(h, math.ceil(b.y1*h)+pad)
             covered[y0:y1, x0:x1] = True
 
-    horizontal = _rules(rule_ink, max(24, round(w * .075)))
-    vertical = [(y0, x0, y1, x1) for x0, y0, x1, y1 in _rules(rule_ink.T, max(24, round(h * .055)))]
     def crosses(a, b):
         return a[0] <= b[2]+2 and b[0] <= a[2]+2 and a[1] <= b[3]+2 and b[1] <= a[3]+2
 
@@ -301,8 +368,13 @@ def visual_metrics(image_path: Path, evidence: TextEvidence, *, scan_guard: bool
 
 def classify(evidence: TextEvidence, markdown: str, image_path: Path, *, route_hint: bool = False,
              strict: bool = False) -> dict:
+    return _classify(evidence, markdown, _prepare_page_raster(image_path), route_hint=route_hint, strict=strict)
+
+
+def _classify(evidence: TextEvidence, markdown: str, raster: _PageRaster, *, route_hint: bool,
+              strict: bool) -> dict:
     gates, metrics = coverage(evidence, markdown, strict=strict)
-    visual = visual_metrics(image_path, evidence)
+    visual = _visual_metrics(raster, evidence)
     gates["visual_clear"] = visual["clear"] and not route_hint
     if all(gates.values()):
         decision, reason = "candidate-remove", "text-covered-no-visual-increment"
@@ -370,8 +442,9 @@ def cached_native(root: Path, route: dict, page: int, source_sha: str, *, strict
     if (route.get("native_evidence_sha256") != sha(raw) or payload.get("page") != page
             or payload.get("source_sha256") != source_sha):
         raise ValueError("native evidence fingerprint mismatch")
-    if strict and (route.get("signals") or {}).get("pdf_vector_objects") != payload.get("pdf_vector_objects"):
-        raise ValueError("route vector signals do not match their source evidence")
+    if strict and any((route.get("signals") or {}).get(key) != payload.get(key)
+                      for key in ("pdf_vector_objects", PAGE_ANNOTATION_SIGNAL)):
+        raise ValueError("route visual signals do not match their source evidence")
     return native_rows(payload, strict=strict), {str(path.relative_to(root)): sha(raw)}
 
 
@@ -406,6 +479,10 @@ def _disagreement(evidence: TextEvidence, body: str) -> dict:
 
 
 def assess_scan(primary: TextEvidence, second: TextEvidence, body: str, image: Path) -> dict:
+    return _assess_scan(primary, second, body, _prepare_page_raster(image))
+
+
+def _assess_scan(primary: TextEvidence, second: TextEvidence, body: str, raster: _PageRaster) -> dict:
     if primary.engine != "apple-vision-cached" or second.engine != "tesseract":
         raise ValueError("scan comparison requires independent recognition families")
     primary_gates, primary_text = coverage(primary, body, strict=True)
@@ -413,8 +490,8 @@ def assess_scan(primary: TextEvidence, second: TextEvidence, body: str, image: P
     gates = {name: primary_gates[name] and second_gates[name] for name in GATES[:3]}
     # A union of the masks can erase missed ink, and whole-line boxes can
     # straddle unrelated marks. Require independent clearance on both masks.
-    primary_visual = visual_metrics(image, primary, scan_guard=True)
-    second_visual = visual_metrics(image, second, scan_guard=True)
+    primary_visual = _visual_metrics(raster, primary, scan_guard=True)
+    second_visual = _visual_metrics(raster, second, scan_guard=True)
     gates["visual_clear"] = primary_visual["clear"] and second_visual["clear"]
     decision, reason, action = "needs-review", "scan-text-disagreement", "retain"
     if all(gates.values()):
@@ -459,7 +536,8 @@ def verify_scan_recovery(original: bytes, primary: TextEvidence, second: TextEvi
 
 
 def _audit_scan(root: Path, page: int, body: str, source_sha: str, image: Path,
-                primary: TextEvidence, record: dict, *, collect_scan: bool) -> dict:
+                primary: TextEvidence, record: dict, raster: _PageRaster, *, collect_scan: bool,
+                observe_cache: bool = False) -> dict:
     try:
         from . import pdf_scan_ocr
     except ImportError:  # direct script
@@ -479,12 +557,18 @@ def _audit_scan(root: Path, page: int, body: str, source_sha: str, image: Path,
             raise ValueError("unverified primary OCR engine")
         binding = {"source_sha": source_sha, "page": page, "asset_sha": record["asset_sha256"],
                    "primary_sha": record["evidence_sha256"][primary_ref], "final_sha": record["body_sha256"]}
-        if collect_scan and not path.exists():
-            pdf_scan_ocr.collect(image, path, **binding)
+        fresh = collect_scan and not path.exists()
+        if fresh:
+            with resource_slots.managed_work("reader-scan-ocr", page, local=True):
+                disk_guard.check(path, phase="reader-scan-ocr", page=page)
+                pdf_scan_ocr.collect(image, path, **binding)
         evidence_sha = digest(path)
         payload = pdf_scan_ocr.load(path, **binding)
         if digest(path) != evidence_sha:
             raise ValueError("scan OCR evidence changed during validation")
+        if fresh or collect_scan or observe_cache:
+            resource_slots.managed_note("reader-scan-committed" if fresh else "reader-scan-reused",
+                                        page, status=payload["status"])
         record["evidence_sha256"][ref] = evidence_sha
         record["scan_evidence_status"] = payload["status"]
         record["scan_evidence_reason"] = payload["reason_code"]
@@ -494,7 +578,7 @@ def _audit_scan(root: Path, page: int, body: str, source_sha: str, image: Path,
             raise ValueError("not an independent OCR family")
         second = TextEvidence("tesseract", [[Box(**word) for word in row] for row in payload["rows"]],
                               payload["status"] == "layout_uncertain")
-        record.update(assess_scan(primary, second, body, image))
+        record.update(_assess_scan(primary, second, body, raster))
         if record["reason_code"] == "scan-text-disagreement":
             try:
                 from . import pdf_scan_digit_recovery as recovery
@@ -524,13 +608,18 @@ def _audit_scan(root: Path, page: int, body: str, source_sha: str, image: Path,
     return record
 
 
-def _audit_unrendered_native(root: Path, page: int, body: str, source_sha: str, route: dict, record: dict) -> dict:
+def _audit_unrendered_native(root: Path, page: int, body: str, source_sha: str, route: dict, record: dict,
+                             *, version: str) -> dict:
     """Verify a page already assembled without a render; do not silently approve it."""
     record.update(decision="needs-review", reader_action="no-reference-unverified",
                   reason_code="unproven-native-fast-path", gates=dict.fromkeys(GATES, False),
                   independent_text_evidence=False)
     signals = route.get("signals") or {}
     rendered = route.get("rendered_structure") or {}
+    annotations = signals.get(PAGE_ANNOTATION_SIGNAL)
+    if page_annotations_require_image(annotations):
+        record["reason_code"] = "pdf-page-annotations-require-source-image"
+        return record
     if (route.get("route") != "native-only" or route.get("native_body_sufficient") is not True
             or (route.get("image_stats") or {}).get("image_count") != 0 or signals.get("pdfimages_probe")
             or signals.get("page_image_required") is True
@@ -546,6 +635,14 @@ def _audit_unrendered_native(root: Path, page: int, body: str, source_sha: str, 
         record["evidence_diagnostics"] = [f"cached_native:{type(exc).__name__}"]
         return record
     gates, metrics = coverage(evidence, body, strict=True)
+    # A faithfully transcribed footer must not count as extra text. Require
+    # the exact full-page sequence, and explicit, hash-bound annotation proof
+    # before applying this path to an unrendered page.
+    if (version == VERSION and annotations is not None and metrics["ignored_footer_numbers"]
+            and not all(gates.values())):
+        complete_gates, complete_metrics = coverage(evidence, body, strict=True, include_footer_numbers=True)
+        if all(complete_gates.values()):
+            gates, metrics = complete_gates, complete_metrics
     gates["visual_clear"] = True
     record.update(gates=gates, text=metrics, evidence_sha256=hashes, independent_text_evidence=True)
     if all(gates.values()):
@@ -555,8 +652,21 @@ def _audit_unrendered_native(root: Path, page: int, body: str, source_sha: str, 
     return record
 
 
+def _page_image_references(body: str) -> list[str]:
+    refs = (unquote(match.group(1) or match.group(2)) for match in IMAGE.finditer(body))
+    return [ref for ref in refs if PAGE_IMAGE.search(ref)]
+
+
+def _route_visual_hint(route: dict, *, strict: bool) -> bool:
+    rendered = route.get("rendered_structure") or {}
+    return (rendered.get("visual_structure_present") is True
+            or (strict and ((route.get("table_detection") or {}).get("present") is True
+                            or not _no_vector_candidates(route.get("signals") or {}))))
+
+
 def audit_page(root: Path, page: int, body: str, source_sha: str, *, version: str = VERSION,
-               collect_scan: bool = False) -> dict:
+               collect_scan: bool = False,
+               defer_scan: Callable[[Callable[[], None]], None] | None = None) -> dict:
     strict = version != LEGACY_VERSION
     route_path = package_path(root, f"evidence/page-routes/p{page:03d}.json")
     raw_route = route_path.read_bytes()
@@ -565,13 +675,12 @@ def audit_page(root: Path, page: int, body: str, source_sha: str, *, version: st
     if (route.get("page") != page or route.get("status") != "passed" or route.get("source_sha256") != source_sha
             or route.get("page_unit_sha256") != digest(unit)):
         raise ValueError(f"unverified page unit or route evidence: page {page}")
-    refs = [unquote(m.group(1) or m.group(2)) for m in IMAGE.finditer(body)]
-    refs = [ref for ref in refs if PAGE_IMAGE.search(ref)]
+    refs = _page_image_references(body)
     record = {"page": page, "asset": None, "asset_sha256": None, "gates": {},
               "route_sha256": sha(raw_route), "body_sha256": sha(body.encode()),
               "evidence_sha256": {}, "decision": "retain", "reason_code": "no-page-image-reference"}
     if not refs:
-        return _audit_unrendered_native(root, page, body, source_sha, route, record) if strict else record
+        return _audit_unrendered_native(root, page, body, source_sha, route, record, version=version) if strict else record
     asset = f"assets/page-{page:03d}.png"
     if refs != [asset]:
         raise ValueError(f"unexpected, duplicate or cross-page reference: page {page}")
@@ -581,30 +690,48 @@ def audit_page(root: Path, page: int, body: str, source_sha: str, *, version: st
         raise ValueError(f"page render hash mismatch: page {page}")
     record.update(asset=asset, asset_sha256=asset_sha, decision="needs-review",
                   reason_code="text-or-geometry-evidence-unavailable", gates=dict.fromkeys(GATES, False))
-    rendered = route.get("rendered_structure") or {}
-    route_hint = rendered.get("visual_structure_present") is True
+    route_hint = _route_visual_hint(route, strict=strict)
     if strict:
         record.update(reader_action="retain", independent_text_evidence=False)
-        route_hint = (route_hint or (route.get("table_detection") or {}).get("present") is True
-                      or not _no_vector_candidates(route.get("signals") or {}))
     images = route.get("image_stats") or {}
     methods = []
     signals = route.get("signals") or {}
+    annotation_image = strict and page_annotations_require_image(signals.get(PAGE_ANNOTATION_SIGNAL))
     if (route.get("native_body_sufficient") is True and images.get("image_count") == 0
             and not signals.get("pdfimages_probe")
             and (not strict or ((signals.get("native_text_visibility") or {}).get("status") in {None, "unknown", "visible"}
-                                and signals.get("page_image_required") is not True))):
+                                and (signals.get("page_image_required") is not True
+                                     or (annotation_image and signals.get("annotation_native_body_only") is True))))):
         methods.append(cached_native)
     # No image-object count test for scanned pages, including PDF with a hidden OCR layer.
     methods.append(cached_apple)
     errors = []
+
+    def finish() -> None:
+        if errors:
+            record["evidence_diagnostics"] = errors
+        if annotation_image:
+            record["gates"]["visual_clear"] = False
+            if record["reader_action"] == "omit":
+                record.update(decision="retain", reader_action="retain",
+                              reason_code="pdf-page-annotations-require-source-image")
+
+    raster = None
     for method in methods:
         try:
             if method is cached_native:
                 evidence, hashes = method(root, route, page, source_sha, strict=strict)
             else:
                 evidence, hashes = method(root, route, page, source_sha, asset_sha)
-            assessment = classify(evidence, body, image_path, route_hint=route_hint, strict=strict)
+            if raster is None:
+                raster = _prepare_page_raster(image_path)
+            assessment = _classify(evidence, body, raster, route_hint=route_hint, strict=strict)
+        except _OversizedPageRaster:
+            # The route already binds the original PNG. Preserve it without
+            # decoding it or claiming that any omission gate passed.
+            record.update(decision="retain", reason_code="render-exceeds-pixel-limit",
+                          evidence_sha256=hashes)
+            break
         except (OSError, ValueError, KeyError, TypeError, AttributeError, ImportError, ET.ParseError) as exc:
             errors.append(f"{method.__name__}:{type(exc).__name__}")
             continue
@@ -620,25 +747,46 @@ def audit_page(root: Path, page: int, body: str, source_sha: str, *, version: st
                 record.update(decision="needs-review", reason_code="independent-text-evidence-missing")
         # Dense unexplained ink alone can be a missed text column (e.g. a
         # scanned contents page). Only positive route/rule evidence skips OCR.
-        if (version == VERSION and method is cached_apple and _is_scan_candidate(route)
+        if (version in SCAN_VERSIONS and method is cached_apple and _is_scan_candidate(route)
                 and not route_hint and not assessment["visual"]["intersecting_rules"]):
-            _audit_scan(root, page, body, source_sha, image_path, evidence, record, collect_scan=collect_scan)
+            if collect_scan and defer_scan is not None:
+                try:
+                    cached = (root / SCAN_CACHE / f"p{page:03d}.json").is_file()
+                except OSError:
+                    cached = False  # Let _audit_scan record its usual diagnostic.
+                if not cached:
+                    def complete_scan() -> None:
+                        _audit_scan(root, page, body, source_sha, image_path, evidence, record, raster, collect_scan=True)
+                        finish()
+                    defer_scan(complete_scan)
+                    return record
+                # A cache-only worker never writes even if its input is removed.
+                collect_scan = False
+            _audit_scan(root, page, body, source_sha, image_path, evidence, record, raster,
+                        collect_scan=collect_scan, observe_cache=defer_scan is not None)
         # Never let a second engine erase missing characters or visual evidence
         # detected by an already trusted native layer. Fall back only when that
         # layer itself is unavailable/inconsistent (caught above).
         break
-    if errors:
-        record["evidence_diagnostics"] = errors
+    finish()
     return record
 
 
 def audit_package(package: Path, source: Path | None = None, selected_pages: list[int] | None = None,
-                  *, version: str | None = None, collect_scan: bool = False) -> dict:
+                  *, version: str | None = None, collect_scan: bool = False, replay_jobs: int = 1,
+                  collect_window_pages: int = 0,
+                  collect_window_slot: Callable[[], AbstractContextManager] | None = None) -> dict:
+    # This is four in production; only the admitted offline arm may use five.
+    capacity = resource_slots.local_page_capacity()
+    if type(replay_jobs) is not int or not 1 <= replay_jobs <= capacity:
+        raise ValueError(f"reader audit replay jobs must be from 1 to {capacity}")
+    if collect_window_slot is not None and (not collect_scan or collect_window_pages < 1):
+        raise ValueError("reader scan slot requires a positive collection window")
     root = package.resolve()
     if version is None:
         lock = root / "acceptance.json"
         version = (read_json(lock).get("reader_visual_audit_version") if lock.is_file() else None) or VERSION
-    if version not in {VERSION, PREVIOUS_VERSION, LEGACY_VERSION}:
+    if version not in SUPPORTED_VERSIONS:
         raise ValueError("unsupported page-hybrid reader audit version")
     content = package_path(root, "index.md").read_bytes()
     index_sha = sha(content)
@@ -648,32 +796,69 @@ def audit_package(package: Path, source: Path | None = None, selected_pages: lis
     if (not sequence or sequence != sorted(set(sequence)) or min(sequence) < 1
             or (selected_pages is not None and selected_pages != sequence)):
         raise ValueError("missing, unordered, duplicate or unexpected Markdown page markers")
-    if any(PAGE_IMAGE.search(unquote(m.group(1) or m.group(2))) for m in IMAGE.finditer(markdown[:markers[0].start()])):
+    if _page_image_references(markdown[:markers[0].start()]):
         raise ValueError("page render reference outside any page")
     source_path, source_sha, source_mode = source_fingerprint(root, source, index_sha, sequence)
 
-    def audit_section(i: int) -> dict:
+    def section_body(i: int) -> str:
         end = markers[i + 1].start() if i + 1 < len(markers) else len(markdown)
-        return audit_page(root, sequence[i], markdown[markers[i].end():end], source_sha,
-                          version=version, collect_scan=collect_scan)
+        return markdown[markers[i].end():end]
 
-    if collect_scan and version == VERSION and len(sequence) > 1:
-        # Collection is page-local (and Tesseract itself is single-threaded).
-        # Keep only a worker-sized window in flight; serialize results in page order.
-        workers = min(SCAN_AUDIT_MAX_WORKERS, len(sequence))
-        remaining = iter(range(len(sequence)))
+    def audit_section(i: int, collect: bool) -> dict:
+        return audit_page(root, sequence[i], section_body(i), source_sha,
+                          version=version, collect_scan=collect)
+
+    def prepare_section(i: int) -> tuple[dict, list[Callable[[], None]]]:
+        pending_scan: list[Callable[[], None]] = []
+        record = audit_page(root, sequence[i], section_body(i), source_sha,
+                            version=version, collect_scan=True, defer_scan=pending_scan.append)
+        return record, pending_scan
+
+    jobs = (capacity if version in SCAN_VERSIONS else 1) if collect_scan else replay_jobs
+    if collect_scan and resource_slots.managed_attempt() is not None:
+        jobs = min(jobs, resource_slots.managed_page_jobs())
+    workers = min(jobs, len(sequence))
+    def run_window(indices: range, action: Callable[[int], _T]) -> list[_T]:
+        if workers <= 1 or len(indices) <= 1:
+            return [action(i) for i in indices]
+        # Audit inputs are page-local. Bound both collection and read-only
+        # replay, then compare or serialize results in the original page order.
+        remaining = iter(indices)
         results = {}
         with ThreadPoolExecutor(max_workers=workers) as executor:
-            pending = {executor.submit(audit_section, i): i for i in islice(remaining, workers)}
+            pending = {executor.submit(action, i): i for i in islice(remaining, workers)}
             while pending:
                 done, _ = wait(pending, return_when=FIRST_COMPLETED)
                 for future in done:
                     results[pending.pop(future)] = future.result()
                 for i in islice(remaining, len(done)):
-                    pending[executor.submit(audit_section, i)] = i
-        pages = [results[i] for i in range(len(sequence))]
-    else:
-        pages = [audit_section(i) for i in range(len(sequence))]
+                    pending[executor.submit(action, i)] = i
+        return [results[i] for i in indices]
+
+    pages = []
+    window = collect_window_pages if collect_window_slot is not None else len(sequence)
+    scheduled_scan = collect_window_slot is not None and version in SCAN_VERSIONS
+    # Look across two adjacent windows. Keep each lease capped at the
+    # original number of OCR candidates even when the source pages are sparse.
+    span = 2 * window if scheduled_scan else window
+    for start in range(0, len(sequence), span):
+        indices = range(start, min(start + span, len(sequence)))
+        if not scheduled_scan:
+            with collect_window_slot() if collect_window_slot is not None else nullcontext():
+                pages.extend(run_window(indices, lambda i: audit_section(i, collect_scan)))
+            continue
+        assert collect_window_slot is not None
+        prepared = run_window(indices, prepare_section)
+        scan = [job for _, jobs in prepared for job in jobs]
+        if scan:
+            resource_slots.managed_note("reader-scan-plan", sequence[start],
+                                        pages=[record["page"] for record, jobs in prepared if jobs],
+                                        last_source_page=sequence[indices.stop - 1])
+        for offset in range(0, len(scan), window):
+            with collect_window_slot():
+                run_window(range(offset, min(offset + window, len(scan))), lambda i: scan[i]())
+        pages.extend(record for record, _ in prepared)
+        del prepared, scan  # Release page rasters before preparing another span.
     by_decision = {key: [record["page"] for record in pages if record["asset"] and record["decision"] == key]
                    for key in DECISIONS}
     no_ref = [record["page"] for record in pages if not record["asset"]]
@@ -688,17 +873,18 @@ def audit_package(package: Path, source: Path | None = None, selected_pages: lis
     return report
 
 
-def validate_audit(package: Path, source: Path | None, report: dict, selected_pages: list[int] | None = None) -> dict:
+def validate_audit(package: Path, source: Path | None, report: dict, selected_pages: list[int] | None = None,
+                   *, replay_jobs: int = 1) -> dict:
     """Re-read section bytes and re-evaluate local evidence, never trust stored gates."""
     try:
-        if report.get("version") not in {VERSION, PREVIOUS_VERSION, LEGACY_VERSION}:
+        if report.get("version") not in SUPPORTED_VERSIONS:
             raise ValueError("unsupported page-hybrid reader audit version")
         acceptance = package.resolve() / "acceptance.json"
         if acceptance.is_file():
             required = read_json(acceptance).get("reader_visual_audit_version")
             if required is not None and report.get("version") != required:
                 raise ValueError("reader audit version differs from the run's acceptance policy")
-        actual = audit_package(package, source, selected_pages, version=report.get("version"))
+        actual = audit_package(package, source, selected_pages, version=report.get("version"), replay_jobs=replay_jobs)
         # An intact PDF can later be moved (or restored). Compare its fingerprint,
         # not whether this particular revalidation could reach the historical path.
         ignore = {"source_verification"}

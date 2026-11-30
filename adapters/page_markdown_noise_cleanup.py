@@ -26,8 +26,8 @@ from typing import Any, Iterable
 
 
 VERSION = "1.0.0"
-PAGE_FILE = re.compile(r"^p(\d{3})\.md$")
-ORIGINAL_IMAGE = re.compile(r"\.\./assets/page-\d{3}\.png")
+PAGE_FILE = re.compile(r"p([0-9]{3}|[1-9][0-9]{3,})\.md")
+ORIGINAL_IMAGE = re.compile(r"\.\./assets/page-(?:[0-9]{3}|[1-9][0-9]{3,})\.png")
 MARKDOWN_IMAGE = re.compile(r"!\[[^\]]*\]\(\s*(?:<[^>]+>|[^)]+)\s*\)")
 PAGE_NUMBER_LINE = re.compile(r"^(?:[-*+]\s+)?[-–—−\s]+\d{1,4}[-–—−\s]+$")
 PAGE_NUMBER_VALUE = re.compile(r"\d+")
@@ -230,7 +230,7 @@ def _read_pages(root: Path, selected: set[int] | None) -> list[PageRecord]:
         raise NoiseCleanupError(f"page-units directory does not exist: {root}")
     records: list[PageRecord] = []
     seen_pages: set[int] = set()
-    for path in sorted(root.glob("p[0-9][0-9][0-9].md")):
+    for path in root.glob("p*.md"):
         match = PAGE_FILE.fullmatch(path.name)
         if not match:
             continue
@@ -261,7 +261,7 @@ def _read_pages(root: Path, selected: set[int] | None) -> list[PageRecord]:
             raise NoiseCleanupError(f"selected page units are missing: {missing}")
     if not records:
         raise NoiseCleanupError("no pNNN.md page units found")
-    return records
+    return sorted(records, key=lambda record: record.page)
 
 
 def _line_without_newline(line: str) -> str:
@@ -398,7 +398,9 @@ def _discover_rules(
     report: list[dict[str, Any]] = []
     for value in sorted(members):
         rule_id = f"auto-{hashlib.sha256(value.encode('utf-8')).hexdigest()[:12]}"
-        rules.append(Rule(id=rule_id, kind="exact", value=value, source="discovery"))
+        # Repetition near a boundary can also be wrapped body text. Only an
+        # explicit profile can authorize an unanchored template block.
+        rules.append(Rule(id=rule_id, kind="exact", value=value, source="discovery", zones=("header", "footer")))
         report.append(
             {
                 "id": rule_id,
@@ -489,6 +491,33 @@ def _template_block_indices(matches: dict[int, list[Rule]], window: int) -> set[
     return safe
 
 
+def _safe_template_matches(
+    record: PageRecord,
+    matches: dict[int, list[Rule]],
+    profile: dict[str, Any],
+    protected_exact: set[str],
+) -> dict[int, Rule]:
+    zones = profile["zones"]
+    headers = {index for index, rules in matches.items() if any("header" in rule.zones for rule in rules)}
+    footers = {index for index, rules in matches.items() if any("footer" in rule.zones for rule in rules)}
+    # A match can only act as scaffold in a zone its rule actually permits.
+    safe_by_zone = {
+        "template-block": _template_block_indices(matches, zones["adjacent_line_window"]),
+        "header": {index for index in headers if _safe_header(index, record, headers, protected_exact)},
+        "footer": {
+            index for index in footers
+            if _safe_footer(index, record, footers, protected_exact, zones["footer_nonempty_lines"])
+        },
+    }
+    safe: dict[int, Rule] = {}
+    for index, rules in matches.items():
+        for rule in rules:
+            if any(index in safe_by_zone.get(zone, ()) for zone in rule.zones):
+                safe[index] = rule
+                break
+    return safe
+
+
 def _footer_page_number(index: int, record: PageRecord, deletions: set[int], protected_exact: set[str], limit: int) -> bool:
     later_images = [value for value in _original_image_indices(record) if value > index]
     target = min(later_images) if later_images else len(record.lines)
@@ -566,27 +595,13 @@ def _scan_residual_high_confidence(
         input_sha256=sha256_bytes(expected),
     )
     matches = _match_rules(projected, rules, protected_exact)
-    matched_indices = set(matches)
-    safe = _template_block_indices(matches, profile["zones"]["adjacent_line_window"])
-    for index, line_rules in matches.items():
-        if any("header" in rule.zones for rule in line_rules) and _safe_header(
-            index, projected, matched_indices, protected_exact
-        ):
-            safe.add(index)
-        if any("footer" in rule.zones for rule in line_rules) and _safe_footer(
-            index,
-            projected,
-            matched_indices,
-            protected_exact,
-            profile["zones"]["footer_nonempty_lines"],
-        ):
-            safe.add(index)
+    safe = _safe_template_matches(projected, matches, profile, protected_exact)
     residuals = [
         {
             "file": record.name,
             "line": index + 1,
             "kind": "header-template",
-            "rule_id": matches[index][0].id,
+            "rule_id": safe[index].id,
             "raw": _line_without_newline(projected.lines[index]),
         }
         for index in sorted(safe)
@@ -637,6 +652,7 @@ def cleanup_directory(
     profile: dict[str, Any] | None = None,
     pages: str = "all",
     apply: bool = False,
+    retain_discovered_templates: bool = False,
 ) -> dict[str, Any]:
     root = page_units.expanduser().resolve()
     resolved_profile = _deep_merge(DEFAULT_PROFILE, profile)
@@ -646,43 +662,39 @@ def cleanup_directory(
     profile_rules = _compile_profile_rules(resolved_profile)
     discovered_rules, discovered_report = _discover_rules(records, resolved_profile, protected_exact)
     rules = profile_rules + discovered_rules
+    deletion_rules = profile_rules if retain_discovered_templates else rules
     file_plans: dict[str, list[dict[str, Any]]] = {}
     expected_bytes: dict[str, bytes] = {}
     suspects: list[dict[str, Any]] = []
+    retained_discovery_matches: list[dict[str, Any]] = []
     retained_internal_delimiters: list[dict[str, Any]] = []
     counts_by_kind: Counter[str] = Counter()
-    window = resolved_profile["zones"]["adjacent_line_window"]
     footer_limit = resolved_profile["zones"]["footer_nonempty_lines"]
 
     for record in records:
         matches = _match_rules(record, rules, protected_exact)
-        matched_indices = set(matches)
-        safe = _template_block_indices(matches, window)
-        for index, line_rules in matches.items():
-            if any("header" in rule.zones for rule in line_rules) and _safe_header(index, record, matched_indices, protected_exact):
-                safe.add(index)
-            if any("footer" in rule.zones for rule in line_rules) and _safe_footer(
-                index, record, matched_indices, protected_exact, footer_limit
-            ):
-                safe.add(index)
-        deletions: dict[int, tuple[str, str]] = {}
-        for index in sorted(safe):
-            rule = matches[index][0]
-            deletions[index] = ("header-template", rule.id)
+        if retain_discovered_templates:
+            eligible = {index: explicit for index, line_rules in matches.items()
+                        if (explicit := [rule for rule in line_rules if rule.source == "profile"])}
+        else:
+            eligible = matches
+        safe = _safe_template_matches(record, eligible, resolved_profile, protected_exact)
+        deletions = {index: ("header-template", rule.id) for index, rule in safe.items()}
         for index, line_rules in sorted(matches.items()):
             if index in safe:
                 continue
-            profile_match = next((rule for rule in line_rules if rule.source == "profile"), None)
-            if profile_match:
-                suspects.append(
-                    {
-                        "file": record.name,
-                        "line": index + 1,
-                        "kind": "header-like-outside-safe-zone",
-                        "rule_id": profile_match.id,
-                        "raw": _line_without_newline(record.lines[index]),
-                    }
-                )
+            profile_rule = next((rule for rule in line_rules if rule.source == "profile"), None)
+            retained = suspects if profile_rule else retained_discovery_matches
+            retained.append(
+                {
+                    "file": record.name,
+                    "line": index + 1,
+                    "kind": ("discovered-template-retained" if retain_discovered_templates and not profile_rule
+                             else "header-like-outside-safe-zone"),
+                    "rule_id": (profile_rule or line_rules[0]).id,
+                    "raw": _line_without_newline(record.lines[index]),
+                }
+            )
         for index in _footer_number_indices(record, set(deletions), protected_exact, footer_limit):
             deletions[index] = ("footer-page-number", "footer-page-number")
         for index in _boundary_delimiters(record, set(deletions)):
@@ -719,7 +731,7 @@ def cleanup_directory(
         if reconstructed != expected:
             delete_only_reconstruction = False
         residual_high_confidence.extend(
-            _scan_residual_high_confidence(record, expected, rules, resolved_profile, protected_exact)
+            _scan_residual_high_confidence(record, expected, deletion_rules, resolved_profile, protected_exact)
         )
 
     if apply:
@@ -769,11 +781,13 @@ def cleanup_directory(
             "planned_deletions": sum(len(items) for items in file_plans.values()),
             "deleted_lines": sum(len(items) for items in file_plans.values()) if apply else 0,
             "suspects": len(suspects),
+            "retained_discovery_matches": len(retained_discovery_matches),
         },
         "counts_by_kind": dict(sorted(counts_by_kind.items())),
         "discovered_rules": discovered_report,
         "files": file_results,
         "suspects": suspects,
+        "retained_discovery_matches": retained_discovery_matches,
         "retained_internal_delimiters": retained_internal_delimiters,
         "residual_high_confidence": residual_high_confidence,
         "checks": {
@@ -804,11 +818,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pages", default="all")
     parser.add_argument("--profile", type=Path)
     parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--retain-discovered-templates", action="store_true",
+                        help="report automatically discovered lines without deleting them")
     parser.add_argument("--evidence", type=Path)
     args = parser.parse_args(argv)
     try:
         profile = load_profile(args.profile)
-        result = cleanup_directory(args.page_units, profile=profile, pages=args.pages, apply=args.apply)
+        result = cleanup_directory(args.page_units, profile=profile, pages=args.pages, apply=args.apply,
+                                   retain_discovered_templates=args.retain_discovered_templates)
     except (OSError, NoiseCleanupError, json.JSONDecodeError) as exc:
         print(f"page Markdown noise cleanup failed: {exc}", file=__import__("sys").stderr)
         return 2

@@ -466,9 +466,22 @@ def test_default_page_graph_delegates_to_hybrid_batch_in_exact_run_root(
         "acquire_task_lock",
         lambda **_kwargs: nullcontext(),
     )
+    ticks = iter([1.0, 2.0, 10.0, 12.5, 100.0, 100.25])
+    monkeypatch.setattr(graph.time, "monotonic", lambda: next(ticks))
 
     def fake_run_page_batches(**kwargs):
         captured.update(kwargs)
+        report_slot = kwargs["hybrid_slot_progress"]
+        wait_record = run_root / graph.resource_slots.HYBRID_LOCAL_WAIT_RECORD
+        report_slot("reader-scan-ocr")
+        assert json.loads(wait_record.read_text())["stage"] == "reader-scan-ocr"
+        report_slot(None)
+        assert not wait_record.exists()
+        report_slot(None)  # Uncontended acquisition does not count as a wait.
+        report_slot("page-conversion")
+        report_slot(None)
+        report_slot("reader-scan-ocr")
+        report_slot(None)
         return 1, {
             "status": "needs-review",
             "summary": {
@@ -489,11 +502,17 @@ def test_default_page_graph_delegates_to_hybrid_batch_in_exact_run_root(
         timeout_seconds=60,
         dpi=220,
         resume=False,
+        local_ocr_jobs=4,
     )
 
     assert captured["hybrid"] is True
     assert captured["resume_package"] == run_root.resolve()
     assert captured["visual_dpi"] == 220
+    assert captured["local_ocr_jobs"] == 4
     assert result["completed_pages"] == [1, 3]
     assert result["failed_pages"] == [2]
     assert result["final_status"] == "needs-review"
+    assert result["local_pdf_slot_wait_totals"] == {
+        "reader-scan-ocr": {"waits": 2, "seconds": 1.25},
+        "page-conversion": {"waits": 1, "seconds": 2.5},
+    }

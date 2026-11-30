@@ -1,6 +1,6 @@
 contract: visual-asset-pruning
 id: visual-asset-pruning
-version: 0.7.0
+version: 0.9.0
 human_reference: contracts/CONTRACTS.md#contract-visual-asset-pruning
 lifecycle_status: active
 description: 读者层视觉资产语义筛选的页级报告，区分删除候选、最小充分裁图、整页保留和待复核。
@@ -24,16 +24,48 @@ text_heavy_reader_asset_audit:
   removal_result: evidence/text-heavy-reader-asset-removal-result.json
 page_hybrid_reader_projection:
   schema: pdf-hybrid-reader-visual-audit
-  version: 3.0.0
+  version: 3.1.0
+  first_scan_read_version: 3.0.0
   legacy_read_version: 1.0.0
   previous_read_version: 2.0.0
   scope: all-final-index-page-sections-including-pages-without-page-render-references
   audit_report: reports/reader-visual-audit.json
   validation_report: reports/reader-visual-validation.json
   projection: reader/index.md
+  literal_ocr_text: preserve the bytes of an opening ASCII tag-like name immediately followed by a fullwidth opening parenthesis; raw HTML and ambiguous links still fail closed
+  native_plain_text_projection: encode literal unordered-list prefixes before assembling new hybrid page units; preserve source character order and apply the existing strict coverage rules
   decisions: enum[candidate-remove, crop-required, retain, needs-review]
   reader_actions: enum[omit, retain, no-reference-unverified]
   no_reference: verify-native-text-without-render-or-ocr; unverified-without-fallback-blocks-reader-acceptance
+  oversized_bound_render: if Pillow refuses to decode a hash-verified page image above its hard pixel limit, retain the original PNG bytes with reason render-exceeds-pixel-limit and pass no omission gate
+  native_footer_exact_match: if the ordinary no-reference text check fails after filtering a geometric page number, require exact complete ordered text including the page number and matching route/native evidence that no visible PDF annotations are present
+  sparse_native_page_image:
+    applies_to: newly-processed-native-only-passed-pages-with-nonempty-but-insufficient-native-body
+    signal: sparse_native_image_retained
+    policy: preserve-native-text-and-route; retain-hash-verified-same-page-render-without-running-ocr
+    reuse_requires: same-page-image-link-and-matching-asset-sha256
+    legacy: do-not-rewrite-committed-engineering-or-reader-evidence
+  native_page_with_embedded_images:
+    applies_to: newly-processed-native-only-passed-pages-with-known-embedded-image-objects
+    signal: native_image_objects_retained
+    policy: preserve-native-text-and-route; retain-hash-verified-same-page-render-without-running-ocr
+    reuse_requires: same-page-image-link-and-matching-asset-sha256
+    legacy: do-not-rewrite-committed-engineering-or-reader-evidence
+  pdf_annotation_image:
+    scope: newly-extracted-hybrid-page-evidence
+    signal: pdf_page_annotations
+    includes: potentially painted or unresolved annotations
+    exclusions: PDF Hidden flag; link with explicit zero width and no appearance stream
+    policy: retain-the-source-page-render-without-changing-otherwise-selected-recognition; no-image-blocks-reader-acceptance
+    legacy: do-not-rewrite-historical-page-evidence; validate-separately-before-considering-repair
+  blank_page_proof:
+    schema: pdf-hybrid-reader-blank-page-proof
+    version: 1
+    record: reports/reader-blank-page-proof.v1.json
+    applies_to: exact-listed-unverified-native-pages-with-empty-engineering-body-and-unit
+    required: [original-audit-and-projection-replay, source-and-index-sha256, per-page-route-unit-and-body-sha256, no-pdf-objects-or-annotations, empty-live-poppler-text, fully-white-live-rgb-raster-at-220-dpi]
+    write_policy: build-and-verify-candidate-outside-package; publish-once-under-inactive-collection-and-package-locks; preserve-original-reports-and-projection
+    acceptance: independent-live-replay-required; remaining-unverified-pages-block-reader-acceptance
   required_per_page: [page, asset, asset_sha256, decision, reader_action, reason_code, gates, independent_text_evidence, route_sha256, body_sha256, evidence_sha256]
   new_run_version_binding: acceptance.json.reader_visual_audit_version
   omission_gates: [text_confident, character_coverage, reading_order_coverage, visual_clear]
@@ -43,7 +75,7 @@ page_hybrid_reader_projection:
     version: 1.0.0
     evidence: evidence/reader-scan-ocr/pNNN.json
     engine: local-tesseract-chi_sim+eng
-    collection_concurrency: up-to-four-page-local-workers-per-book; single-threaded-tesseract; preserve-page-order
+    collection_concurrency: up-to-four-local-page-workers-within-current-route-budget; managed-multi-book-one-page-pipeline-per-book; four-shared-machine-local-page-leases-for-managed-work; single-threaded-tesseract; preserve-page-order
     only_for: rendered-apple-vision-full-background-or-scan-fallback-without-confirmed-visual-structure
     cache_binding: [source_sha256, page, asset_sha256, primary_sha256, final_sha256]
     provenance: [engine_sha256, engine_version, model_sha256, recognition_profile, payload_sha256, elapsed_ms]
@@ -59,10 +91,35 @@ page_hybrid_reader_projection:
     - 白底、少量离散扫描点和几何上已确定的边缘直线可忽略；正文外的成簇浅色字迹、颜色、细线/交叉或未解空间关系可独立否决省图。两个 OCR 遮罩分别核查，不取并集；不调用局域网模型。
     - 字符冲突或漏码定位只提出候选；不得把去图投影当作补字入口。实际更改限新生产 run 的终稿生成前，遵守页面修复阶段门及独立图像核对，且仍须重算整页文字/顺序/视觉门。
     - 只在副本中移除精确、独占、整行且哈希匹配的页面图引用；正文、页序、其余链接及资产字节必须相同。
+    - macOS 工程与包内读者页图可使用同卷写时复制，必须使用独立文件、保持原磁盘检查和完整哈希复验；不支持时沿用普通复制。
     - crop-required 只报告区域候选，不自动裁切或换链；needs-review 与 crop-required 仍保留原图并单列语义状态。
-    - 工程包 index.md、page-units、来源资产、OCR、渲染或来源 PDF 不原地修改；既有包报告和副本写到包外。
+    - 工程包 index.md、page-units、来源资产、OCR、渲染或来源 PDF 不原地修改；既有包审计和读者副本重验结果写到包外。正式采纳空白页证明只新增上述固定的版本化报告，不改旧证据或读者正文。
     - 独立验收重算分类与投影，不以字节校验通过代替语义闭环，也不自动发布批量成品。
-    - 既有 1.0.0 和 2.0.0 报告按原版规则只读复核；新运行锁定 3.0.0 规则，不能回退来规避门槛。
+    - 既有 1.0.0、2.0.0 和 3.0.0 报告按原版规则只读复核；新运行锁定 3.1.0 规则，不能回退来规避门槛。
+package_external_native_prose_trial:
+  schema: page-hybrid-native-prose-trial
+  version: 1
+  adapter: adapters/pdf_hybrid_prose_trial.py
+  commands: [inventory, build, verify]
+  scope: one-strictly-accepted-source-per-copy-from-a-single-registered-hybrid-batch
+  report: trial-audit.json
+  reader: reader/index.md
+  candidate_scope: non-cover-native-plus-visual-prose-with-exactly-one-rectangle-no-embedded-image-table-annotation-rules-or-confirmed-visual-structure
+  required: [original-version-audit-and-official-reader-bytes-replayed, source-index-route-render-and-evidence-sha256, live-pdfium-and-cached-poppler-full-ordered-text-agree-with-complete-markdown, prose-paragraph-boundaries, verified-visible-uniform-text, disabling-white-path-leaves-identical-pixels, no-residual-or-rule-in-locked-render, exclusive-standalone-reference]
+  text_rule: preserve-punctuation-case-ascii-word-spacing-and-order; ignore-cjk-print-wrap-and-indentation-only; no-similarity-and-no-ocr-substitution
+  resource_limit: one-machine-local-pdf-slot-per-operation; no-ocr-or-model-call
+  writes: new-package-external-candidate-only; no-source-engineering-delivery-or-ledger-mutation
+  verification: separate-read-only-replay-command-recomputes-trial-decisions-and-verifies-byte-projection-and-each-retained-asset
+  publication: not-supported-by-formal-collection-export; keep-historical-versions-unchanged
+  incremental_trial:
+    version: 2
+    opt_in: inventory-or-build---version-2; verify-dispatches-by-recorded-version; v1-remains-default-and-replayable
+    additional_screen: historical-ocr-residual-ink-alone-may-trigger-replay-when-all-other-v1-eligibility-signals-hold
+    omission: unchanged-v1-explicit-page-gates; historical-ocr-never-authorizes-omission
+    diagnostics: distinguish-extra-visual-supplement-after-exact-native-prefix-from-other-full-text-mismatches; report-source-path-paint-separately; distinguish-out-of-scope-visual-signals-from-insufficient-evidence
+    exclusive_reference: retain-and-report-shared-attached-or-aliased-candidate-images; require-byte-exact-delta-from-verified-official-index-and-retained-asset-set
+    historical_trial_directory: protected-from-v2-build
+    publication: package-external-trial-only; does-not-refresh-ledger-or-replace-official-delivery
 standalone_image_corpus:
   aliases: [standalone-image-corpus, image-only]
   markdown_access: forbidden

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -12,6 +13,11 @@ from typing import Any, Iterator
 
 class TaskLockError(RuntimeError):
     """Raised when another active task already owns the same logical PDF run."""
+
+
+def source_stat_signature(source: Path) -> tuple[int, int, int, int, int]:
+    info = source.stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
@@ -135,6 +141,27 @@ def task_lock_path(source_sha256: str, output_root: Path, pages: str) -> Path:
     return root / f"{task_lock_key(source_sha256, output_root, pages)}.json"
 
 
+def _task_lock_gate(lock_path: Path) -> Path:
+    # A repair can atomically exchange the output root. Keep the gate outside
+    # that root so the swap cannot change its inode or add package evidence.
+    return lock_path.parents[2] / ".pdf-task-lock-gates" / lock_path.with_suffix(".flock").name
+
+
+@contextmanager
+def _task_lock_transaction(lock_path: Path) -> Iterator[None]:
+    # The owner JSON can be replaced or removed. Keep the gate inode so every
+    # contender for this key locks the same file, including across releases.
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    gate = _task_lock_gate(lock_path)
+    gate.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(gate, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 @contextmanager
 def acquire_task_lock(
     *,
@@ -155,12 +182,9 @@ def acquire_task_lock(
         "output_root": str(output_root.expanduser().resolve()),
         "pages": normalize_pages(pages),
     }
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    while True:
-        try:
-            fd = os.open(str(lock_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-        except FileExistsError:
-            existing = _read_json(lock_path) or {}
+    with _task_lock_transaction(lock_path):
+        existing = _read_json(lock_path)
+        if existing:
             owner_pid = int(existing.get("pid") or 0)
             recorded_identity = existing.get("process_identity")
             current_identity = _process_identity(owner_pid)
@@ -186,25 +210,13 @@ def acquire_task_lock(
                     "PDF task lock owner identity could not be verified; "
                     f"refusing to replace lock for pid={owner_pid}"
                 )
-            lock_path.unlink(missing_ok=True)
-            continue
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(payload, handle, ensure_ascii=False, indent=2)
-                handle.write("\n")
-            break
-        except Exception:
-            lock_path.unlink(missing_ok=True)
-            raise
+        _write_json_atomic(lock_path, payload)
     try:
         yield lock_path
     finally:
-        lock_path.unlink(missing_ok=True)
-        try:
-            lock_path.parent.rmdir()
-        except OSError:
-            # Another active task may still own a lock in the shared folder.
-            pass
+        with _task_lock_transaction(lock_path):
+            if _read_json(lock_path) == payload:
+                lock_path.unlink(missing_ok=True)
 
 
 def write_cancelled_run_state(

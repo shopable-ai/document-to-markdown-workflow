@@ -16,6 +16,15 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
 
+try:
+    import pdf_disk_guard as disk_guard
+    from pdf_hybrid_visual_audit import LEGACY_VERSION, SUPPORTED_VERSIONS
+    from pdf_render_clone import try_clone_render
+except ImportError:  # package import
+    from . import pdf_disk_guard as disk_guard
+    from .pdf_hybrid_visual_audit import LEGACY_VERSION, SUPPORTED_VERSIONS
+    from .pdf_render_clone import try_clone_render
+
 
 REQUIRED_GATES = ("text_confident", "character_coverage", "reading_order_coverage", "visual_clear")
 DECISIONS = ("candidate-remove", "crop-required", "retain", "needs-review")
@@ -27,12 +36,15 @@ LABEL = r"(?:\\[^\r\n]|[^\[\]\\])*"
 STANDALONE_PAGE_IMAGE = re.compile(rf"!\[{LABEL}\]\((assets/page-[0-9]+\.png)\)[ \t]*")
 # Deliberately accept only unambiguous inline links. Unconsumed link syntax,
 # reference definitions and raw HTML fail closed rather than dropping a target.
+# A fullwidth opening parenthesis or comma cannot terminate an HTML name or
+# be part of an autolink's scheme or email address. Preserve these literals.
 TOKEN = re.compile(
     r"(?P<comment><!--)|(?P<escape>\\[!\[\]\\<>`])|(?P<ticks>`+)"
     rf"|(?P<link>(?P<image>!)?\[{LABEL}\]\([ \t]*"
     r"(?:<(?P<angle>[^<>\\]*)>|(?P<bare>[^\s()<>\\]*))"
     r"(?:[ \t]+(?:\"[^\"]*\"|'[^']*'|\([^()]*\)))?[ \t]*\))"
     r"|(?P<autolink><(?:https?://|mailto:)[^<>\s]+>)"
+    r"|(?P<literal_angle><[A-Za-z][A-Za-z0-9-]*(?=[（，]))"
     r"|(?P<unsupported>!\[|\[\[|\]\(|\]\[|\]:|</?[A-Za-z]|<![A-Za-z]|<\?)",
     re.IGNORECASE,
 )
@@ -139,10 +151,19 @@ def _scan(lines: list[str]) -> tuple[list[int], list[Reference]]:
                 in_comment = True
             elif token["ticks"]:
                 ticks = token["ticks"]
-                end = re.search(rf"(?<!`){ticks}(?!`)", line[position:])
-                if not end:
-                    raise ValueError(f"unsupported unpaired inline code delimiter on line {number + 1}")
-                position += end.end()
+                closer = re.compile(rf"(?<!`){ticks}(?!`)")
+                end = closer.search(line, position)
+                if end:
+                    position = end.end()
+                    continue
+                # An unmatched run is literal text. A later matching run before
+                # a blank line could instead hide links inside a multi-line
+                # span, which this line-oriented scanner cannot verify.
+                for following in range(number + 1, len(lines)):
+                    if not lines[following].strip(" \t\r\n"):
+                        break
+                    if closer.search(lines[following]):
+                        raise ValueError(f"unsupported multi-line inline code on line {number + 1}")
             elif token["link"]:
                 if re.match(r" {0,3}\t| {4}", line):
                     raise ValueError(f"ambiguous indented Markdown link on line {number + 1}")
@@ -161,6 +182,21 @@ def _scan(lines: list[str]) -> tuple[list[int], list[Reference]]:
 def _check_hash(expected: object, actual: str, label: str) -> None:
     if not isinstance(expected, str) or not SHA256.fullmatch(expected) or expected.lower() != actual:
         raise ValueError(f"SHA-256 mismatch or missing hash: {label}")
+
+
+def _standalone_omission_line(lines: list[str], matches: list[Reference], page: int, asset: str | None) -> int:
+    if len(matches) != 1 or not matches[0].image or matches[0].page != page:
+        raise ValueError(f"page {page}: candidate must have exactly one image reference owned by this page")
+    number = matches[0].line
+    standalone = STANDALONE_PAGE_IMAGE.fullmatch(lines[number].rstrip("\r\n"))
+    if not standalone or standalone[1] != asset:
+        raise ValueError(f"page {page}: candidate is not an exact standalone page image line")
+    # Reject attachment to a surrounding paragraph/container (or setext heading).
+    neighbors = lines[max(0, number - 1):number] + lines[number + 1:number + 2]
+    if any(line.strip(" \t\r\n") and not PAGE_MARKER.fullmatch(line.rstrip("\r\n"))
+           for line in neighbors):
+        raise ValueError(f"page {page}: standalone image must be separated from surrounding body")
+    return number
 
 
 def _project(package: Path, report: dict) -> Projection:
@@ -214,26 +250,14 @@ def _project(package: Path, report: dict) -> Projection:
             raise ValueError(f"page {page}: missing asset or inconsistent asset hash")
         if decision != "candidate-remove":
             continue
-        if report.get("version") in {"2.0.0", "3.0.0"} and (
+        if report.get("version") in SUPPORTED_VERSIONS - {LEGACY_VERSION} and (
             row.get("reader_action") != "omit" or row.get("independent_text_evidence") is not True
         ):
             raise ValueError(f"page {page}: omission requires independent source text evidence")
         failed = [name for name in REQUIRED_GATES if gates.get(name) is not True]
         if failed:
             raise ValueError(f"page {page}: candidate did not pass required gates: {', '.join(failed)}")
-        matches = refs_by_target.get(asset, []) if asset is not None else []
-        if len(matches) != 1 or not matches[0].image or matches[0].page != page:
-            raise ValueError(f"page {page}: candidate must have exactly one image reference owned by this page")
-        number = matches[0].line
-        standalone = STANDALONE_PAGE_IMAGE.fullmatch(lines[number].rstrip("\r\n"))
-        if not standalone or standalone[1] != asset:
-            raise ValueError(f"page {page}: candidate is not an exact standalone page image line")
-        # Reject attachment to a surrounding paragraph/container (or setext heading).
-        neighbors = lines[max(0, number - 1):number] + lines[number + 1:number + 2]
-        if any(line.strip(" \t\r\n") and not PAGE_MARKER.fullmatch(line.rstrip("\r\n"))
-               for line in neighbors):
-            raise ValueError(f"page {page}: standalone image must be separated from surrounding body")
-        removed_lines.add(number)
+        removed_lines.add(_standalone_omission_line(lines, refs_by_target.get(asset, []), page, asset))
         removed_pages.append(page)
         omitted.add(asset)
 
@@ -317,22 +341,39 @@ def export_reader(package: Path, report: dict, destination: Path) -> dict:
         if target.exists():
             raise ValueError(f"reader destination already exists: {target}")
         projection = _project(source, report)
+        disk_guard.check(target, phase="reader-export-plan", write_bytes=len(projection.index))
         target.mkdir()  # reserve a new directory; never overwrite an existing copy
         created = True
         if projection.files:
             (target / "assets").mkdir()
+        asset_pages = {row["asset"]: row["page"] for row in report["pages"] if row["asset"] is not None}
         for relative in projection.files:
-            with _file(source, relative).open("rb") as original, (target / relative).open("xb") as copy:
+            original_path = _file(source, relative)
+            copy_path = target / relative
+            page = asset_pages.get(relative)
+            disk_guard.check(copy_path, phase="reader-export-asset", page=page)
+            if try_clone_render(original_path, copy_path):
+                continue
+            disk_guard.check(copy_path, phase="reader-export-asset", page=page,
+                             write_bytes=original_path.stat().st_size)
+            with original_path.open("rb") as original, copy_path.open("xb") as copy:
                 shutil.copyfileobj(original, copy)
-        with (target / "index.md").open("xb") as index:
+        index_path = target / "index.md"
+        disk_guard.check(index_path, phase="reader-export-index", write_bytes=len(projection.index))
+        with index_path.open("xb") as index:
             index.write(projection.index)
         _verify(target, projection)
         return _passed(target, projection)
-    except (OSError, ValueError, RuntimeError) as exc:
+    except (disk_guard.DiskFloorReached, OSError, ValueError, RuntimeError) as exc:
         diagnostics = [str(exc)]
         if created:
             try:
                 shutil.rmtree(target)
             except OSError as cleanup_error:
-                diagnostics.append(f"could not clean up incomplete reader copy: {cleanup_error}")
+                message = f"could not clean up incomplete reader copy: {cleanup_error}"
+                if isinstance(exc, disk_guard.DiskFloorReached):
+                    exc.add_note(message)
+                diagnostics.append(message)
+        if isinstance(exc, disk_guard.DiskFloorReached):
+            raise
         return {"status": "failed", "diagnostics": diagnostics}

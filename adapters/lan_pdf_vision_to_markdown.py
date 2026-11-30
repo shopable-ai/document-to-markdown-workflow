@@ -37,6 +37,11 @@ from urllib.parse import urlparse
 from PIL import Image
 
 try:
+    import pdf_disk_guard as disk_guard
+except ImportError:  # package import
+    from . import pdf_disk_guard as disk_guard
+
+try:
     import pdf_resource_slots as resource_slots
 except ImportError:  # pragma: no cover - package-style imports in tests/tools
     from . import pdf_resource_slots as resource_slots
@@ -52,7 +57,9 @@ EVIDENCE_LEVELS = ("compact", "diagnostic", "full")
 PRUNABLE_VISUAL_REASONS = {"cover", "table-of-contents", "text-covered"}
 READER_IMAGE_ACTIONS = {"retain", "omit", "needs-review"}
 PAGE_MARKER_RE = re.compile(r"<!--\s*page\s*:\s*(\d+)\s*-->")
-PAGE_UNIT_RE = re.compile(r"p(\d{3})\.md$")
+# File names use :03d, a minimum width rather than a limit on page numbers.
+PAGE_UNIT_RE = re.compile(r"p([0-9]{3}|[1-9][0-9]{3,})\.md")
+PAGE_RESULT_RE = re.compile(r"page-result-p(?:[0-9]{3}|[1-9][0-9]{3,})\.json")
 ATX_HEADING_RE = re.compile(r"^#{1,6}\s+")
 TABLE_SEPARATOR_RE = re.compile(r"^\s*\|(?:\s*:?-+:?\s*\|)+\s*$")
 PLACEHOLDER_VISUAL_RE = re.compile(r"^<!--\s*(Image|Table)\b", re.IGNORECASE)
@@ -344,13 +351,13 @@ def parse_page_selector(selector: str, total_pages: int) -> list[int]:
 
 def discover_page_units(run_root: Path) -> list[int]:
     pages: list[int] = []
-    for path in sorted((run_root / "page-units").glob("p[0-9][0-9][0-9].md")):
+    for path in (run_root / "page-units").glob("p*.md"):
         match = PAGE_UNIT_RE.fullmatch(path.name)
         if match:
             pages.append(int(match.group(1)))
     if not pages:
         raise RunFailure(f"没有页面单元：{run_root / 'page-units'}")
-    return pages
+    return sorted(pages)
 
 
 def png_dimensions(path: Path) -> tuple[int, int]:
@@ -361,15 +368,17 @@ def png_dimensions(path: Path) -> tuple[int, int]:
     return struct.unpack(">II", header[16:24])
 
 
-_FAST_PPM_LIMIT = 64 * 1024 * 1024
+_FAST_PPM_LIMIT = 96 * 1024 * 1024
 _FAST_PPM_TIMEOUT = 30
 _POPPLER_PPM_HEADER = re.compile(rb"P6\n([0-9]{1,8}) ([0-9]{1,8})\n255\n")
+_POPPLER_PPM_HEADER_MAX_BYTES = 32
 
 
 def _bounded_poppler_ppm(command: list[str]) -> io.BytesIO | None:
     """Capture one raw frame with bounded memory and no intermediate disk write."""
     buffer = io.BytesIO()
     deadline = time.monotonic() + _FAST_PPM_TIMEOUT
+    expected_size = None
     with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
         assert process.stdout is not None
         try:
@@ -378,13 +387,25 @@ def _bounded_poppler_ppm(command: list[str]) -> io.BytesIO | None:
                 while ready.select(max(0, deadline - time.monotonic())):
                     block = os.read(process.stdout.fileno(), 256 * 1024)
                     if not block:
-                        if process.wait(timeout=max(0, deadline - time.monotonic())) == 0:
+                        if (buffer.tell() == expected_size
+                                and process.wait(timeout=max(0, deadline - time.monotonic())) == 0):
                             buffer.seek(0)
                             return buffer
                         break
-                    if buffer.tell() + len(block) > _FAST_PPM_LIMIT or time.monotonic() >= deadline:
+                    size_limit = _FAST_PPM_LIMIT if expected_size is None else expected_size
+                    if buffer.tell() + len(block) > size_limit or time.monotonic() >= deadline:
                         break
                     buffer.write(block)
+                    if expected_size is None:
+                        with buffer.getbuffer() as data:
+                            header = _POPPLER_PPM_HEADER.match(data)
+                            if header:
+                                width, height = (int(value) for value in header.groups())
+                                expected_size = header.end() + 3 * width * height
+                                if not width or not height or not len(data) <= expected_size <= _FAST_PPM_LIMIT:
+                                    break
+                            elif len(data) >= _POPPLER_PPM_HEADER_MAX_BYTES:
+                                break
         except subprocess.TimeoutExpired:
             pass
         finally:
@@ -393,7 +414,9 @@ def _bounded_poppler_ppm(command: list[str]) -> io.BytesIO | None:
     return None
 
 
-def _render_fast_png(command: list[str], dpi: int, rendered: Path) -> dict[str, float] | None:
+def _render_fast_png(
+    command: list[str], dpi: int, rendered: Path, *, page: int | None = None,
+) -> dict[str, float] | None:
     started = time.monotonic()
     try:
         raw = _bounded_poppler_ppm(command)
@@ -415,7 +438,16 @@ def _render_fast_png(command: list[str], dpi: int, rendered: Path) -> dict[str, 
                     return None
                 frame.load()
                 raster_seconds = time.monotonic() - started
-                frame.save(rendered, format="PNG", dpi=(dpi, dpi), compress_level=6)
+                if disk_guard.configured_floor() is None:
+                    frame.save(rendered, format="PNG", dpi=(dpi, dpi), compress_level=6)
+                else:
+                    # The raw frame is already bounded; size the PNG in memory
+                    # so this opt-in path need not guess disk usage mid-write.
+                    with io.BytesIO() as encoded:
+                        frame.save(encoded, format="PNG", dpi=(dpi, dpi), compress_level=6)
+                        with encoded.getbuffer() as data:
+                            disk_guard.check(rendered, phase="primary-render", page=page, write_bytes=len(data))
+                            rendered.write_bytes(data)
         except (Image.UnidentifiedImageError, ValueError):
             return None
     return {
@@ -444,25 +476,32 @@ def render_or_reuse_page(
     executable = shutil.which("pdftoppm")
     if not executable:
         raise RunFailure("找不到 pdftoppm；未安装或修改任何依赖")
+    disk_guard.check(target, phase="primary-render", page=page)
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=f"render-p{page:03d}-", dir=target.parent) as raw:
         prefix = Path(raw) / f"page-{page:03d}"
         rendered = prefix.with_suffix(".png")
         command = [executable, "-f", str(page), "-l", str(page), "-r", str(dpi)]
         started = time.monotonic()
-        timings = _render_fast_png([*command, "-singlefile", str(source)], dpi, rendered) if fast_png else None
+        timings = _render_fast_png([*command, "-singlefile", str(source)], dpi, rendered, page=page) if fast_png else None
+        completed = None
         if timings is None:
+            if fast_png:  # The in-memory render attempt may have taken time.
+                disk_guard.check(target, phase="primary-render", page=page)
             completed = subprocess.run(
                 [*command, "-png", "-singlefile", str(source), str(prefix)],
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            if completed.returncode != 0 or not rendered.is_file() or rendered.stat().st_size == 0:
-                raise RunFailure(
-                    f"第 {page} 页渲染失败：exit={completed.returncode} "
-                    f"{completed.stderr.strip()}"
-                )
+        # PNG output size is not known before rendering. Recheck before the
+        # rename, without charging again for bytes already on this filesystem.
+        disk_guard.check(target, phase="primary-render", page=page)
+        if completed is not None and (completed.returncode != 0 or not rendered.is_file() or rendered.stat().st_size == 0):
+            raise RunFailure(
+                f"第 {page} 页渲染失败：exit={completed.returncode} "
+                f"{completed.stderr.strip()}"
+            )
         wall_seconds = time.monotonic() - started
         png_dimensions(rendered)
         if target.exists():
@@ -772,7 +811,7 @@ def configure_logger(run_root: Path) -> logging.Logger:
     formatter = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
     for handler in (
         logging.FileHandler(run_root / "run.log", encoding="utf-8"),
-        logging.StreamHandler(sys.stdout),
+        logging.StreamHandler(sys.stderr),  # Keep stdout reserved for the CLI result JSON.
     ):
         handler.setFormatter(formatter)
         logger.addHandler(handler)
@@ -1460,7 +1499,8 @@ def _convert_one_page(
 ) -> dict[str, Any]:
     paths = page_paths(run_root, page)
     page_started = time.monotonic()
-    render = render_or_reuse_page(source, page, dpi, paths["asset"])
+    with resource_slots.managed_work("visual-render", page, local=True):
+        render = render_or_reuse_page(source, page, dpi, paths["asset"])
     image_bytes = paths["asset"].read_bytes()
     _payload, body, request_evidence = request_payload(page, image_bytes)
     write_json(paths["request"], request_evidence)
@@ -1472,7 +1512,8 @@ def _convert_one_page(
     raw_path = Path(raw_name)
     aggregate: dict[str, Any] = {}
     try:
-        with raw_path.open("wb") as raw_stream:
+        with resource_slots.managed_work("lan-vision", page, visual=True), raw_path.open("wb") as raw_stream:
+            disk_guard.check(run_root, phase="lan-vision", page=page)
             aggregate = send_streaming_request(
                 body, timeout_seconds=timeout_seconds, raw_stream=raw_stream
             )
@@ -1661,7 +1702,9 @@ def _summary(
     image_count = 0
     request_seconds: list[float] = []
     routes: set[str] = set()
-    for result_path in sorted((run_root / "evidence").glob("page-result-p[0-9][0-9][0-9].json")):
+    for result_path in sorted((run_root / "evidence").glob("page-result-p*.json")):
+        if not PAGE_RESULT_RE.fullmatch(result_path.name):
+            continue
         result = json.loads(result_path.read_text(encoding="utf-8"))
         page = int(result.get("page") or 0)
         routes.add(str(result.get("route") or "ollama-vision"))
@@ -1754,7 +1797,7 @@ def _summary(
     }
 
 
-@resource_slots.uses_local_pdf_slot("lan-visual-pdf-to-markdown")
+@resource_slots.uses_local_pdf_slot("lan-visual-pdf-to-markdown", managed_bypass=True)
 def run_visual_conversion(
     *,
     source: Path,
@@ -1874,6 +1917,8 @@ def run_visual_conversion(
                         dpi=dpi,
                         timeout_seconds=timeout_seconds,
                     )
+            except disk_guard.DiskFloorReached:
+                raise  # A blocked render is not a failed page or a retry attempt.
             except Exception as exc:
                 result = {"status": "failed", "error": str(exc)}
             if result.get("status") == "passed":
@@ -2515,6 +2560,10 @@ def main(argv: list[str] | None = None) -> int:
                 pages=_selected_existing(args.run_root, args.pages),
                 require_final=args.require_final,
             )
+    except disk_guard.DiskFloorReached as exc:
+        print(json.dumps({"status": "paused", "reason": disk_guard.PAUSE_REASON, "disk_pause": exc.details},
+                         ensure_ascii=False))
+        return disk_guard.PAUSE_EXIT
     except (OSError, ValueError, TypeError, json.JSONDecodeError, RunFailure) as exc:
         print(f"ERROR handled=true {exc}", file=sys.stderr)
         return 2

@@ -96,6 +96,50 @@ BODY_KEYWORDS = (
     "五",
 )
 PAGE_ROUTES = ("native-only", "native-plus-visual", "visual-only")
+PAGE_ANNOTATION_SIGNAL = "pdf_page_annotations"
+
+
+def page_annotation_evidence(raw: Any) -> dict[str, Any]:
+    """Count annotations whose appearance cannot be ruled out from metadata."""
+    from pdfminer.pdftypes import resolve1
+    from pdfminer.psparser import PSLiteral
+
+    if raw is None:
+        return {"version": 1, "status": "complete", "candidate_count": 0}
+    annotations = resolve1(raw)
+    if not isinstance(annotations, list):
+        return {"version": 1, "status": "unresolved"}
+    candidates = 0
+    for raw_annotation in annotations:
+        annotation = resolve1(raw_annotation)
+        if not isinstance(annotation, dict):
+            candidates += 1
+            continue
+        flags = resolve1(annotation.get("F", 0))
+        if type(flags) is int and flags & 2:  # PDF Hidden flag also forbids printing.
+            continue
+        subtype = resolve1(annotation.get("Subtype"))
+        if isinstance(subtype, PSLiteral) and subtype.name == "Link" and "AP" not in annotation:
+            style = resolve1(annotation.get("BS"))
+            if "BS" in annotation:
+                width = resolve1(style.get("W")) if isinstance(style, dict) else None
+            else:
+                border = resolve1(annotation.get("Border"))
+                width = resolve1(border[2]) if isinstance(border, list) and len(border) >= 3 else None
+            if type(width) in (int, float) and width == 0:
+                continue  # Explicitly borderless link without another appearance.
+        candidates += 1
+    return {"version": 1, "status": "complete", "candidate_count": candidates}
+
+
+def page_annotations_require_image(evidence: Any) -> bool:
+    if evidence is None:  # Older evidence predates this signal; leave its bytes intact.
+        return False
+    return not (isinstance(evidence, dict) and evidence.get("version") == 1
+                and evidence.get("status") == "complete"
+                and type(evidence.get("candidate_count")) is int and evidence["candidate_count"] == 0)
+
+
 VISUAL_CUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "figure-reference",

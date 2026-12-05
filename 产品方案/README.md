@@ -54,3 +54,20 @@
 - Linux 桌面发行是否纳入首期；不得假设当前 OpenDesk App Builder 已支持 Linux。
 
 以上未决事项不得由实现代码、历史 UI 或 AI 推测自动关闭。
+
+
+## R1 执行与交互预览
+
+本轮源码审计和产品合同复核已形成独立记录：
+
+- [T1/T2 源码审计与架构复核](T1-T2源码审计与架构复核.md)
+- [共享任务与结果合同（候选，待评审）](共享任务与结果合同.md)
+- [三个 HTML 交互预览入口与测试说明](交互预览/README.md)
+
+T3/T4 预览页面：
+
+- [OpenDesk 平台入口](交互预览/opendesk-platform-entry.html)
+- [PDF 桌面工作台](交互预览/pdf-to-markdown-desktop.html)
+- [Shopable Station 网页产品](交互预览/shopable-station-pdf-converter.html)
+
+预览验收由 GitHub Actions 的 Playwright 工作流执行；截图和测试报告生成后写入交互预览目录。当前页面仅为演示，不执行真实转换、不上传 PDF，也不代表生产 UI 已实现。

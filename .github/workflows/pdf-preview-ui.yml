@@ -1,0 +1,62 @@
+name: PDF Preview UI Smoke
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "产品方案/交互预览/*.html"
+      - "产品方案/交互预览/tests/**"
+      - ".github/workflows/pdf-preview-ui.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  preview-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Playwright and Chromium
+        working-directory: 产品方案/交互预览/tests
+        run: |
+          npm install --no-save playwright
+          npx playwright install --with-deps chromium
+
+      - name: Run interactive preview smoke tests
+        run: node 产品方案/交互预览/tests/preview-smoke.mjs
+
+      - name: Upload screenshot artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pdf-preview-evidence
+          path: |
+            产品方案/交互预览/evidence/
+            产品方案/交互预览/preview-test-report.md
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Commit screenshot evidence and report
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A "产品方案/交互预览/evidence" "产品方案/交互预览/preview-test-report.md" 2>/dev/null || true
+          if git diff --cached --quiet; then
+            echo "No screenshot evidence to commit."
+            exit 0
+          fi
+          git commit -m "test(pdf): save preview screenshots and smoke results"
+          git push origin HEAD:main

@@ -86,7 +86,7 @@ try {
     await page.locator("[data-category='文档处理']").click();
     assert.equal(await page.locator("#appGrid .app-card").count(), 1);
     await page.locator("[data-category='全部']").click();
-    await page.locator("#appGrid .app-card").click();
+    await page.locator("#appGrid [data-detail='pdf']").click();
     await page.locator("#modalBackdrop.show").waitFor();
     await assertUniqueIds(page);
     await page.locator("#modal [data-close]").click();
@@ -219,13 +219,21 @@ try {
   });
 
   await check("原型安全边界：不调用网络、不读取 PDF 正文、不提交真实上传", async () => {
-    for (const file of Object.values(files)) {
+    const sources = {};
+    for (const [name, file] of Object.entries(files)) {
       const html = await fs.readFile(file, "utf8");
+      sources[name] = html;
       assert.doesNotMatch(html, /fetch\s*\(|XMLHttpRequest|sendBeacon|FormData\s*\(/);
       assert.doesNotMatch(html, /\.arrayBuffer\s*\(|\.text\s*\(\s*\)|FileReader|readAsArrayBuffer|readAsDataURL/);
-      assert.match(html, /不上传|未上传|不读取/);
       assert.match(html, /viewport/);
     }
+    assert.match(sources.desktop, /不上传/);
+    assert.match(sources.station, /不上传/);
+    assert.match(sources.platform, /演示数据|交互概念预览/);
+    assert.match(sources.desktop, /f\.name/);
+    assert.match(sources.desktop, /f\.size/);
+    assert.match(sources.station, /f\.name/);
+    assert.match(sources.station, /f\.size/);
   });
 } finally {
   await browser.close();

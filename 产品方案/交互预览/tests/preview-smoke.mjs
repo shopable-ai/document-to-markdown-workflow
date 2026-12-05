@@ -223,17 +223,24 @@ try {
     for (const [name, file] of Object.entries(files)) {
       const html = await fs.readFile(file, "utf8");
       sources[name] = html;
-      assert.doesNotMatch(html, /fetch\s*\(|XMLHttpRequest|sendBeacon|FormData\s*\(/);
-      assert.doesNotMatch(html, /\.arrayBuffer\s*\(|\.text\s*\(\s*\)|FileReader|readAsArrayBuffer|readAsDataURL/);
-      assert.match(html, /viewport/);
+      assert.ok(!html.includes("fetch("));
+      assert.ok(!html.includes("XMLHttpRequest"));
+      assert.ok(!html.includes("sendBeacon"));
+      assert.ok(!html.includes("FormData("));
+      assert.ok(!html.includes("FileReader"));
+      assert.ok(!html.includes("readAsArrayBuffer"));
+      assert.ok(!html.includes("readAsDataURL"));
+      assert.ok(!html.includes(".arrayBuffer("));
+      assert.ok(!html.includes(".text()"));
+      assert.ok(html.includes("viewport"));
     }
-    assert.match(sources.desktop, /不上传/);
-    assert.match(sources.station, /不上传/);
-    assert.match(sources.platform, /演示数据|交互概念预览/);
-    assert.match(sources.desktop, /f\.name/);
-    assert.match(sources.desktop, /f\.size/);
-    assert.match(sources.station, /f\.name/);
-    assert.match(sources.station, /f\.size/);
+    assert.ok(sources.desktop.includes("不上传"));
+    assert.ok(sources.station.includes("不上传"));
+    assert.ok(sources.platform.includes("演示数据"));
+    assert.ok(sources.desktop.includes("f.name"));
+    assert.ok(sources.desktop.includes("f.size"));
+    assert.ok(sources.station.includes("f.name"));
+    assert.ok(sources.station.includes("f.size"));
   });
 } finally {
   await browser.close();

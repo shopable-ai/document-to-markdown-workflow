@@ -32,11 +32,19 @@ async function check(name, fn) {
     record(name, "FAIL", String(error && error.stack ? error.stack : error).split("\n").slice(0, 5).join("\n"));
   }
 }
+async function assertUniqueIds(page) {
+  const duplicates = await page.evaluate(() => {
+    const ids = Array.from(document.querySelectorAll("[id]")).map(node => node.id);
+    return Array.from(new Set(ids.filter((id, index) => ids.indexOf(id) !== index)));
+  });
+  assert.deepEqual(duplicates, [], "duplicate DOM ids: " + duplicates.join(", "));
+}
 async function openFile(browser, file, viewport) {
   const page = await browser.newPage({ viewport: viewport, acceptDownloads: true });
   page.on("pageerror", error => pageErrors.push(path.basename(file) + ": " + error.message));
   await page.goto(pathToFileURL(file).href);
   await page.waitForTimeout(250);
+  await assertUniqueIds(page);
   return page;
 }
 async function snap(page, name, viewport) {
@@ -80,9 +88,11 @@ try {
     await page.locator("[data-category='全部']").click();
     await page.locator("#appGrid .app-card").click();
     await page.locator("#modalBackdrop.show").waitFor();
+    await assertUniqueIds(page);
     await page.locator("#modal [data-close]").click();
     await page.click("#featureDetails");
     await page.locator("#modal [data-modal-action='pdf']").click();
+    await assertUniqueIds(page);
     assert.match(await page.locator("#modal").innerText(), /已安装/);
     await page.locator("#modal [data-modal-action='pdf']").click();
     await page.waitForURL(/pdf-to-markdown-desktop\.html/);
@@ -131,6 +141,7 @@ try {
     await page.locator(".sidebar [data-page='engines']").click();
     await page.locator("[data-prepare-engine='MinerU']").click();
     await page.locator("#wizardStart").click();
+    await assertUniqueIds(page);
     await page.getByText("演示完成", { exact: true }).waitFor({ timeout: 5000 });
     await snap(page, "pdf-desktop-engine-manager-1280x800", { width: 1280, height: 800 });
     await page.locator("#wizardClose").click();
@@ -194,12 +205,15 @@ try {
     const page = await openFile(browser, files.station, { width: 1280, height: 800 });
     await page.click("#historyBtn");
     await page.locator("#modal").getByText("登录后查看历史记录").waitFor();
+    await assertUniqueIds(page);
     await page.click("#historyLogin");
     await page.locator("#modal").getByText("登录 Shopable Station").waitFor();
+    await assertUniqueIds(page);
     await page.click("#demoLogin");
     await page.locator("#avatarBtn").waitFor({ state: "visible" });
     await page.click("#historyBtn");
     await page.locator("#historyArea").waitFor({ state: "visible" });
+    await assertUniqueIds(page);
     assert.ok(await page.locator("#historyList .history-item").count() >= 1);
     await page.close();
   });

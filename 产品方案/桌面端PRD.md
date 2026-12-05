@@ -226,3 +226,41 @@ MVP 可先支持当前会话任务列表和输出目录记录。若要跨重启�
 - 不自研 OCR 或 PDF 版面模型。
 - 不首期建设支付、会员、积分、广告竞价。
 - 不因未来跨平台而提前引入 Electron/Tauri 第二套桌面壳。
+
+
+## 2026-12-06 R1 源码审计补充
+
+本节基于 OpenDesk master 审计快照 2aa2527f339bb1a525e03bb835f3604893ab8465；后续实现前必须重新核对最新 master。
+
+### 宿主边界
+
+- 桌面应用采用 OpenDesk App Mode / App Shell / Custom UI，不另建 Electron/Tauri 壳。
+- App ZIP 上限为 32 MiB 压缩、128 MiB 解压、4096 个条目。UI、业务脚本和轻量资源放入 ZIP；Python Runtime、Poppler、模型权重和大型依赖由独立 Engine Manager 安装管理。
+- Command.run 支持参数数组、timeout、AbortSignal 和进程组清理，但不支持 detached/unref、长期子进程 handle、PTY 或 IPC。
+- 首期转换任务由 OpenDesk Execution 管理。窗口 closeBehavior=hide 时任务可继续；用户显式退出应用时应停止受管进程并确认清理。不得承诺退出 OpenDesk 后任务仍在后台运行。
+- Builder 当前输出 macOS .app 和 Windows portable directory，不等于 MSI/MSIX、自动更新或签名公证发行闭环。
+
+### 引擎管理
+
+- Workflow A 是现有项目基线，不得在 T5 POC 前从候选列表中排除。
+- MinerU、Docling、Marker 和可选 docling.rs 均为候选；UI 不得把未测试引擎标为已选定或已安装。
+- Engine Manager 负责运行时、模型、许可证、完整性校验、更新、卸载和磁盘占用展示；这些依赖不得塞入 App ZIP。
+- 引擎安装、模型下载和首次联网必须有明确用户确认；本地转换不强制注册或上传 PDF。
+
+### 任务与交付合同
+
+桌面任务状态、进度、取消、重试和结果字段统一引用 [共享任务与结果合同](共享任务与结果合同.md)。特别要求：
+
+- cancel-requested 与 canceled 区分；进程停止和清理确认后才显示已取消。
+- Retry 创建新 attempt，不覆盖原任务证据。
+- 只有独立 Validator passed 且 ZIP 完整性通过，才显示 succeeded。
+- 没有可靠页级进度时只显示处理阶段，不伪造百分比。
+
+转换内核 Reader Package 继续保持 index.md + 可选 assets/。产品 ZIP 是独立封装，候选布局为 result/index.md、result/assets/、manifest.json、validation-report.json；产品元数据不能污染 Reader Package，也不能暴露本机绝对路径或内部日志。
+
+### 交互预览与验收
+
+- OpenDesk 平台入口和 PDF 桌面工作台是两个独立界面；平台入口目前是概念 App Center，不得冒充已存在的完整内嵌商店。
+- 独立预览文件：[OpenDesk 平台入口](交互预览/opendesk-platform-entry.html)、[PDF 桌面工作台](交互预览/pdf-to-markdown-desktop.html)。
+- 预览不得执行真实转换或读取 PDF 正文；只可读取文件名和大小用于演示。ZIP 内容必须标记 demo。
+- 正式 UI 实现仍受用户确认门槛约束。

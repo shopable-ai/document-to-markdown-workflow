@@ -1,0 +1,60 @@
+id: markdown-image-link-cleanup
+version: 0.3.0
+human_reference: contracts/CONTRACTS.md#contract-markdown-image-link-cleanup
+lifecycle_status: active-optional
+task_spec: references/Markdown图片链接清洗任务书.md
+acceptance: references/Markdown图片链接清洗验收规范.md
+entrypoint: adapters/markdown_image_link_cleanup.py
+semantic_guard: adapters/markdown_image_semantic_guard.py
+verification: tests/test_markdown_image_link_cleanup.py
+runtime: explicit-standalone-reader-copy-only
+preflight:
+  candidate_verification: pandoc-commonmark-sourcepos-json
+  parser_unavailable_or_error: fail-before-any-write
+  candidate_requires_exact_rendered_image_span: true
+  lookup_uses_renderer_target: true
+  removal_preserves_non_image_ast_modulo_soft_reflow: true
+  max_prospective_parse_attempts_per_file: 12
+input:
+  source: utf8-markdown-file-or-explicit-recursive-directory
+  path_base: each-markdown-parent
+  lookup_boundary: source-directory-or-explicit-containing-root
+  mode: {default: missing, allowed: [missing, all]}
+  apply: {default: false, backup_suffix: .image-links.bak, replace: per-file-atomic}
+syntax:
+  eligible: [single-line-inline-image, single-line-reference-image-with-unique-single-line-definition]
+  protection_only:
+    - recognized-multiline-markdown-image
+    - recognized-link-destination-and-title
+    - reference-definition
+    - container-definitions-which-can-shadow-a-top-level-definition
+    - recognized-nested-code-fence
+    - recognized-html-tag-attributes
+    - recognized-raw-html-block
+    - ambiguous-duplicate-definitions
+    - closed-single-line-wikilink-or-embed
+  protection_only_reported_as_image: false
+  alt_on_removal: remove-with-image-do-not-rewrite-as-text
+  preserves_outside_removed_span: [enclosing-link, separate-caption, original-line-endings]
+  not_general_markdown_parser: true
+decision:
+  missing:
+    remove: [empty-target, missing-directory, missing-file, not-a-file]
+    keep: [existing-file, non-local-target, outside-root, unverified-path]
+  all: {remove: delete-all, lookup_targets: false}
+  either_mode_keep: [structure-risk]
+output:
+  transport: stdout-json
+  status_exit_codes: {preview: 0, applied: 0, failed: 2}
+  report_required: [status, mode, removed_count, files]
+  file_required: [path, references, removed_count, applied, unclassified_image_like_lines]
+  unclassified_image_like_lines: raw-image-like-text-outside-recognized-references-may-include-literal-examples
+  reference_required: [line, target, action, reason]
+  reference_optional: [parser_target]
+  actions: [remove, keep]
+invariants:
+  - no-writes-in-preview
+  - no-image-file-mutation
+  - no-network-or-production-route
+  - no-overwriting-existing-backups
+  - no-semantic-usefulness-claims

@@ -6,4 +6,6 @@ order: 10
 
 # 技能目录
 
-这里集中保存 Workflow 可复用的 Skill。目录名和 `name` 字段保留稳定英文 ID，便于路由、脚本和 `$skill-id` 调用；每个子目录的 README 与 `SKILL.md` 提供中文阅读入口。
+这里集中保存 Workflow 和独立工具可复用的 Skill。目录名和 `name` 字段保留稳定英文 ID，便于路由、脚本和 `$skill-id` 调用；各 Skill 的 `SKILL.md` 提供中文阅读入口。
+
+独立工具：[清理 Markdown 图片链接](clean-markdown-image-links/SKILL.md)。仅用于已完成的读者副本，不是文档转换流程的一环。

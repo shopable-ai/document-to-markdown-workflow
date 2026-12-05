@@ -136,6 +136,14 @@
 - 状态/案例：正常局域网优先；外部 fallback 需授权；失败时不替换原文；恢复为重试或人工。
 - 不变量/失效/示例：一次只处理当前页，不改 raw；输入 hash 变化使旧 repair stale；示例修正标题层级。
 
+## contract-markdown-image-link-cleanup
+
+- contract_id: markdown-image-link-cleanup；contract_version: 0.3.0；lifecycle: active-optional；YAML: [markdown-image-link-cleanup.yaml](markdown-image-link-cleanup.yaml)
+- 目的与范围：按[任务书](../references/Markdown图片链接清洗任务书.md)清理读者副本的图片引用，不是生产 Workflow 阶段。
+- I/O：显式 Markdown 文件或递归目录，默认只预览；JSON 记录原行号、目标和判定理由。
+- 状态/案例：按本机 CommonMark 解析器确认真实图片区间与实际目标，复核非图片结构后才删除；无解析器或备份冲突则失败且不写回。
+- 不变量/失效/示例：不写图片或生产证据；预览后源或图片发生变化则重新判断；例如 `![封面](assets/gone.png)` 的目录确实缺失时，删除该引用。
+
 ## contract-markdown-post-merge-model-routing
 
 - contract_id: markdown-post-merge-model-routing；contract_version: 1.0.0；lifecycle: active；YAML: [markdown-post-merge-model-routing.yaml](markdown-post-merge-model-routing.yaml)

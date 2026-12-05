@@ -3,7 +3,7 @@ id: skill-registry
 version: 0.1.0
 human_reference: contracts/CONTRACTS.md#yaml-skill-registry
 lifecycle_status: active
-description: Workflow 阶段引用的可复用 Skill 注册表；条目可以是正式 Skill 或指向正式 Skill 的兼容别名。
+description: Workflow 或独立入口引用的可复用 Skill 注册表；条目可以是正式 Skill 或指向正式 Skill 的兼容别名。
 schema:
   required_entry_fields: [id, path]
   compatibility_entry_fields: [kind, maps_to_workflow, profile, alias_of]
@@ -50,6 +50,12 @@ skills:
     path: skills/page-markdown-unit/SKILL.md
   - id: clean-page-markdown-noise
     path: skills/clean-page-markdown-noise/SKILL.md
+  - id: clean-markdown-image-links
+    path: skills/clean-markdown-image-links/SKILL.md
+    scope: standalone-reader-copy
+    entrypoint: python3 adapters/markdown_image_link_cleanup.py
+    contract: contracts/markdown-image-link-cleanup.yaml
+    acceptance: references/Markdown图片链接清洗验收规范.md
   - id: prune-low-value-ebook-pages
     path: skills/prune-low-value-ebook-pages/SKILL.md
     scope: optional-post-complete-page-unit-merge-pre-knowledge-base-export

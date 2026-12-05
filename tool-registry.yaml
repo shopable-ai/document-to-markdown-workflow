@@ -155,6 +155,13 @@ tools:
     apply_mode: exact-hash-locked-plan-only
     output: operator-selected-plan-path
     contract: contracts/ebook-page-pruning.yaml
+  - id: markdown-image-link-cleanup
+    kind: local-deterministic
+    used_by: [clean-markdown-image-links]
+    implementation: available
+    path: adapters/markdown_image_link_cleanup.py
+    contract: contracts/markdown-image-link-cleanup.yaml
+    execution_binding: standalone-manual-reader-copy
   - id: markdown-writer
     kind: local-deterministic
     used_by: [markdown-structure-builder, source-asset-linker]

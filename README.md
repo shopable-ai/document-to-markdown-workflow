@@ -6,6 +6,8 @@
 
 已有电子书 Markdown？直接打开手工修复提示词：[简版](prompts/ebook-md-电子书格式内容修复-简版.md) · [完整版](prompts/ebook-md-电子书格式内容修复-完整版.md)（[使用说明](prompts/README.md)）。
 
+只想清理读者副本里的失效图片链接？用 [清理 Markdown 图片链接 Skill](skills/clean-markdown-image-links/SKILL.md)，也可阅读[任务书](references/Markdown图片链接清洗任务书.md)和[验收规范](references/Markdown图片链接清洗验收规范.md)。默认只预览。
+
 ## 先看这四个文件
 
 1. [项目说明](项目说明.md)：用一页了解项目做什么、不做什么。

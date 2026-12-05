@@ -1,0 +1,4 @@
+interface:
+  display_name: "清理 Markdown 图片链接"
+  short_description: "预览 Markdown 读者副本中的失效图片引用，并按明确授权安全清理"
+  default_prompt: "使用 $clean-markdown-image-links 预览这份 Markdown 读者副本：哪些本地图片引用已失效？先不要写回。"

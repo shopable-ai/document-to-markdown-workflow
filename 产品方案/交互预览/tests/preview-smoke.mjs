@@ -74,6 +74,10 @@ try {
     const page = await openFile(browser, files.platform, { width: 1440, height: 900 });
     await page.fill("#search", "PDF");
     assert.equal(await page.locator("#appGrid .app-card").count(), 1);
+    await page.fill("#search", "");
+    await page.locator("[data-category='文档处理']").click();
+    assert.equal(await page.locator("#appGrid .app-card").count(), 1);
+    await page.locator("[data-category='全部']").click();
     await page.locator("#appGrid .app-card").click();
     await page.locator("#modalBackdrop.show").waitFor();
     await page.locator("#modal [data-close]").click();

@@ -1,0 +1,1144 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f4f6fa">
+  <title>单本 PDF 转 Markdown · 交互预览</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #f4f6fa;
+      --surface: #ffffff;
+      --surface-soft: #f8f9fc;
+      --ink: #172033;
+      --ink-2: #39445a;
+      --muted: #727d91;
+      --line: #e5e9f0;
+      --line-strong: #d7deea;
+      --accent: #4059d8;
+      --accent-dark: #3048c4;
+      --accent-soft: #eef1ff;
+      --success: #18794e;
+      --success-bg: #eaf7f0;
+      --warning: #9a5a12;
+      --warning-bg: #fff5e8;
+      --danger: #b33b43;
+      --danger-bg: #fff0f0;
+      --shadow: 0 18px 54px rgba(29, 43, 74, .065), 0 2px 8px rgba(29, 43, 74, .035);
+      --radius-xl: 22px;
+      --radius-lg: 16px;
+      --radius-md: 12px;
+      --focus: 0 0 0 3px rgba(64, 89, 216, .22);
+    }
+
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    html { min-width: 320px; background: var(--bg); scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      min-width: 320px;
+      min-height: 100vh;
+      color: var(--ink);
+      background:
+        radial-gradient(ellipse at 50% -260px, rgba(90, 111, 224, .09), transparent 58%),
+        var(--bg);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      font-size: 14px;
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+    }
+    button, input { font: inherit; }
+    button { cursor: pointer; }
+    button:disabled { cursor: not-allowed; opacity: .48; }
+    button:focus-visible, input:focus-visible, summary:focus-visible, [tabindex="-1"]:focus-visible {
+      outline: none;
+      box-shadow: var(--focus);
+    }
+    button:focus-visible, input:focus-visible, summary:focus-visible { border-radius: 9px; }
+    a { color: inherit; }
+
+    .topbar {
+      height: 66px;
+      padding: 0 max(24px, calc((100vw - 1120px) / 2));
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 18px;
+      border-bottom: 1px solid rgba(222, 227, 236, .82);
+      background: rgba(255, 255, 255, .82);
+      backdrop-filter: blur(16px);
+    }
+    .brand { display: flex; align-items: center; gap: 11px; min-width: 0; }
+    .brand-mark {
+      width: 34px; height: 34px; border-radius: 11px;
+      display: grid; place-items: center;
+      color: #fff; background: var(--accent);
+      box-shadow: 0 5px 12px rgba(64, 89, 216, .2);
+      flex: 0 0 auto;
+    }
+    .brand-mark svg { width: 19px; height: 19px; }
+    .brand-name { font-size: 14px; font-weight: 720; letter-spacing: -.02em; white-space: nowrap; }
+    .brand-sub { color: var(--muted); font-size: 11px; margin-left: 7px; font-weight: 500; }
+    .topbar-right { display: flex; align-items: center; gap: 13px; color: var(--muted); font-size: 12px; }
+    .preview-tag {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 5px 10px; border: 1px solid #dce2fb; border-radius: 999px;
+      color: #4658bb; background: #f2f4ff; font-size: 11px; font-weight: 700;
+      white-space: nowrap;
+    }
+    .preview-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
+
+    .main-shell { width: min(1080px, calc(100% - 48px)); margin: 0 auto; padding: 35px 0 44px; }
+    .page-heading {
+      display: flex; align-items: flex-end; justify-content: space-between; gap: 24px;
+      margin-bottom: 22px;
+    }
+    .eyebrow { color: #8791a5; font-size: 10px; font-weight: 750; letter-spacing: .13em; margin-bottom: 7px; }
+    h1 { margin: 0; color: var(--ink); font-size: 28px; line-height: 1.22; letter-spacing: -.045em; font-weight: 760; }
+    .page-subtitle { margin: 9px 0 0; color: var(--muted); font-size: 13px; }
+    .heading-note {
+      display: flex; align-items: center; gap: 8px; color: #68748a;
+      font-size: 11px; white-space: nowrap; padding-bottom: 4px;
+    }
+    .heading-note svg { width: 15px; height: 15px; color: #8b96aa; }
+
+    .workspace-card {
+      min-height: 420px; padding: 30px 34px 32px;
+      border: 1px solid rgba(224, 229, 238, .95); border-radius: var(--radius-xl);
+      background: var(--surface); box-shadow: var(--shadow);
+    }
+    .stepper {
+      display: flex; align-items: center; gap: 0; margin-bottom: 28px;
+      padding-bottom: 19px; border-bottom: 1px solid #edf0f5;
+    }
+    .step { display: flex; align-items: center; gap: 8px; min-width: 0; color: #9aa3b2; font-size: 11px; font-weight: 600; }
+    .step:not(:last-child)::after { content: ""; width: clamp(18px, 6vw, 66px); height: 1px; margin: 0 13px; background: #e6eaf1; }
+    .step-num {
+      width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center;
+      border: 1px solid #dce1e9; background: #fff; color: #8e98a9; font-size: 10px; flex: 0 0 auto;
+    }
+    .step.active { color: var(--ink); }
+    .step.active .step-num { color: #fff; border-color: var(--accent); background: var(--accent); }
+    .step.done { color: #63718a; }
+    .step.done .step-num { color: var(--success); border-color: #bfe2ce; background: var(--success-bg); }
+    .stage-head { margin-bottom: 22px; }
+    .stage-kicker { display: flex; align-items: center; gap: 8px; color: var(--accent); font-size: 11px; font-weight: 750; margin-bottom: 7px; }
+    .stage-kicker .kicker-line { width: 18px; height: 2px; border-radius: 2px; background: var(--accent); }
+    h2 { margin: 0; font-size: 21px; line-height: 1.32; letter-spacing: -.035em; font-weight: 730; }
+    .stage-description { margin: 7px 0 0; color: var(--muted); font-size: 12px; }
+
+    .select-grid { display: grid; grid-template-columns: minmax(0, 1.16fr) minmax(270px, .84fr); gap: 18px; align-items: stretch; }
+    .dropzone {
+      min-height: 218px; border: 1.5px dashed #cbd4e4; border-radius: var(--radius-lg);
+      background: linear-gradient(145deg, #fbfcff, #f8faff);
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      padding: 22px 18px; text-align: center; transition: border-color .16s ease, background .16s ease;
+    }
+    .dropzone.drag-over { border-color: var(--accent); background: #f1f4ff; }
+    .upload-icon {
+      width: 43px; height: 43px; border-radius: 14px; display: grid; place-items: center;
+      color: var(--accent); background: #edf0ff; margin-bottom: 11px;
+    }
+    .upload-icon svg { width: 22px; height: 22px; }
+    .drop-title { font-size: 14px; font-weight: 720; }
+    .drop-help { color: var(--muted); font-size: 11px; margin-top: 4px; }
+    .drop-or { color: #a1a9b7; font-size: 10px; margin: 10px 0 8px; }
+    .file-types { color: #98a1b1; font-size: 10px; margin-top: 8px; }
+    .file-input { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+    .save-card {
+      border: 1px solid var(--line); border-radius: var(--radius-lg); padding: 18px 18px 16px;
+      background: #fff; display: flex; flex-direction: column; justify-content: center; min-width: 0;
+    }
+    .field-label { display: block; color: var(--ink-2); font-size: 12px; font-weight: 700; margin-bottom: 8px; }
+    .field-input {
+      width: 100%; min-width: 0; height: 42px; padding: 0 12px;
+      border: 1px solid var(--line-strong); border-radius: 10px; color: var(--ink);
+      background: #fff; font-size: 12px; transition: border-color .15s, box-shadow .15s;
+    }
+    .field-input:focus { border-color: #8190e7; outline: none; box-shadow: var(--focus); }
+    .field-help { margin: 8px 0 0; color: #8a94a6; font-size: 10px; line-height: 1.5; }
+    .selection-summary {
+      margin-top: 14px; padding: 12px 14px; border: 1px solid #e5e9f1; border-radius: 12px;
+      background: #fbfcfe; display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      min-width: 0;
+    }
+    .selection-summary.empty { color: #8993a5; font-size: 11px; }
+    .file-meta { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .pdf-icon { width: 31px; height: 34px; border-radius: 7px; display: grid; place-items: center; flex: 0 0 auto; background: #fff0f0; color: #c6535c; font-size: 9px; font-weight: 800; border: 1px solid #f3dada; }
+    .file-name { color: var(--ink-2); font-size: 11px; font-weight: 700; overflow-wrap: anywhere; min-width: 0; }
+    .file-sub { color: #8b95a6; font-size: 10px; margin-top: 2px; }
+    .file-state { flex: 0 0 auto; color: #758198; font-size: 10px; }
+    .error-message, .info-message {
+      display: none; margin-top: 12px; border-radius: 10px; padding: 10px 12px;
+      font-size: 11px; line-height: 1.5;
+    }
+    .error-message.show { display: block; color: #a73e46; background: var(--danger-bg); border: 1px solid #f5d7d9; }
+    .info-message.show { display: block; color: #53617d; background: #f2f5fb; border: 1px solid #e2e8f2; }
+    .stage-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 20px; }
+    .actions-left, .actions-right { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+    .btn {
+      min-height: 40px; padding: 0 15px; border-radius: 10px; border: 1px solid transparent;
+      display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+      font-size: 11px; font-weight: 700; transition: background .15s, border-color .15s, transform .15s;
+    }
+    .btn:active:not(:disabled) { transform: translateY(1px); }
+    .btn svg { width: 14px; height: 14px; flex: 0 0 auto; }
+    .btn-primary { color: #fff; background: var(--accent); box-shadow: 0 4px 10px rgba(64, 89, 216, .16); }
+    .btn-primary:hover:not(:disabled) { background: var(--accent-dark); }
+    .btn-secondary { color: #4a566c; background: #fff; border-color: var(--line-strong); }
+    .btn-secondary:hover:not(:disabled) { background: #f8f9fc; border-color: #bdc7d8; }
+    .btn-quiet { color: #66738a; background: transparent; border-color: transparent; }
+    .btn-quiet:hover:not(:disabled) { color: var(--ink); background: #f5f7fb; }
+    .btn-soft { color: var(--accent); background: var(--accent-soft); border-color: #e0e5ff; }
+    .btn-soft:hover:not(:disabled) { background: #e6eaff; }
+    .btn-danger { color: var(--danger); background: #fff; border-color: #efd5d7; }
+    .btn-danger:hover:not(:disabled) { background: #fff7f7; }
+    .primary-note { color: #929bad; font-size: 10px; margin-top: 9px; }
+
+    .confirm-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, .9fr); gap: 16px; }
+    .detail-card { min-width: 0; padding: 17px 18px; border: 1px solid var(--line); border-radius: 14px; background: #fff; }
+    .detail-label { color: #8993a5; font-size: 10px; font-weight: 700; margin-bottom: 8px; }
+    .book-title { color: var(--ink); font-size: 14px; line-height: 1.55; font-weight: 720; overflow-wrap: anywhere; }
+    .book-source { color: #7f899b; font-size: 10px; margin-top: 6px; overflow-wrap: anywhere; }
+    .scope-value { color: var(--ink); font-size: 18px; font-weight: 750; letter-spacing: -.03em; }
+    .scope-note { color: #8993a5; font-size: 10px; margin-top: 4px; }
+    .destination-card { margin-top: 15px; border: 1px solid var(--line); border-radius: 14px; padding: 17px 18px; background: #fbfcfe; }
+    .destination-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 9px; }
+    .destination-top .detail-label { margin: 0; }
+    .path-preview {
+      margin-top: 10px; padding: 10px 11px; border-radius: 9px; background: #f0f3f8;
+      color: #4f5b70; font-size: 11px; line-height: 1.6; overflow-wrap: anywhere; word-break: break-word;
+    }
+    .path-prefix { color: #8993a5; font-size: 10px; margin-bottom: 3px; }
+    .reconfirm-note { display: none; color: var(--warning); font-size: 10px; margin-top: 8px; }
+    .reconfirm-note.show { display: block; }
+
+    .run-layout { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(250px, .85fr); gap: 16px; align-items: stretch; }
+    .progress-panel { border: 1px solid var(--line); border-radius: 16px; padding: 20px; background: #fff; min-width: 0; }
+    .progress-top { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+    .status-chip { display: inline-flex; align-items: center; gap: 6px; color: #53617a; font-size: 10px; font-weight: 750; }
+    .status-chip::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: #8a96ab; }
+    .status-chip.active::before { background: var(--accent); box-shadow: 0 0 0 4px #eef0ff; animation: pulse 1.6s infinite; }
+    .status-chip.success::before { background: var(--success); }
+    .status-chip.warning::before { background: #d58b2b; }
+    @keyframes pulse { 50% { box-shadow: 0 0 0 7px rgba(64, 89, 216, .04); } }
+    .elapsed { color: #8b95a6; font-size: 10px; font-variant-numeric: tabular-nums; }
+    .progress-main { display: flex; justify-content: space-between; align-items: flex-end; gap: 10px; margin-top: 24px; }
+    .page-count { color: var(--ink); font-size: 29px; line-height: 1.1; font-weight: 760; letter-spacing: -.055em; font-variant-numeric: tabular-nums; }
+    .page-count small { color: #7e899b; font-size: 12px; font-weight: 550; letter-spacing: 0; }
+    .percent { color: var(--accent); font-size: 21px; font-weight: 760; font-variant-numeric: tabular-nums; }
+    .percent.muted { color: #8a94a6; font-size: 17px; }
+    .progress-track { height: 8px; border-radius: 99px; background: #edf0f5; overflow: hidden; margin-top: 17px; }
+    .progress-fill { width: 0; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #536ce7, #4059d8); transition: width .2s linear; }
+    .progress-track.indeterminate .progress-fill { width: 33%; animation: indeterminate 1.4s ease-in-out infinite; }
+    @keyframes indeterminate { 0% { transform: translateX(-110%); } 100% { transform: translateX(320%); } }
+    .phase-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-top: 17px; }
+    .phase-label { color: #8993a5; font-size: 10px; }
+    .phase-value { color: var(--ink-2); font-size: 11px; font-weight: 700; text-align: right; }
+    .active-page { margin-top: 8px; color: #67738a; font-size: 10px; }
+    .run-side { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+    .task-card, .activity-card { border: 1px solid var(--line); border-radius: 14px; padding: 16px; background: #fbfcfe; min-width: 0; }
+    .task-id { color: #536078; font-size: 11px; font-weight: 720; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+    .task-caption { color: #929bad; font-size: 10px; margin-top: 4px; }
+    .activity-title { color: #8993a5; font-size: 10px; font-weight: 700; }
+    .activity-text { color: #46536b; font-size: 11px; line-height: 1.65; margin-top: 7px; }
+    .activity-foot { color: #96a0af; font-size: 10px; margin-top: 9px; }
+    .run-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 18px; }
+
+    .result-banner { display: flex; align-items: flex-start; gap: 15px; padding: 19px; border-radius: 15px; border: 1px solid var(--line); background: #fbfcfe; }
+    .result-icon { width: 42px; height: 42px; border-radius: 13px; display: grid; place-items: center; flex: 0 0 auto; }
+    .result-icon svg { width: 21px; height: 21px; }
+    .result-icon.pass { color: var(--success); background: var(--success-bg); }
+    .result-icon.review { color: var(--warning); background: var(--warning-bg); }
+    .result-icon.fail { color: var(--danger); background: var(--danger-bg); }
+    .result-icon.pending { color: #596986; background: #edf1f8; }
+    .result-title { font-size: 17px; font-weight: 760; letter-spacing: -.025em; }
+    .result-description { color: #748096; font-size: 11px; margin-top: 4px; }
+    .result-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-top: 15px; }
+    .metric { padding: 13px 14px; border: 1px solid var(--line); border-radius: 12px; background: #fff; min-width: 0; }
+    .metric-value { color: var(--ink); font-size: 17px; font-weight: 760; font-variant-numeric: tabular-nums; }
+    .metric-label { color: #8993a5; font-size: 10px; margin-top: 3px; }
+    .result-path { margin-top: 15px; padding: 13px 14px; border: 1px solid var(--line); border-radius: 12px; background: #f8f9fc; min-width: 0; }
+    .result-path .detail-label { margin-bottom: 6px; }
+    .result-path-value { color: #536078; font-size: 11px; line-height: 1.65; overflow-wrap: anywhere; word-break: break-word; }
+    .result-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 19px; }
+    .result-hint { color: #929bad; font-size: 10px; margin-top: 9px; }
+
+    .content-toolbar { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; margin-bottom: 14px; }
+    .content-toolbar h2 { font-size: 18px; }
+    .sample-label { display: inline-flex; align-items: center; padding: 4px 8px; border-radius: 7px; color: #5c6880; background: #eef1f6; font-size: 10px; font-weight: 700; white-space: nowrap; }
+    .markdown-paper { border: 1px solid var(--line); border-radius: 14px; background: #fff; padding: 22px 24px; max-height: 420px; overflow: auto; }
+    .markdown-paper h3 { margin: 0 0 13px; font-size: 19px; letter-spacing: -.03em; }
+    .markdown-paper h4 { margin: 18px 0 7px; font-size: 13px; }
+    .markdown-paper p { color: #46536a; font-size: 12px; line-height: 1.9; margin: 8px 0; }
+    .markdown-paper ul { color: #46536a; font-size: 12px; line-height: 1.9; padding-left: 20px; }
+    .markdown-paper blockquote { margin: 13px 0; padding: 8px 13px; border-left: 3px solid #aab6ef; color: #63708a; background: #f7f8ff; font-size: 12px; }
+    .report-summary { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 13px 15px; margin-bottom: 12px; border: 1px solid #f0dfc5; border-radius: 12px; background: #fffaf3; }
+    .report-count { color: #87531b; font-size: 18px; font-weight: 760; font-variant-numeric: tabular-nums; }
+    .report-note { color: #98734a; font-size: 10px; margin-top: 2px; }
+    .review-list { max-height: 390px; overflow: auto; border: 1px solid var(--line); border-radius: 12px; background: #fff; scroll-behavior: smooth; }
+    .review-row { width: 100%; display: flex; align-items: center; gap: 12px; padding: 9px 13px; border: 0; border-bottom: 1px solid #eff1f5; text-align: left; background: #fff; color: var(--ink-2); }
+    .review-row:last-child { border-bottom: 0; }
+    .review-row:hover { background: #f8f9fc; }
+    .review-row:focus-visible { position: relative; z-index: 1; }
+    .review-page { width: 52px; color: #8490a4; font-size: 10px; font-variant-numeric: tabular-nums; white-space: nowrap; flex: 0 0 auto; }
+    .review-reason { font-size: 11px; flex: 1; min-width: 0; }
+    .review-status { color: #a16a2d; font-size: 10px; flex: 0 0 auto; }
+    .diagnostic-card { padding: 16px; border: 1px solid #f0d9db; border-radius: 13px; background: #fffafa; }
+    .diagnostic-code { color: #a54c54; font-size: 11px; font-weight: 750; font-variant-numeric: tabular-nums; }
+    .diagnostic-title { margin-top: 7px; color: #542e34; font-size: 13px; font-weight: 720; }
+    .diagnostic-text { color: #80646a; font-size: 11px; line-height: 1.7; margin-top: 5px; }
+    .diagnostic-list { margin: 12px 0 0; padding-left: 18px; color: #745a61; font-size: 11px; line-height: 1.8; }
+
+    .demo-panel {
+      margin-top: 18px; border: 1px solid #e2e7ef; border-radius: 15px;
+      background: rgba(255,255,255,.78); overflow: hidden;
+    }
+    .demo-panel summary {
+      list-style: none; cursor: pointer; display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 14px 17px; color: #48556d; font-size: 11px; font-weight: 750;
+    }
+    .demo-panel summary::-webkit-details-marker { display: none; }
+    .demo-panel summary::after { content: "＋"; color: #8c97aa; font-size: 15px; font-weight: 500; }
+    .demo-panel[open] summary::after { content: "－"; }
+    .demo-summary-note { color: #9aa3b2; font-size: 10px; font-weight: 500; margin-left: auto; }
+    .demo-inner { padding: 0 17px 16px; border-top: 1px solid #edf0f5; }
+    .demo-description { color: #8993a5; font-size: 10px; margin: 12px 0; }
+    .demo-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+    .demo-button {
+      min-height: 37px; padding: 7px 9px; border: 1px solid #e4e8f0; border-radius: 9px;
+      color: #59667d; background: #fff; font-size: 10px; font-weight: 650; text-align: left;
+    }
+    .demo-button:hover { color: var(--accent); border-color: #cbd3f5; background: #f8f9ff; }
+    .demo-bottom { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: 11px; }
+    .demo-disclaimer { color: #a0a8b5; font-size: 10px; }
+    .demo-reset { border: 0; background: transparent; color: #748097; font-size: 10px; font-weight: 700; padding: 6px 8px; }
+    .demo-reset:hover { color: var(--danger); }
+    .footer-note { display: flex; align-items: center; justify-content: center; gap: 7px; color: #9aa3b2; font-size: 10px; margin-top: 17px; text-align: center; }
+    .footer-note svg { width: 13px; height: 13px; }
+
+    .modal-backdrop {
+      position: fixed; inset: 0; z-index: 20; display: grid; place-items: center; padding: 18px;
+      background: rgba(20, 29, 48, .42); backdrop-filter: blur(5px);
+    }
+    .modal-backdrop[hidden] { display: none; }
+    .modal {
+      width: min(420px, 100%); padding: 22px; border-radius: 18px; border: 1px solid rgba(255,255,255,.65);
+      background: #fff; box-shadow: 0 24px 80px rgba(14, 24, 48, .24);
+    }
+    .modal-icon { width: 38px; height: 38px; display: grid; place-items: center; border-radius: 12px; color: #9a661e; background: #fff4e5; }
+    .modal-icon svg { width: 19px; height: 19px; }
+    .modal h3 { margin: 14px 0 5px; font-size: 16px; letter-spacing: -.02em; }
+    .modal p { margin: 0; color: #758096; font-size: 11px; line-height: 1.7; }
+    .modal-actions { display: flex; justify-content: flex-end; gap: 9px; margin-top: 20px; }
+    .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
+
+    @media (max-width: 760px) {
+      .topbar { height: 60px; padding: 0 18px; }
+      .brand-sub, .topbar-right .local-note { display: none; }
+      .main-shell { width: min(100% - 32px, 620px); padding: 25px 0 32px; }
+      .page-heading { align-items: flex-start; margin-bottom: 17px; }
+      h1 { font-size: 24px; }
+      .heading-note { display: none; }
+      .workspace-card { padding: 21px 20px 23px; min-height: 0; border-radius: 18px; }
+      .stepper { margin-bottom: 23px; padding-bottom: 15px; }
+      .step { gap: 6px; font-size: 10px; }
+      .step:not(:last-child)::after { width: clamp(10px, 4vw, 30px); margin: 0 7px; }
+      .step-num { width: 20px; height: 20px; }
+      .select-grid, .confirm-grid, .run-layout { grid-template-columns: minmax(0, 1fr); }
+      .dropzone { min-height: 190px; }
+      .save-card { padding: 16px; }
+      .run-side { display: grid; grid-template-columns: 1fr 1fr; }
+      .task-card, .activity-card { padding: 13px; }
+      .demo-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .result-metrics { gap: 7px; }
+      .metric { padding: 11px 10px; }
+      .metric-value { font-size: 15px; }
+    }
+    @media (max-width: 420px) {
+      .topbar { padding: 0 13px; }
+      .main-shell { width: calc(100% - 24px); padding-top: 19px; }
+      .brand-name { font-size: 13px; }
+      .brand-mark { width: 31px; height: 31px; }
+      .preview-tag { padding: 4px 8px; font-size: 10px; }
+      h1 { font-size: 21px; }
+      .page-subtitle { font-size: 11px; line-height: 1.6; }
+      .workspace-card { padding: 17px 15px 18px; }
+      .stepper { gap: 0; margin-bottom: 19px; }
+      .step { gap: 4px; font-size: 9px; }
+      .step:not(:last-child)::after { width: 8px; margin: 0 5px; }
+      .step-num { width: 18px; height: 18px; font-size: 9px; }
+      h2 { font-size: 18px; }
+      .stage-description { font-size: 11px; }
+      .dropzone { min-height: 177px; padding: 18px 12px; }
+      .selection-summary { align-items: flex-start; padding: 10px; }
+      .file-state { display: none; }
+      .stage-actions, .run-actions { align-items: stretch; flex-direction: column; }
+      .stage-actions .actions-left, .stage-actions .actions-right, .run-actions > div { width: 100%; }
+      .stage-actions .btn, .run-actions .btn { flex: 1; }
+      .stage-actions .actions-right { display: grid; grid-template-columns: 1fr; }
+      .confirm-grid { gap: 9px; }
+      .detail-card { padding: 14px; }
+      .destination-card { padding: 14px; }
+      .progress-panel { padding: 15px; }
+      .progress-main { margin-top: 20px; }
+      .page-count { font-size: 25px; }
+      .percent { font-size: 18px; }
+      .run-side { grid-template-columns: 1fr; }
+      .result-banner { padding: 14px; gap: 11px; }
+      .result-icon { width: 36px; height: 36px; }
+      .result-title { font-size: 15px; }
+      .result-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .result-actions { display: grid; grid-template-columns: 1fr; }
+      .result-actions .btn { width: 100%; }
+      .markdown-paper { padding: 17px 15px; }
+      .content-toolbar { align-items: flex-start; }
+      .report-summary { align-items: flex-start; flex-direction: column; }
+      .demo-grid { grid-template-columns: 1fr 1fr; gap: 6px; }
+      .demo-button { min-height: 42px; font-size: 9px; }
+      .demo-summary-note { display: none; }
+      .demo-bottom { align-items: flex-start; }
+      .demo-disclaimer { max-width: 210px; line-height: 1.5; }
+      .modal { padding: 19px; }
+      .modal-actions { flex-direction: column-reverse; }
+      .modal-actions .btn { width: 100%; }
+    }
+    @media (max-width: 340px) and (max-height: 700px) {
+      .main-shell { padding-top: 10px; padding-bottom: 16px; }
+      .page-heading { margin-bottom: 8px; }
+      .eyebrow { font-size: 8px; margin-bottom: 4px; }
+      h1 { font-size: 19px; }
+      .page-subtitle { font-size: 9px; margin-top: 5px; line-height: 1.4; }
+      .workspace-card { padding: 11px 11px 13px; border-radius: 15px; }
+      .stepper { margin-bottom: 11px; padding-bottom: 8px; }
+      .step { gap: 3px; font-size: 8px; }
+      .step:not(:last-child)::after { width: 4px; margin: 0 3px; }
+      .step-num { width: 16px; height: 16px; font-size: 8px; }
+      .stage-head { margin-bottom: 10px; }
+      .stage-kicker { font-size: 9px; margin-bottom: 4px; }
+      h2 { font-size: 16px; }
+      .stage-description { font-size: 9px; margin-top: 4px; line-height: 1.4; }
+      .select-grid { gap: 7px; }
+      .dropzone { min-height: 126px; padding: 8px 8px; border-radius: 12px; }
+      .upload-icon { width: 28px; height: 28px; border-radius: 9px; margin-bottom: 4px; }
+      .upload-icon svg { width: 16px; height: 16px; }
+      .drop-title { font-size: 11px; }
+      .drop-help { font-size: 8px; margin-top: 2px; }
+      .drop-or { font-size: 8px; margin: 3px 0; }
+      .dropzone .btn { min-height: 29px; padding: 0 11px; font-size: 9px; }
+      .file-types { display: none; }
+      .selection-summary.empty { display: none; }
+      .selection-summary { margin-top: 7px; padding: 7px 8px; }
+      .save-card { padding: 9px 10px; border-radius: 12px; }
+      .field-label { font-size: 10px; margin-bottom: 4px; }
+      .field-input { height: 32px; padding: 0 8px; font-size: 9px; }
+      .save-card .path-preview { margin-top: 4px; padding: 5px 7px; font-size: 8px; line-height: 1.35; }
+      .field-help { display: none; }
+      .save-card > div:last-child { display: none; }
+      .stage-actions { margin-top: 8px; }
+      .stage-actions .btn { min-height: 32px; font-size: 9px; }
+      .primary-note { display: none; }
+      .demo-panel { margin-top: 10px; }
+      .footer-note { margin-top: 10px; font-size: 8px; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand" aria-label="纸舟文档工具">
+      <div class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 3.8h7l4 4V20a1.4 1.4 0 0 1-1.4 1.4H7A1.4 1.4 0 0 1 5.6 20V5.2A1.4 1.4 0 0 1 7 3.8Z"/><path d="M14 3.8v4.5h4.5M8.5 12h7M8.5 15.5h7"/></svg>
+      </div>
+      <div><span class="brand-name">纸舟 · 文档工作台</span><span class="brand-sub">PDF 转 Markdown</span></div>
+    </div>
+    <div class="topbar-right">
+      <span class="local-note">单本转换 · 本地体验</span>
+      <span class="preview-tag"><span class="preview-dot"></span>交互预览</span>
+    </div>
+  </header>
+
+  <main class="main-shell">
+    <div class="page-heading">
+      <div>
+        <div class="eyebrow">DOCUMENT WORKFLOW / SINGLE BOOK</div>
+        <h1>单本 PDF 转 Markdown</h1>
+        <p class="page-subtitle">从选择电子书到验收结果，一次只处理一本，过程清晰可追踪。</p>
+      </div>
+      <div class="heading-note" aria-label="隐私说明">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4.5" y="10" width="15" height="10" rx="2"/><path d="M8 10V7a4 4 0 1 1 8 0v3M12 14v2"/></svg>
+        文件仅用于本地交互体验
+      </div>
+    </div>
+
+    <section class="workspace-card" id="workspace" aria-label="PDF 转 Markdown 工作区">
+      <div id="stageRoot"></div>
+    </section>
+
+    <details class="demo-panel" id="demoPanel">
+      <summary><span>演示情境</span><span class="demo-summary-note">固定示例书 · 可反复复验各状态</span></summary>
+      <div class="demo-inner">
+        <p class="demo-description">切换到指定状态，检查状态文案、主操作和结果页面。每次都会载入同一本 104 页示例书，不会处理你选择的真实 PDF。</p>
+        <div class="demo-grid" aria-label="选择演示情境">
+          <button class="demo-button" type="button" data-scenario="unknown">01 · 初始进度未知</button>
+          <button class="demo-button" type="button" data-scenario="middle">02 · 转换进行中</button>
+          <button class="demo-button" type="button" data-scenario="verifying">03 · 100% 正在验收</button>
+          <button class="demo-button" type="button" data-scenario="passed">04 · 验收通过</button>
+          <button class="demo-button" type="button" data-scenario="review">05 · 需要复核</button>
+          <button class="demo-button" type="button" data-scenario="failed">06 · 转换失败</button>
+          <button class="demo-button" type="button" data-scenario="evidence">07 · 验收证据待确认</button>
+        </div>
+        <div class="demo-bottom">
+          <span class="demo-disclaimer">所有进度、诊断、正文和复核记录均为示例内容。</span>
+          <button class="demo-reset" type="button" data-scenario="reset">重置回空态 ↺</button>
+        </div>
+      </div>
+    </details>
+
+    <div class="footer-note">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4.5 6v5.4c0 4.5 3.1 7.7 7.5 9.6 4.4-1.9 7.5-5.1 7.5-9.6V6L12 3Z"/><path d="m9 12 2 2 4-4"/></svg>
+      交互预览 · 不会上传 PDF，也不会在磁盘上生成真实转换文件
+    </div>
+  </main>
+
+  <div class="modal-backdrop" id="stopModal" hidden>
+    <section class="modal" role="dialog" aria-modal="true" aria-labelledby="stopModalTitle" aria-describedby="stopModalDescription">
+      <div class="modal-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></div>
+      <h3 id="stopModalTitle">确认暂停本次转换？</h3>
+      <p id="stopModalDescription">确认后会冻结当前页数和用时。你可以稍后从同一任务、同一进度继续，不会重新创建任务。</p>
+      <div class="modal-actions">
+        <button class="btn btn-secondary" type="button" id="cancelStop">继续转换</button>
+        <button class="btn btn-danger" type="button" id="confirmStop">确认停止</button>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    (() => {
+      'use strict';
+
+      const SAMPLE_BOOK = {
+        title: '《高效工作方法：从目标到行动——一本关于信息整理、任务管理与持续改进的实践指南》',
+        fileName: '高效工作方法：从目标到行动——实践指南.pdf',
+        isSample: true,
+        pageCount: 104
+      };
+      const DEFAULT_DIR = '/Users/you/Documents/电子书/Markdown';
+      const stageRoot = document.getElementById('stageRoot');
+      const stopModal = document.getElementById('stopModal');
+      const cancelStop = document.getElementById('cancelStop');
+      const confirmStop = document.getElementById('confirmStop');
+      const demoPanel = document.getElementById('demoPanel');
+
+      let book = null;
+      let saveDir = DEFAULT_DIR;
+      let confirmationDirty = false;
+      let status = 'select';
+      let view = 'main';
+      let taskId = '';
+      let taskCounter = 0;
+      let runTimer = null;
+      let runToken = 0;
+      let taskStartedAt = 0;
+      let frozenElapsedMs = 0;
+      let currentElapsedMs = 0;
+      let currentProgress = { pages: 0, percent: 0, phase: '准备中', activity: '正在检查文件信息与转换配置。', activePage: null, elapsed: 0 };
+      let stopReturnTarget = null;
+      let lastScenario = '';
+
+      const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+      const fmtTime = (ms) => {
+        const total = Math.max(0, Math.floor(ms / 1000));
+        return `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`;
+      };
+      const outputPath = () => {
+        const dir = (saveDir || '').trim().replace(/\\/g, '/').replace(/\/+$/, '');
+        const name = `${book ? book.title : '未命名'}.md`;
+        return `${dir || '/'}/${name}`.replace(/^\/\//, '/');
+      };
+      const newTaskId = () => {
+        taskCounter += 1;
+        const date = new Date();
+        const day = `${date.getFullYear()}${String(date.getMonth()+1).padStart(2,'0')}${String(date.getDate()).padStart(2,'0')}`;
+        return `DEMO-${day}-${String(taskCounter).padStart(3, '0')}`;
+      };
+      const focus = (selector) => {
+        requestAnimationFrame(() => {
+          const el = document.querySelector(selector);
+          if (el && !el.disabled) el.focus({ preventScroll: true });
+        });
+      };
+      const stepper = (active) => {
+        const labels = ['选择电子书', '确认设置', '转换任务', '验收结果'];
+        return `<nav class="stepper" aria-label="转换流程">${labels.map((label, i) => {
+          const n = i + 1;
+          const cls = n < active ? 'done' : n === active ? 'active' : '';
+          const marker = n < active ? '✓' : String(n).padStart(2, '0');
+          return `<div class="step ${cls}" aria-current="${n === active ? 'step' : 'false'}"><span class="step-num">${marker}</span><span>${label}</span></div>`;
+        }).join('')}</nav>`;
+      };
+      const stageKicker = (num, label) => `<div class="stage-kicker"><span class="kicker-line"></span><span>${num} / ${label}</span></div>`;
+      const render = (html) => { stageRoot.innerHTML = html; };
+      const showSelectError = (message) => {
+        const el = document.getElementById('selectError');
+        if (!el) return;
+        el.textContent = message;
+        el.classList.add('show');
+        el.setAttribute('role', 'alert');
+      };
+      const showSelectInfo = (message) => {
+        const el = document.getElementById('selectInfo');
+        if (!el) return;
+        el.textContent = message;
+        el.classList.add('show');
+        el.setAttribute('role', 'status');
+      };
+      const resetTimer = () => {
+        if (runTimer !== null) clearInterval(runTimer);
+        runTimer = null;
+        runToken += 1;
+      };
+      const setEmpty = (shouldFocus = false) => {
+        resetTimer();
+        closeStopModal(false);
+        book = null;
+        saveDir = DEFAULT_DIR;
+        confirmationDirty = false;
+        status = 'select';
+        view = 'main';
+        taskId = '';
+        taskStartedAt = 0;
+        frozenElapsedMs = 0;
+        currentElapsedMs = 0;
+        currentProgress = { pages: 0, percent: 0, phase: '准备中', activity: '', activePage: null, elapsed: 0 };
+        renderSelect();
+        if (shouldFocus) focus('#pickFileBtn');
+      };
+
+      function renderSelect() {
+        status = 'select'; view = 'main'; confirmationDirty = false;
+        render(`${stepper(1)}
+          <div class="stage-head">
+            ${stageKicker('01', '选择来源')}
+            <h2>选择一本 PDF 电子书</h2>
+            <p class="stage-description">拖入文件或从 Mac 中选择。一次只处理一本，原始文件不会上传。</p>
+          </div>
+          <div class="select-grid">
+            <div>
+              <div class="dropzone" id="dropzone">
+                <input class="file-input" id="pdfInput" type="file" accept=".pdf,application/pdf" multiple tabindex="-1" aria-label="选择 PDF 文件">
+                <div class="upload-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5"/><path d="M5 14v4.5A1.5 1.5 0 0 0 6.5 20h11a1.5 1.5 0 0 0 1.5-1.5V14"/></svg></div>
+                <div class="drop-title">拖入 PDF 文件到这里</div>
+                <div class="drop-help">支持从 Finder 拖入单本电子书</div>
+                <div class="drop-or">或</div>
+                <button class="btn btn-secondary" type="button" id="pickFileBtn">选择 PDF 文件</button>
+                <div class="file-types">PDF 格式 · 单次仅选择 1 个文件</div>
+              </div>
+              <div class="error-message" id="selectError"></div>
+              <div class="info-message" id="selectInfo"></div>
+              <div class="selection-summary ${book ? '' : 'empty'}" id="selectionSummary">
+                ${book ? `<div class="file-meta"><div class="pdf-icon">PDF</div><div style="min-width:0"><div class="file-name">${escapeHtml(book.fileName)}</div><div class="file-sub">${book.isSample ? '104 页固定示例 · 可体验完整流程' : '本地选择 · 页数待确认'}</div></div></div><span class="file-state">${book.isSample ? '示例来源' : '已选择'}</span>` : '尚未选择文件。也可以先载入示例，体验完整转换流程。'}
+              </div>
+            </div>
+            <div class="save-card">
+              <label class="field-label" for="saveDirSelect">Markdown 保存位置</label>
+              <input class="field-input" id="saveDirSelect" type="text" spellcheck="false" autocomplete="off" value="${escapeHtml(saveDir)}" aria-describedby="saveDirHelp">
+              <div class="path-preview" id="saveDirPreview">${escapeHtml(saveDir)}</div>
+              <p class="field-help" id="saveDirHelp">结果文件会以原书名命名并保存到此目录。此处为路径演示，可直接编辑。</p>
+              <div style="margin-top:17px;padding-top:14px;border-top:1px solid #edf0f5">
+                <div class="detail-label">本次体验范围</div>
+                <div style="font-size:12px;color:#4e5a70;font-weight:650">${book ? (book.isSample ? '固定示例 · 104 页' : '所选 PDF · 页数待确认') : '选择文件后显示书名与页数'}</div>
+              </div>
+            </div>
+          </div>
+          <div class="stage-actions">
+            <div class="actions-left"><button class="btn btn-soft" type="button" id="loadSampleBtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 3.8h7l4 4V20a1.4 1.4 0 0 1-1.4 1.4H7A1.4 1.4 0 0 1 5.6 20V5.2A1.4 1.4 0 0 1 7 3.8Z"/><path d="M14 3.8v4.5h4.5M8.5 12h7M8.5 15.5h7"/></svg>载入示例电子书</button></div>
+            <div class="actions-right"><button class="btn btn-primary" type="button" id="confirmSelectionBtn" ${book ? '' : 'disabled'}>确认来源与保存位置 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button></div>
+          </div>
+          <div class="primary-note">${book && !book.isSample ? '自选 PDF 仅用于体验选择与确认；实际转换请使用示例情境。' : '建议先载入示例，查看从进度到验收的完整交互。'}</div>`);
+
+        const fileInput = document.getElementById('pdfInput');
+        document.getElementById('pickFileBtn').addEventListener('click', () => fileInput.click());
+        fileInput.addEventListener('change', (event) => acceptFiles(event.target.files));
+        document.getElementById('loadSampleBtn').addEventListener('click', () => {
+          book = { ...SAMPLE_BOOK };
+          const input = document.getElementById('saveDirSelect');
+          if (input) saveDir = input.value.trim() || DEFAULT_DIR;
+          renderSelect();
+          focus('#confirmSelectionBtn');
+        });
+        document.getElementById('confirmSelectionBtn').addEventListener('click', () => {
+          const input = document.getElementById('saveDirSelect');
+          saveDir = input.value.trim();
+          if (!saveDir) { showSelectError('请填写 Markdown 保存目录后再继续。'); input.focus(); return; }
+          confirmationDirty = false;
+          renderConfirm();
+          focus('#startConversionBtn');
+        });
+        document.getElementById('saveDirSelect').addEventListener('input', (event) => { saveDir = event.target.value; const preview = document.getElementById('saveDirPreview'); if (preview) preview.textContent = event.target.value || '尚未填写保存目录'; });
+        const dropzone = document.getElementById('dropzone');
+        ['dragenter','dragover'].forEach(type => dropzone.addEventListener(type, (event) => { event.preventDefault(); dropzone.classList.add('drag-over'); }));
+        ['dragleave','drop'].forEach(type => dropzone.addEventListener(type, (event) => { event.preventDefault(); dropzone.classList.remove('drag-over'); }));
+        dropzone.addEventListener('drop', (event) => acceptFiles(event.dataTransfer.files));
+      }
+
+      function acceptFiles(fileList) {
+        const files = Array.from(fileList || []);
+        if (!files.length) return;
+        if (files.length !== 1) {
+          showSelectError('一次只能选择 1 个 PDF 文件。请重新选择单本电子书。');
+          return;
+        }
+        const file = files[0];
+        const isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(file.name || '');
+        if (!isPdf) {
+          showSelectError('文件格式不正确：请选择 PDF 文件。当前文件未载入。');
+          return;
+        }
+        book = { title: file.name.replace(/\.pdf$/i, ''), fileName: file.name, isSample: false, pageCount: null };
+        confirmationDirty = false;
+        renderSelect();
+        showSelectInfo('已选择文件。页数尚未读取；此预览只演示选择与确认，不会读取或转换 PDF 内容。');
+        focus('#confirmSelectionBtn');
+      }
+
+      function renderConfirm() {
+        status = 'confirm'; view = 'main'; confirmationDirty = false;
+        if (!book) { renderSelect(); return; }
+        const scope = book.isSample ? '104 页' : '页数待确认';
+        const fullScope = book.isSample ? '第 1–104 页 · 全书' : '全书 · 页数待确认';
+        render(`${stepper(2)}
+          <div class="stage-head">
+            ${stageKicker('02', '确认转换设置')}
+            <h2>核对书名与保存位置</h2>
+            <p class="stage-description">开始前请确认来源、处理范围和 Markdown 输出路径。修改后需要重新确认。</p>
+          </div>
+          <div class="confirm-grid">
+            <div class="detail-card">
+              <div class="detail-label">待转换电子书</div>
+              <div class="book-title">${escapeHtml(book.title)}</div>
+              <div class="book-source">来源文件：${escapeHtml(book.fileName)} · ${book.isSample ? '固定演示样本' : '本地选择文件'}</div>
+            </div>
+            <div class="detail-card">
+              <div class="detail-label">处理范围</div>
+              <div class="scope-value">${scope}</div>
+              <div class="scope-note">${fullScope} · ${book.isSample ? '示例页数固定' : '实际页数尚未读取'}</div>
+            </div>
+          </div>
+          <div class="destination-card">
+            <div class="destination-top"><div class="detail-label">Markdown 保存位置</div><span class="sample-label">Mac 路径</span></div>
+            <label class="field-label" for="saveDirConfirm">目标目录（可编辑）</label>
+            <input class="field-input" id="saveDirConfirm" type="text" spellcheck="false" autocomplete="off" value="${escapeHtml(saveDir)}">
+            <div class="path-prefix">预计生成文件 · ${book.isSample ? '示例路径' : '路径预览'}</div>
+            <div class="path-preview" id="outputPathPreview">${escapeHtml(outputPath())}</div>
+            <div class="reconfirm-note" id="reconfirmNote">保存位置已修改。请先重新确认，再开始转换。</div>
+          </div>
+          <div class="stage-actions">
+            <div class="actions-left"><button class="btn btn-secondary" type="button" id="backToEditBtn">返回修改</button></div>
+            <div class="actions-right">
+              <button class="btn btn-soft" type="button" id="reconfirmBtn" hidden>重新确认保存位置</button>
+              <button class="btn btn-primary" type="button" id="startConversionBtn">开始转换 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button>
+            </div>
+          </div>
+          <div class="primary-note" id="confirmFootnote">${book.isSample ? '即将运行约 8 秒的 104 页示例流程，所有输出均为示例内容。' : '自选 PDF 仅支持体验选择与确认；此预览不会执行真实转换。'}</div>
+          <div class="info-message" id="confirmInfo"></div>`);
+
+        document.getElementById('backToEditBtn').addEventListener('click', () => { renderSelect(); focus('#pickFileBtn'); });
+        const pathInput = document.getElementById('saveDirConfirm');
+        const pathPreview = document.getElementById('outputPathPreview');
+        const startBtn = document.getElementById('startConversionBtn');
+        const reconfirmBtn = document.getElementById('reconfirmBtn');
+        const reconfirmNote = document.getElementById('reconfirmNote');
+        pathInput.addEventListener('input', () => {
+          saveDir = pathInput.value;
+          confirmationDirty = true;
+          pathPreview.textContent = outputPath();
+          reconfirmNote.classList.add('show');
+          reconfirmBtn.hidden = false;
+          startBtn.disabled = true;
+        });
+        reconfirmBtn.addEventListener('click', () => {
+          if (!pathInput.value.trim()) {
+            const info = document.getElementById('confirmInfo');
+            info.textContent = '保存目录不能为空，请填写有效的 Mac 目录路径。';
+            info.classList.add('show');
+            pathInput.focus();
+            return;
+          }
+          saveDir = pathInput.value.trim();
+          confirmationDirty = false;
+          pathPreview.textContent = outputPath();
+          reconfirmNote.classList.remove('show');
+          reconfirmBtn.hidden = true;
+          startBtn.disabled = false;
+          const footnote = document.getElementById('confirmFootnote');
+          footnote.textContent = '保存位置已重新确认。可以开始转换。';
+          focus('#startConversionBtn');
+        });
+        startBtn.addEventListener('click', () => {
+          if (confirmationDirty) return;
+          if (!book.isSample) {
+            const info = document.getElementById('confirmInfo');
+            info.textContent = '当前来源是你选择的 PDF。按照预览约束，自选文件只体验选择与确认；请返回并载入示例电子书，体验转换和验收流程。';
+            info.classList.add('show');
+            return;
+          }
+          startRun();
+        });
+      }
+
+      function progressForElapsed(elapsed) {
+        if (elapsed < 1400) {
+          return { pages: 0, percent: 0, phase: '准备中', activity: '正在检查文件信息、保存目录与转换配置。', activePage: null, elapsed };
+        }
+        if (elapsed < 5600) {
+          const ratio = Math.min(1, (elapsed - 1400) / 4200);
+          const pages = Math.min(103, Math.floor(ratio * 104));
+          return { pages, percent: Math.floor((pages / 104) * 100), phase: '正文识别与结构整理', activity: '正在识别正文段落、恢复标题层级并整理页面结构。', activePage: pages + 1, elapsed };
+        }
+        return { pages: 104, percent: 100, phase: '正在验收', activity: '页面处理已完成，正在核对章节层级、正文完整性与输出结构。', activePage: null, elapsed };
+      }
+
+      function startRun(isRetry = false) {
+        if (!book || !book.isSample) return;
+        resetTimer();
+        status = 'running'; view = 'main';
+        taskId = newTaskId();
+        frozenElapsedMs = 0;
+        currentElapsedMs = 0;
+        currentProgress = progressForElapsed(0);
+        taskStartedAt = Date.now();
+        renderProcessing();
+        const token = runToken;
+        runTimer = setInterval(() => {
+          if (token !== runToken || status !== 'running') return;
+          currentElapsedMs = Date.now() - taskStartedAt + frozenElapsedMs;
+          currentProgress = progressForElapsed(currentElapsedMs);
+          if (currentElapsedMs >= 8000) {
+            currentElapsedMs = 8000;
+            currentProgress = { pages: 104, percent: 100, phase: '验收通过', activity: '示例验收完成。正文、标题结构与输出路径均已通过演示检查。', activePage: null, elapsed: 8000 };
+            resetTimer();
+            status = 'passed';
+            view = 'main';
+            renderOutcome('passed');
+            return;
+          }
+          updateProgressUI();
+        }, 100);
+        focus('#stopBtn');
+      }
+
+      function resumeRun() {
+        if (status !== 'stopped') return;
+        resetTimer();
+        status = 'running'; view = 'main';
+        taskStartedAt = Date.now();
+        renderProcessing();
+        const token = runToken;
+        runTimer = setInterval(() => {
+          if (token !== runToken || status !== 'running') return;
+          currentElapsedMs = frozenElapsedMs + (Date.now() - taskStartedAt);
+          currentProgress = progressForElapsed(currentElapsedMs);
+          if (currentElapsedMs >= 8000) {
+            currentElapsedMs = 8000;
+            currentProgress = { pages: 104, percent: 100, phase: '验收通过', activity: '示例验收完成。正文、标题结构与输出路径均已通过演示检查。', activePage: null, elapsed: 8000 };
+            resetTimer();
+            status = 'passed';
+            renderOutcome('passed');
+            return;
+          }
+          updateProgressUI();
+        }, 100);
+        focus('#stopBtn');
+      }
+
+      function renderProcessing() {
+        view = 'main';
+        const stopped = status === 'stopped';
+        const isUnknown = status === 'scenario-unknown';
+        const pages = isUnknown ? '—' : `${currentProgress.pages} / 104`;
+        const percentText = isUnknown ? '等待数据' : `${currentProgress.percent}%`;
+        const phase = isUnknown ? '等待进度数据回传' : currentProgress.phase;
+        const elapsedText = isUnknown ? '用时待确认' : fmtTime(currentProgress.elapsed || currentElapsedMs);
+        const active = isUnknown ? '' : (currentProgress.activePage ? `当前活动页：第 ${currentProgress.activePage} 页` : '当前活动页：—');
+        const unknownClass = isUnknown ? 'indeterminate' : '';
+        const staticScenario = status.startsWith('scenario-');
+        const activeStatus = stopped ? '已停止 · 进度已冻结' : isUnknown ? '进度未知' : staticScenario ? '固定演示状态' : '转换进行中';
+        render(`${stepper(3)}
+          <div class="stage-head">
+            ${stageKicker('03', '转换任务')}
+            <h2>${stopped ? '转换已暂停' : isUnknown ? '正在等待进度数据' : '正在转换电子书'}</h2>
+            <p class="stage-description">${stopped ? '当前进度与用时已冻结。继续后会沿用同一任务编号，从暂停位置接着处理。' : isUnknown ? '任务已建立，但暂时没有可确认的页数与百分比。' : '示例任务正在运行。页面处理完成后，还会单独执行验收。'}</p>
+          </div>
+          <div class="run-layout">
+            <div class="progress-panel">
+              <div class="progress-top"><span class="status-chip ${stopped ? 'warning' : isUnknown ? '' : 'active'}" id="statusChip">${activeStatus}</span><span class="elapsed" id="elapsedText">${elapsedText}</span></div>
+              <div class="progress-main"><div class="page-count" id="pageCount">${pages} <small>页</small></div><div class="percent ${isUnknown ? 'muted' : ''}" id="percentText">${percentText}</div></div>
+              <div class="progress-track ${unknownClass}" id="progressTrack" role="progressbar" aria-label="页面处理进度" ${isUnknown ? 'aria-valuetext="进度未知"' : `aria-valuemin="0" aria-valuemax="100" aria-valuenow="${currentProgress.percent}"`}><div class="progress-fill" id="progressFill" style="width:${isUnknown ? '33%' : `${currentProgress.percent}%`}"></div></div>
+              <div class="phase-row"><span class="phase-label">当前阶段</span><span class="phase-value" id="phaseValue">${phase}</span></div>
+              ${isUnknown ? '' : `<div class="active-page" id="activePage">${active}</div>`}
+            </div>
+            <div class="run-side">
+              <div class="task-card"><div class="detail-label">任务编号</div><div class="task-id" id="taskIdValue">${escapeHtml(taskId || 'DEMO-SCENARIO-UNKNOWN')}</div><div class="task-caption">本次任务唯一标识 · 示例</div></div>
+              <div class="activity-card"><div class="activity-title">${isUnknown ? '进度说明' : '正在处理'}</div><div class="activity-text" id="activityText">${isUnknown ? '系统尚未返回可核实的处理页数。此时不展示推测的百分比或活动页。' : escapeHtml(currentProgress.activity)}</div><div class="activity-foot">${book ? escapeHtml(book.title) : ''}</div></div>
+            </div>
+          </div>
+          <div class="run-actions">
+            <div><span class="sample-label">示例内容 · 104 页</span></div>
+            <div class="actions-right">
+              ${stopped ? '<button class="btn btn-primary" type="button" id="resumeBtn">继续转换</button>' : staticScenario ? '<span class="sample-label">固定状态 · 不自动推进</span>' : '<button class="btn btn-danger" type="button" id="stopBtn">停止转换</button>'}
+            </div>
+          </div>`);
+        if (stopped) document.getElementById('resumeBtn').addEventListener('click', resumeRun);
+        else if (!staticScenario) {
+          const stopBtn = document.getElementById('stopBtn');
+          stopBtn.addEventListener('click', openStopModal);
+        }
+      }
+
+      function updateProgressUI() {
+        const pageCount = document.getElementById('pageCount');
+        if (!pageCount) return;
+        pageCount.innerHTML = `${currentProgress.pages} / 104 <small>页</small>`;
+        const percent = document.getElementById('percentText');
+        percent.textContent = `${currentProgress.percent}%`;
+        percent.classList.remove('muted');
+        const elapsed = document.getElementById('elapsedText');
+        if (elapsed) elapsed.textContent = fmtTime(currentElapsedMs);
+        const phase = document.getElementById('phaseValue');
+        if (phase) phase.textContent = currentProgress.phase;
+        const active = document.getElementById('activePage');
+        if (active) active.textContent = currentProgress.activePage ? `当前活动页：第 ${currentProgress.activePage} 页` : '当前活动页：—';
+        const activity = document.getElementById('activityText');
+        if (activity) activity.textContent = currentProgress.activity;
+        const fill = document.getElementById('progressFill');
+        if (fill) fill.style.width = `${currentProgress.percent}%`;
+        const track = document.getElementById('progressTrack');
+        if (track) {
+          track.setAttribute('aria-valuemin', '0');
+          track.setAttribute('aria-valuemax', '100');
+          track.setAttribute('aria-valuenow', String(currentProgress.percent));
+          track.removeAttribute('aria-valuetext');
+        }
+        const chip = document.getElementById('statusChip');
+        if (chip) chip.textContent = currentProgress.phase === '正在验收' ? '页面处理完成 · 验收中' : '转换进行中';
+      }
+
+      function openStopModal() {
+        if (status !== 'running') return;
+        stopReturnTarget = document.getElementById('stopBtn');
+        stopModal.hidden = false;
+        document.body.style.overflow = 'hidden';
+        requestAnimationFrame(() => cancelStop.focus());
+      }
+      function closeStopModal(returnFocus = true) {
+        if (stopModal.hidden) return;
+        stopModal.hidden = true;
+        document.body.style.overflow = '';
+        if (returnFocus && stopReturnTarget && document.contains(stopReturnTarget)) stopReturnTarget.focus();
+        stopReturnTarget = null;
+      }
+      function confirmPause() {
+        if (status !== 'running') { closeStopModal(false); return; }
+        currentElapsedMs = Date.now() - taskStartedAt + frozenElapsedMs;
+        currentProgress = progressForElapsed(currentElapsedMs);
+        frozenElapsedMs = currentElapsedMs;
+        resetTimer();
+        status = 'stopped';
+        closeStopModal(false);
+        renderProcessing();
+        focus('#resumeBtn');
+      }
+      cancelStop.addEventListener('click', () => closeStopModal(true));
+      confirmStop.addEventListener('click', confirmPause);
+      stopModal.addEventListener('click', (event) => { if (event.target === stopModal) closeStopModal(true); });
+      document.addEventListener('keydown', (event) => {
+        if (stopModal.hidden) return;
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          closeStopModal(true);
+        } else if (event.key === 'Tab') {
+          const items = [cancelStop, confirmStop];
+          const current = items.indexOf(document.activeElement);
+          if (event.shiftKey && current <= 0) { event.preventDefault(); items[items.length - 1].focus(); }
+          else if (!event.shiftKey && current === items.length - 1) { event.preventDefault(); items[0].focus(); }
+        }
+      });
+
+      function renderOutcome(kind) {
+        status = kind; view = 'main';
+        const cfg = {
+          passed: { cls: 'pass', icon: '<path d="m5 12 4.2 4.2L19 6.5"/>', title: '验收通过', desc: '104 页示例已完成转换与验收。可以打开 Markdown 正文查看输出效果。', metric1: '104 / 104', metric2: '通过', metric3: '00:08', label1: '已处理页数', label2: '验收结论', label3: '示例用时', primary: '打开 Markdown' },
+          review: { cls: 'review', icon: '<path d="M12 8v4m0 4h.01"/><path d="M10.3 3.9 2.7 17a2 2 0 0 0 1.7 3h15.2a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/>', title: '需要复核', desc: '转换流程已结束，但有页面无法仅凭自动检查确认。请打开报告查看全部待复核页。', metric1: '104 页', metric2: '待复核', metric3: '已完成', label1: '复核范围', label2: '当前结论', label3: '页面处理', primary: '打开验收报告' },
+          failed: { cls: 'fail', icon: '<path d="m7 7 10 10M17 7 7 17"/><circle cx="12" cy="12" r="9"/>', title: '转换失败', desc: '示例任务在页面解析阶段中断。可以查看诊断信息，或保留当前书名与目录重新运行。', metric1: '第 37 页', metric2: '失败', metric3: '可重试', label1: '中断位置', label2: '任务状态', label3: '恢复方式', primary: '查看示例诊断' },
+          evidence: { cls: 'pending', icon: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>', title: '验收证据待确认', desc: '页面处理已返回，但验收证据暂时无法确认。成品入口保持关闭，重新查询后再决定是否需要复核。', metric1: '104 / 104', metric2: '待确认', metric3: '已处理', label1: '页面处理', label2: '验收证据', label3: 'Markdown 入口', primary: '重新查询' }
+        }[kind];
+        if (!cfg) return;
+        const primaryAction = kind === 'passed' ? 'openMarkdown' : kind === 'review' ? 'openReport' : kind === 'failed' ? 'openDiagnostics' : 'requeryEvidence';
+        render(`${stepper(4)}
+          <div class="stage-head">
+            ${stageKicker('04', '验收结果')}
+            <h2>本次任务结果</h2>
+            <p class="stage-description">验收结论决定下一步可执行的操作；未通过验收时不会开放 Markdown 成品入口。</p>
+          </div>
+          <div class="result-banner">
+            <div class="result-icon ${cfg.cls}" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${cfg.icon}</svg></div>
+            <div style="min-width:0"><div class="result-title">${cfg.title}</div><div class="result-description">${cfg.desc}</div></div>
+          </div>
+          <div class="result-metrics">
+            <div class="metric"><div class="metric-value">${cfg.metric1}</div><div class="metric-label">${cfg.label1}</div></div>
+            <div class="metric"><div class="metric-value">${cfg.metric2}</div><div class="metric-label">${cfg.label2}</div></div>
+            <div class="metric"><div class="metric-value">${cfg.metric3}</div><div class="metric-label">${cfg.label3}</div></div>
+          </div>
+          <div class="result-path"><div class="detail-label">${kind === 'passed' ? 'Markdown 输出路径 · 示例' : '预期输出路径 · 示例'}</div><div class="result-path-value">${escapeHtml(outputPath())}</div></div>
+          <div class="result-actions">
+            <button class="btn btn-primary" type="button" id="primaryResultBtn">${cfg.primary} <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button>
+            ${kind === 'failed' ? '<button class="btn btn-secondary" type="button" id="retryBtn">重试转换</button>' : kind === 'passed' ? '<button class="btn btn-secondary" type="button" id="viewReportBtn">查看验收摘要</button>' : kind === 'review' ? '<button class="btn btn-secondary" type="button" id="backToResultBtn">保持在结果页</button>' : '<button class="btn btn-secondary" type="button" id="backToResultBtn">返回结果概览</button>'}
+          </div>          <div class="result-hint">${kind === 'passed' ? '打开后在当前页面展示示例 Markdown 正文，不会创建磁盘文件。' : kind === 'review' ? '复核报告包含完整 104 个页面条目，可直接定位到第 104 页。' : kind === 'failed' ? '重试会生成新的演示任务编号，并从准备阶段重新开始。' : '当前不会显示 Markdown 成品；查询后固定进入「需要复核」状态。'}</div>`);
+        document.getElementById('primaryResultBtn').addEventListener('click', () => {
+          if (primaryAction === 'openMarkdown') renderMarkdown();
+          else if (primaryAction === 'openReport') renderReport();
+          else if (primaryAction === 'openDiagnostics') renderDiagnostics();
+          else requeryEvidence();
+        });
+        const retry = document.getElementById('retryBtn');
+        if (retry) retry.addEventListener('click', () => startRun(true));
+        const viewReport = document.getElementById('viewReportBtn');
+        if (viewReport) viewReport.addEventListener('click', renderReportSummary);
+        const back = document.getElementById('backToResultBtn');
+        if (back) back.addEventListener('click', () => renderOutcome(status));
+        focus('#primaryResultBtn');
+      }
+
+      function renderMarkdown() {
+        if (status !== 'passed') return;
+        view = 'markdown';
+        render(`${stepper(4)}
+          <div class="content-toolbar">
+            <div><div class="stage-kicker"><span class="kicker-line"></span><span>示例 Markdown 输出</span></div><h2 id="markdownHeading" tabindex="-1">${escapeHtml(book.title)}</h2></div>
+            <span class="sample-label">示例内容</span>
+          </div>
+          <div class="markdown-paper">
+            <h3>${escapeHtml(book.title)}</h3>
+            <p>本文以一套可执行的工作方法为例，演示 PDF 转换后 Markdown 正文的组织方式。以下段落为交互预览中的虚构示例，不代表真实书籍内容。</p>
+            <h4>第一章　从目标开始组织工作</h4>
+            <p>有效的工作流程，首先需要把模糊的愿望转换成可检查的目标。目标应当能够说明预期结果、完成边界以及判断是否完成的证据。</p>
+            <blockquote>先明确要得到什么结果，再决定需要采取哪些行动。</blockquote>
+            <h4>1.1 将信息整理为可执行结构</h4>
+            <p>面对大量资料时，可以先区分事实、判断、待验证假设和下一步行动。不同类型的信息承担不同作用，不应在整理过程中混为一谈。</p>
+            <ul><li>事实：能够从来源中直接核对的信息。</li><li>判断：基于事实形成的解释或结论。</li><li>假设：仍需通过实验或证据确认的内容。</li><li>行动：能够指定负责人、时间和完成条件的任务。</li></ul>
+            <h4>第二章　建立稳定的复盘机制</h4>
+            <p>复盘的重点不是重复记录做过什么，而是识别预期与实际之间的差异，找到差异产生的原因，并将可靠经验转化为下一轮可复用的规则。</p>
+            <p>当来源中的标题、段落和列表关系得到正确保留时，Markdown 文档就能同时支持连续阅读、全文检索和后续知识抽取。</p>
+          </div>
+          <div class="result-path"><div class="detail-label">输出文件路径 · 示例内容</div><div class="result-path-value">${escapeHtml(outputPath())}</div></div>
+          <div class="stage-actions"><div class="actions-left"><button class="btn btn-secondary" type="button" id="backFromMarkdown">返回验收结果</button></div><div class="actions-right"><span class="sample-label">仅页面内展示 · 未生成真实文件</span></div></div>`);
+        document.getElementById('backFromMarkdown').addEventListener('click', () => renderOutcome('passed'));
+        focus('#markdownHeading');
+      }
+
+      function reviewReason(page) {
+        if (page <= 20) return '标题层级与章节归属需要核对';
+        if (page <= 40) return '段落边界与跨页衔接需要核对';
+        if (page <= 60) return 'OCR 字符与标点识别需要核对';
+        if (page <= 80) return '列表或表格结构需要核对';
+        return '图片顺序与正文对应关系需要核对';
+      }
+      function renderReport() {
+        if (status !== 'review') return;
+        view = 'report';
+        const rows = Array.from({ length: 104 }, (_, index) => {
+          const page = index + 1;
+          return `<button type="button" class="review-row" id="review-page-${page}" data-page="${page}"><span class="review-page">第 ${String(page).padStart(3, '0')} 页</span><span class="review-reason">${reviewReason(page)}</span><span class="review-status">待复核</span></button>`;
+        }).join('');
+        render(`${stepper(4)}
+          <div class="content-toolbar"><div><div class="stage-kicker"><span class="kicker-line"></span><span>验收报告</span></div><h2 id="reportHeading" tabindex="-1">需要人工复核的页面</h2></div><span class="sample-label">示例内容</span></div>
+          <div class="report-summary"><div><div class="report-count">104 个待复核页</div><div class="report-note">以下为完整示例清单，包含第 1 页至第 104 页。</div></div><button class="btn btn-soft" type="button" id="jump104Btn">定位第 104 页 ↓</button></div>
+          <div class="review-list" id="reviewList" aria-label="104 个待复核页面">${rows}</div>
+          <div class="stage-actions"><div class="actions-left"><button class="btn btn-secondary" type="button" id="backFromReport">返回验收结果</button></div><div class="actions-right"><span class="sample-label">示例内容 · 104 / 104 页</span></div></div>`);
+        document.getElementById('jump104Btn').addEventListener('click', () => {
+          const target = document.getElementById('review-page-104');
+          target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+          target.focus({ preventScroll: true });
+        });
+        document.getElementById('backFromReport').addEventListener('click', () => renderOutcome('review'));
+        focus('#reportHeading');
+      }
+      function renderReportSummary() {
+        if (status !== 'passed') return;
+        view = 'report-summary';
+        render(`${stepper(4)}
+          <div class="content-toolbar"><div><div class="stage-kicker"><span class="kicker-line"></span><span>验收摘要</span></div><h2 tabindex="-1" id="summaryHeading">示例验收检查全部通过</h2></div><span class="sample-label">示例内容</span></div>
+          <div class="detail-card"><div class="detail-label">验收结论</div><div class="book-title">104 / 104 页已处理，示例验收通过。</div><div class="book-source">演示检查项：页面范围、正文输出、标题结构、段落连续性、列表结构、保存路径、任务状态与结果入口。</div></div>
+          <div class="stage-actions"><div class="actions-left"><button class="btn btn-secondary" id="backFromSummary" type="button">返回验收结果</button></div><div class="actions-right"><button class="btn btn-primary" id="openMarkdownFromSummary" type="button">打开 Markdown</button></div></div>`);
+        document.getElementById('backFromSummary').addEventListener('click', () => renderOutcome('passed'));
+        document.getElementById('openMarkdownFromSummary').addEventListener('click', renderMarkdown);
+        focus('#summaryHeading');
+      }
+      function renderDiagnostics() {
+        if (status !== 'failed') return;
+        view = 'diagnostics';
+        render(`${stepper(4)}
+          <div class="content-toolbar"><div><div class="stage-kicker"><span class="kicker-line"></span><span>转换诊断</span></div><h2 tabindex="-1" id="diagnosticHeading">示例任务诊断信息</h2></div><span class="sample-label">示例内容</span></div>
+          <div class="diagnostic-card"><div class="diagnostic-code">DEMO-OCR-ORDER-037 · 第 37 页</div><div class="diagnostic-title">页面文本顺序无法稳定确认</div><div class="diagnostic-text">示例解析器在该页检测到双栏文本区域，当前阅读顺序存在歧义。为避免将不同栏内容错误拼接，本次示例任务停止并保留诊断。</div><ul class="diagnostic-list"><li>原始页面未被修改。</li><li>未生成可验收的 Markdown 成品。</li><li>建议检查页面布局与文本区域识别结果后重试。</li></ul></div>
+          <div class="stage-actions"><div class="actions-left"><button class="btn btn-secondary" id="backFromDiagnostics" type="button">返回任务结果</button></div><div class="actions-right"><button class="btn btn-primary" id="retryFromDiagnostics" type="button">重试转换</button></div></div>`);
+        document.getElementById('backFromDiagnostics').addEventListener('click', () => renderOutcome('failed'));
+        document.getElementById('retryFromDiagnostics').addEventListener('click', () => startRun(true));
+        focus('#diagnosticHeading');
+      }
+      function requeryEvidence() {
+        if (status !== 'evidence') return;
+        status = 'review';
+        currentProgress = { pages: 104, percent: 100, phase: '需要复核', activity: '重新查询后，示例系统将证据不完整的页面交由人工复核。', activePage: null, elapsed: 8000 };
+        renderOutcome('review');
+      }
+
+      function loadScenario(scenario) {
+        resetTimer();
+        closeStopModal(false);
+        if (scenario === 'reset') { setEmpty(true); return; }
+        book = { ...SAMPLE_BOOK };
+        if (!saveDir) saveDir = DEFAULT_DIR;
+        confirmationDirty = false;
+        taskId = `DEMO-SCENARIO-${scenario.toUpperCase()}`;
+        frozenElapsedMs = 0;
+        currentElapsedMs = 0;
+        view = 'main';
+        lastScenario = scenario;
+        if (scenario === 'unknown') {
+          status = 'scenario-unknown';
+          currentProgress = { pages: null, percent: null, phase: '等待进度数据回传', activity: '系统尚未返回可核实的处理页数。此时不展示推测的百分比或活动页。', activePage: null, elapsed: null };
+          renderProcessing();
+        } else if (scenario === 'middle') {
+          status = 'scenario-middle';
+          currentElapsedMs = 4000;
+          currentProgress = { pages: 42, percent: 40, phase: '正文识别与结构整理', activity: '正在识别正文段落、恢复标题层级并整理页面结构。', activePage: 43, elapsed: 4000 };
+          renderProcessing();
+        } else if (scenario === 'verifying') {
+          status = 'scenario-verifying';
+          currentElapsedMs = 6500;
+          currentProgress = { pages: 104, percent: 100, phase: '正在验收', activity: '页面处理已完成，正在核对章节层级、正文完整性与输出结构。', activePage: null, elapsed: 6500 };
+          renderProcessing();
+        } else if (['passed','review','failed','evidence'].includes(scenario)) {
+          currentElapsedMs = scenario === 'passed' ? 8000 : 0;
+          renderOutcome(scenario === 'evidence' ? 'evidence' : scenario);
+        }
+      }
+
+      document.querySelectorAll('[data-scenario]').forEach(button => {
+        button.addEventListener('click', () => {
+          const scenario = button.getAttribute('data-scenario');
+          loadScenario(scenario);
+          if (scenario === 'reset') demoPanel.open = false;
+        });
+      });
+
+      // Start in a clean state. The demo controls remain available throughout the flow.
+      setEmpty(false);
+    })();
+  </script>
+</body>
+</html>

@@ -4,6 +4,12 @@
 
 项目在 Markdown 交付处结束，不负责知识库、问答、内容整理、图片生成或视觉重绘。
 
+## 下游战略探索（不属于当前转换项目范围）
+
+未来可以研究把 Markdown 结果包作为输入，发展独立的 AI 知识资产平台。但这属于下游产品方向探索，不改变当前项目在 Markdown 交付处结束的业务边界，也不构成已经批准的需求或架构基线。
+
+- [AI 知识资产平台总体架构](研究/知识资产平台/AI知识资产平台总体架构.md)：记录知识来源、知识提取、知识资产、能力资产、检索推理执行、应用产品和横向治理的概念架构，以及分阶段验证原则。
+
 已有电子书 Markdown？直接打开手工修复提示词：[简版](prompts/ebook-md-电子书格式内容修复-简版.md) · [完整版](prompts/ebook-md-电子书格式内容修复-完整版.md)（[使用说明](prompts/README.md)）。
 
 只想清理读者副本里的失效图片链接？用 [清理 Markdown 图片链接 Skill](skills/clean-markdown-image-links/SKILL.md)，也可阅读[任务书](references/Markdown图片链接清洗任务书.md)和[验收规范](references/Markdown图片链接清洗验收规范.md)。默认只预览。

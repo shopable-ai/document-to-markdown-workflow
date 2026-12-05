@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OpenDesk · 应用中心交互预览</title>
+<style>
+:root{--bg:#f5f7fb;--surface:#fff;--ink:#182230;--muted:#667085;--line:#e7ebf2;--blue:#3867f4;--blue2:#eaf0ff;--green:#16845b;--shadow:0 12px 36px rgba(26,42,70,.08);--radius:18px}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+button,input{font:inherit}button{cursor:pointer}.topbar{height:68px;background:rgba(255,255,255,.94);border-bottom:1px solid var(--line);display:flex;align-items:center;gap:28px;padding:0 30px;position:sticky;top:0;z-index:5;backdrop-filter:blur(16px)}
+.brand{display:flex;align-items:center;gap:11px;min-width:205px}.brandmark{width:34px;height:34px;border-radius:11px;background:linear-gradient(145deg,#4276ff,#234bd2);position:relative;box-shadow:0 5px 12px #3867f433}.brandmark:before,.brandmark:after{content:"";position:absolute;background:#fff;border-radius:3px;transform:skew(-25deg)}.brandmark:before{width:7px;height:19px;left:10px;top:8px}.brandmark:after{width:7px;height:13px;left:19px;top:11px;opacity:.75}.brandname{font-size:17px;font-weight:750;letter-spacing:-.4px}.brandname small{display:block;font-size:10px;letter-spacing:1.4px;color:#98a2b3;font-weight:700;margin-top:-2px}
+.topnav{display:flex;align-items:center;gap:5px}.topnav button{border:0;background:transparent;padding:10px 13px;color:#667085;border-radius:10px;font-weight:600}.topnav button.active,.topnav button:hover{background:#f0f4ff;color:var(--blue)}
+.topsearch{margin-left:auto;position:relative;width:min(310px,27vw)}.topsearch input{width:100%;height:39px;border:1px solid var(--line);border-radius:11px;background:#f8f9fc;padding:0 14px 0 38px;outline:none}.topsearch input:focus{border-color:#91aaff;box-shadow:0 0 0 3px #3867f414}.searchicon{position:absolute;left:13px;top:10px;color:#98a2b3}
+.top-action{border:1px solid var(--line);background:#fff;color:#475467;padding:9px 13px;border-radius:10px;font-weight:600}.avatar{width:34px;height:34px;border:0;border-radius:50%;background:#e8edff;color:#355bd6;font-weight:750}
+.layout{display:grid;grid-template-columns:220px minmax(0,1fr);max-width:1500px;margin:0 auto;min-height:calc(100vh - 68px)}
+.sidebar{padding:26px 17px 30px 22px;border-right:1px solid var(--line);background:#fafbfe}.side-label{font-size:10px;letter-spacing:1.3px;color:#98a2b3;font-weight:750;padding:15px 12px 8px}.side-link{width:100%;display:flex;align-items:center;gap:11px;padding:10px 12px;border:0;border-radius:10px;background:transparent;color:#596579;text-align:left;margin:2px 0;font-weight:600}.side-link .glyph{width:20px;text-align:center;font-size:16px}.side-link.active,.side-link:hover{background:#eaf0ff;color:#315fe5}.side-foot{margin:34px 8px 0;padding:15px 13px;background:#fff;border:1px solid var(--line);border-radius:14px;color:#667085;font-size:12px}.side-foot strong{display:block;color:#344054;font-size:13px;margin-bottom:5px}
+.content{padding:30px clamp(20px,3.4vw,52px) 60px;min-width:0}.eyebrow{font-size:11px;letter-spacing:1.35px;color:#748198;font-weight:750;text-transform:uppercase}.hero{background:linear-gradient(112deg,#172c55 0%,#244c91 55%,#3868c9 100%);color:#fff;border-radius:22px;padding:34px 38px;min-height:220px;display:grid;grid-template-columns:minmax(0,1.2fr) minmax(230px,.8fr);align-items:center;overflow:hidden;position:relative;box-shadow:0 15px 38px rgba(35,69,132,.17)}.hero:after{content:"";position:absolute;width:360px;height:360px;border:1px solid #ffffff1c;border-radius:50%;right:7%;top:-105px;box-shadow:0 0 0 38px #ffffff08,0 0 0 78px #ffffff06}.hero-copy{position:relative;z-index:1}.hero h1{font-size:28px;letter-spacing:-.8px;margin:8px 0 9px}.hero p{color:#d6e2fb;margin:0;max-width:520px;font-size:14px}.hero-actions{display:flex;gap:10px;margin-top:22px}.primary{background:var(--blue);color:#fff;border:0;border-radius:10px;padding:10px 16px;font-weight:700;box-shadow:0 5px 14px #315fe533}.primary:hover{background:#2854d8}.secondary{background:#fff;color:#344054;border:1px solid var(--line);border-radius:10px;padding:10px 15px;font-weight:650}.hero .secondary{background:#ffffff14;color:#fff;border-color:#ffffff45}.hero-art{position:relative;height:150px;z-index:1}.float-card{position:absolute;background:#fff;color:#344054;border-radius:14px;padding:14px 16px;box-shadow:0 15px 35px #071a3c55;min-width:150px}.float-card.one{right:24px;top:5px;transform:rotate(4deg)}.float-card.two{right:132px;top:72px;transform:rotate(-5deg);min-width:142px}.float-card strong{display:block;font-size:12px;margin-top:6px}.float-card small{color:#98a2b3;font-size:10px}.mini-icons{display:flex;gap:6px}.mini-icons i{display:block;width:24px;height:24px;border-radius:7px;background:#eaf0ff;color:#315fe5;font-style:normal;text-align:center;line-height:24px;font-size:12px}
+.section-head{display:flex;align-items:end;justify-content:space-between;margin:30px 0 15px;gap:14px}.section-head h2{font-size:18px;margin:0;letter-spacing:-.3px}.section-head p{margin:4px 0 0;color:var(--muted);font-size:12px}.text-button{border:0;background:transparent;color:var(--blue);font-weight:700;padding:7px 0}
+.feature{display:grid;grid-template-columns:64px minmax(0,1fr) auto;gap:18px;align-items:center;background:#fff;border:1px solid #dfe6f2;border-radius:17px;padding:20px 22px;box-shadow:0 4px 18px rgba(32,54,91,.035)}.app-icon{width:58px;height:58px;border-radius:16px;display:grid;place-items:center;font-size:25px;background:linear-gradient(145deg,#e7efff,#cbdcff);color:#315fe5}.app-icon.green{background:linear-gradient(145deg,#e0f8ed,#b9ecd3);color:#128253}.app-icon.purple{background:linear-gradient(145deg,#f1e9ff,#d8c8ff);color:#7651c9}.app-icon.orange{background:linear-gradient(145deg,#fff0df,#ffd7ae);color:#c46c17}.app-icon.dark{background:linear-gradient(145deg,#e7eaf0,#c8d0df);color:#3b4a61}.feature h3{margin:0;font-size:16px}.feature p{margin:5px 0 8px;color:var(--muted);font-size:12px}.meta{display:flex;gap:7px;flex-wrap:wrap}.tag{font-size:10px;color:#667085;background:#f3f5f8;border-radius:6px;padding:4px 7px}.feature-actions{display:flex;gap:8px;align-items:center}
+.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}.app-card{background:#fff;border:1px solid var(--line);border-radius:16px;padding:17px;min-height:176px;display:flex;flex-direction:column;transition:.18s ease;cursor:pointer}.app-card:hover{border-color:#c4d1f5;box-shadow:var(--shadow);transform:translateY(-2px)}.card-top{display:flex;align-items:center;gap:12px}.card-top .app-icon{width:44px;height:44px;border-radius:13px;font-size:20px}.card-top h3{font-size:14px;margin:0}.card-top small{display:block;color:#98a2b3;font-size:10px;margin-top:2px}.app-card p{color:#667085;font-size:12px;line-height:1.55;margin:13px 0 14px;min-height:38px}.card-bottom{margin-top:auto;display:flex;align-items:center;justify-content:space-between;gap:8px}.state{font-size:10px;color:#667085;display:flex;align-items:center;gap:5px}.dot{width:6px;height:6px;border-radius:50%;background:#98a2b3}.dot.on{background:#20a36b}.small-btn{border:1px solid #dce3ee;background:#fff;color:#475467;border-radius:8px;padding:6px 10px;font-size:11px;font-weight:700}.small-btn.primary-mini{background:#edf2ff;border-color:#dce6ff;color:#315fe5}.empty{background:#fff;border:1px dashed #cfd7e5;border-radius:16px;padding:42px 20px;text-align:center;color:#667085}.empty strong{display:block;color:#344054;margin-bottom:5px}
+.demo-note{display:flex;gap:9px;align-items:center;color:#667085;font-size:11px;margin-top:20px}.demo-note span{background:#fff6df;color:#946200;border-radius:6px;padding:4px 7px;font-weight:700}
+.modal-backdrop{position:fixed;inset:0;background:#14213a66;z-index:20;display:none;align-items:center;justify-content:center;padding:20px}.modal-backdrop.show{display:flex}.modal{width:min(480px,100%);background:#fff;border-radius:20px;box-shadow:0 25px 70px #10213a44;padding:24px;position:relative}.modal-close{position:absolute;right:15px;top:14px;border:0;background:#f2f4f7;border-radius:8px;width:30px;height:30px;color:#667085}.modal h2{font-size:20px;margin:0 38px 8px 0}.modal p{color:#667085;line-height:1.65;font-size:13px}.modal-meta{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:18px 0}.modal-meta div{background:#f7f8fb;padding:12px;border-radius:10px;color:#667085;font-size:11px}.modal-meta strong{display:block;color:#344054;font-size:12px;margin-top:4px}.modal-actions{display:flex;justify-content:flex-end;gap:9px;margin-top:20px}
+.toast{position:fixed;right:24px;bottom:24px;background:#172b4d;color:#fff;padding:12px 16px;border-radius:11px;box-shadow:0 12px 30px #0d1e3a44;opacity:0;transform:translateY(8px);pointer-events:none;transition:.2s;z-index:30;font-size:12px}.toast.show{opacity:1;transform:translateY(0)}
+@media(max-width:1050px){.layout{grid-template-columns:190px minmax(0,1fr)}.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.topbar{padding:0 20px;gap:16px}.brand{min-width:170px}.hero{padding:28px}.hero-art{transform:scale(.9);transform-origin:right center}}
+@media(max-width:760px){.topbar{height:auto;min-height:62px;flex-wrap:wrap;padding:12px 16px;gap:10px}.brand{min-width:0;flex:1}.topnav{order:3;width:100%;overflow:auto}.topsearch{width:min(230px,52vw);margin-left:0}.top-action{display:none}.layout{display:block}.sidebar{display:flex;gap:5px;overflow:auto;padding:10px 14px;border-right:0;border-bottom:1px solid var(--line)}.side-label,.side-foot{display:none}.side-link{white-space:nowrap;width:auto;margin:0;padding:8px 11px}.content{padding:20px 15px 40px}.hero{grid-template-columns:1fr;min-height:0;padding:25px 22px}.hero h1{font-size:24px}.hero-art{display:none}.feature{grid-template-columns:52px minmax(0,1fr);padding:15px}.feature .app-icon{width:48px;height:48px}.feature-actions{grid-column:2}.grid{grid-template-columns:1fr}.section-head{margin-top:24px}.app-card{min-height:150px}}
+@media(max-width:420px){.topsearch{order:2;width:100%}.avatar{display:none}.hero-actions{flex-wrap:wrap}.feature{grid-template-columns:46px 1fr}.feature-actions{grid-column:1/-1}.feature-actions button{flex:1}}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><div class="brandmark"></div><div class="brandname">OpenDesk<small>DESKTOP WORKSPACE</small></div></div>
+  <nav class="topnav" aria-label="主导航">
+    <button class="active" data-view="discover">发现</button><button data-view="installed">已安装</button><button data-view="updates">更新</button>
+  </nav>
+  <div class="topsearch"><span class="searchicon">⌕</span><input id="search" placeholder="搜索应用、功能或关键词…" aria-label="搜索应用"></div>
+  <button class="top-action" id="helpBtn">帮助</button><button class="avatar" id="accountBtn" aria-label="演示账户">JD</button>
+</header>
+<div class="layout">
+  <aside class="sidebar">
+    <div class="side-label">浏览应用</div>
+    <button class="side-link active" data-category="全部"><span class="glyph">▦</span>全部应用</button>
+    <button class="side-link" data-category="文档处理"><span class="glyph">▤</span>文档处理</button>
+    <button class="side-link" data-category="AI 工具"><span class="glyph">✧</span>AI 工具</button>
+    <button class="side-link" data-category="自动化"><span class="glyph">⌘</span>自动化</button>
+    <button class="side-link" data-category="开发效率"><span class="glyph">⌁</span>开发效率</button>
+    <div class="side-label">我的应用</div>
+    <button class="side-link" data-category="已安装"><span class="glyph">◉</span>已安装</button>
+    <div class="side-foot"><strong>一个 Runtime，多种工作流</strong>通过轻量 App Mode 小应用扩展桌面能力。此处为交互概念预览。</div>
+  </aside>
+  <main class="content">
+    <section class="hero">
+      <div class="hero-copy">
+        <div class="eyebrow" style="color:#b9ccf5">OPENDESK APP CENTER · PREVIEW</div>
+        <h1>让桌面工作，有一个清晰入口。</h1>
+        <p>发现、安装并运行专注的小应用。把文档处理、AI 工具和自动化工作流，放进同一个桌面环境。</p>
+        <div class="hero-actions"><button class="primary" id="browseBtn">浏览精选应用</button><button class="secondary" id="aboutBtn">了解 OpenDesk</button></div>
+      </div>
+      <div class="hero-art" aria-hidden="true">
+        <div class="float-card one"><div class="mini-icons"><i>PDF</i><i>AI</i><i>⌘</i></div><strong>为每个任务选择合适工具</strong><small>轻量 · 专注 · 可组合</small></div>
+        <div class="float-card two"><div class="mini-icons"><i>↗</i><i>▤</i><i>◉</i></div><strong>一个桌面工作空间</strong><small>OpenDesk Runtime</small></div>
+      </div>
+    </section>
+    <div class="section-head"><div><div class="eyebrow">EDITOR'S PICK</div><h2>平台精选</h2><p>先从一个高频工作流开始</p></div><button class="text-button" id="allAppsBtn">查看全部应用 →</button></div>
+    <section class="feature">
+      <div class="app-icon">⇩</div>
+      <div><h3>PDF → Markdown</h3><p>将 PDF 电子书与技术文档转换为可阅读、可搜索的 Markdown 结果包。首期以本地处理为主。</p><div class="meta"><span class="tag">文档处理</span><span class="tag">本地优先</span><span class="tag">macOS / Windows 目标</span><span class="tag">交互演示</span></div></div>
+      <div class="feature-actions"><button class="secondary" id="featureDetails">应用详情</button><button class="primary" id="featureOpen">查看工作台</button></div>
+    </section>
+    <div class="section-head"><div><div class="eyebrow">EXPLORE</div><h2 id="listTitle">发现更多应用</h2><p id="listSubtitle">按任务分类，找到合适的桌面工具</p></div><span class="tag" id="countLabel">6 个演示应用</span></div>
+    <section class="grid" id="appGrid"></section>
+    <div class="demo-note"><span>演示数据</span> 应用名称、版本和安装状态均为原型模拟，不连接真实 Marketplace 或本机安装服务。</div>
+  </main>
+</div>
+<div class="modal-backdrop" id="modalBackdrop" role="dialog" aria-modal="true" aria-labelledby="modalTitle"><div class="modal" id="modal"></div></div>
+<div class="toast" id="toast" role="status"></div>
+<script>
+(function(){
+  var apps=[
+    {id:"pdf",name:"PDF → Markdown",category:"文档处理",icon:"⇩",tone:"",desc:"将 PDF 电子书与技术文档转换为 Markdown 结果包。",tags:["本地优先","文档"],version:"0.1.0 · 预览",system:"macOS / Windows（目标平台）",state:"not-installed",featured:true,detail:"通过 OpenDesk App Mode 提供桌面入口；转换引擎由独立 Engine Manager 管理。当前尚未完成引擎 POC。"},
+    {id:"voice",name:"Voice Input",category:"AI 工具",icon:"◖",tone:"purple",desc:"用手机语音输入，向电脑和编辑器快速投递文本。",tags:["语音","跨屏"],version:"演示版本",system:"macOS / Android（项目方向）",state:"installed",detail:"语音识别、修复和跨屏投递的产品概念卡片。此处不代表 Marketplace 已发布。"},
+    {id:"tab",name:"TabDepot 标签仓",category:"开发效率",icon:"▥",tone:"green",desc:"整理浏览器标签页，减少窗口与标签切换成本。",tags:["浏览器","效率"],version:"演示版本",system:"OpenDesk / Browser 扩展方向",state:"installed",detail:"浏览器标签页管理工具的生态展示卡片。"},
+    {id:"screen",name:"Screen Recorder",category:"自动化",icon:"◉",tone:"orange",desc:"快速录制屏幕、选择区域并管理录制结果。",tags:["录屏","桌面"],version:"演示版本",system:"macOS / Windows 目标",state:"not-installed",detail:"屏幕录制小应用的生态展示卡片。"},
+    {id:"flow",name:"Web Flow",category:"自动化",icon:"⌘",tone:"dark",desc:"把浏览器中的重复操作组织成可复用任务流程。",tags:["浏览器","工作流"],version:"演示版本",system:"OpenDesk Browser",state:"installed",detail:"Web Flow 相关工作流工具的生态展示卡片。"},
+    {id:"gesture",name:"Mouse Gestures",category:"开发效率",icon:"⌁",tone:"purple",desc:"用简单鼠标手势完成常用浏览器导航操作。",tags:["手势","浏览器"],version:"演示版本",system:"OpenDesk Browser",state:"not-installed",detail:"鼠标手势工具的生态展示卡片。"}
+  ];
+  var activeCategory="全部",activeView="discover",query="",selectedId="pdf";
+  var grid=document.getElementById("appGrid"),modal=document.getElementById("modal"),backdrop=document.getElementById("modalBackdrop"),toastEl=document.getElementById("toast"),toastTimer;
+  function escapeHtml(s){return String(s).replace(/[&<>"']/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]})}
+  function notify(message){toastEl.textContent=message;toastEl.classList.add("show");clearTimeout(toastTimer);toastTimer=setTimeout(function(){toastEl.classList.remove("show")},2400)}
+  function currentApp(id){return apps.find(function(a){return a.id===id})}
+  function actionLabel(a){return a.state==="installed"?"打开":a.state==="update"?"更新":"安装"}
+  function render(){
+    var filtered=apps.filter(function(a){
+      var cat=activeCategory==="全部"||a.category===activeCategory||(activeCategory==="已安装"&&a.state==="installed");
+      var view=activeView==="discover"||(activeView==="installed"&&a.state==="installed")||(activeView==="updates"&&a.state==="update");
+      var q=(a.name+" "+a.desc+" "+a.category+" "+a.tags.join(" ")).toLowerCase().indexOf(query.toLowerCase())>=0;
+      return cat&&view&&q;
+    });
+    grid.innerHTML=filtered.map(function(a){
+      return '<article class="app-card" data-detail="'+a.id+'"><div class="card-top"><div class="app-icon '+a.tone+'">'+a.icon+'</div><div><h3>'+escapeHtml(a.name)+'</h3><small>'+escapeHtml(a.category)+' · '+escapeHtml(a.version)+'</small></div></div><p>'+escapeHtml(a.desc)+'</p><div class="card-bottom"><span class="state"><i class="dot '+(a.state==="installed"?"on":"")+'"></i>'+ (a.state==="installed"?"演示 · 已安装":a.state==="update"?"演示 · 有更新":"演示 · 未安装")+'</span><button class="small-btn '+(a.state==="installed"?"":"primary-mini")+'" data-action="'+(a.state==="installed"?"open":"install")+'" data-id="'+a.id+'">'+actionLabel(a)+'</button></div></article>';
+    }).join("");
+    document.getElementById("countLabel").textContent=filtered.length+" 个应用";
+    document.getElementById("listTitle").textContent=activeView==="installed"?"已安装应用":activeView==="updates"?"可用更新":activeCategory==="全部"?"发现更多应用":activeCategory;
+    document.getElementById("listSubtitle").textContent=filtered.length?"按任务分类，找到合适的桌面工具":"调整搜索词或分类，看看其他应用";
+    if(!filtered.length)grid.innerHTML='<div class="empty" style="grid-column:1/-1"><strong>没有找到匹配的应用</strong>试试其他关键词，或切换到全部应用。<br><button class="small-btn" style="margin-top:12px" id="clearSearch">清除筛选</button></div>';
+  }
+  function showModal(app){
+    selectedId=app?app.id:"";
+    if(!app){modal.innerHTML='<button class="modal-close" data-close>×</button><div class="eyebrow">OPENDESK</div><h2 id="modalTitle">OpenDesk 桌面工作空间</h2><p>OpenDesk 提供 Runtime、App Mode、窗口和应用管理能力。此原型用于验证 App Center 的信息架构，不代表当前已存在完整内嵌应用商店。</p><div class="modal-meta"><div>应用运行方式<strong>App Mode package</strong></div><div>安装入口<strong>本地 ZIP / 市场协议</strong></div><div>平台能力<strong>以真实 Runtime 为准</strong></div><div>当前页面<strong>概念交互预览</strong></div></div><div class="modal-actions"><button class="primary" data-close>知道了</button></div>';backdrop.classList.add("show");return}
+    modal.innerHTML='<button class="modal-close" data-close>×</button><div class="app-icon '+app.tone+'" style="margin-bottom:15px">'+app.icon+'</div><div class="eyebrow">'+escapeHtml(app.category)+'</div><h2 id="modalTitle">'+escapeHtml(app.name)+'</h2><p>'+escapeHtml(app.detail)+'</p><div class="modal-meta"><div>版本<strong>'+escapeHtml(app.version)+'</strong></div><div>演示状态<strong>'+(app.state==="installed"?"已安装":app.state==="update"?"有更新":"未安装")+'</strong></div><div>系统要求<strong>'+escapeHtml(app.system)+'</strong></div><div>数据来源<strong>本地静态演示</strong></div></div><div class="modal-actions"><button class="secondary" data-close>关闭</button><button class="primary" data-modal-action="'+app.id+'">'+(app.state==="installed"?"打开应用":actionLabel(app))+'</button></div>';
+    backdrop.classList.add("show");
+  }
+  function closeModal(){backdrop.classList.remove("show")}
+  function performAction(id,action){
+    var app=currentApp(id);if(!app)return;
+    if(action==="install"||action==="update"){app.state="installed";render();notify(app.name+" 已加入已安装列表（演示）");if(backdrop.classList.contains("show"))showModal(app);return}
+    if(action==="open"){if(id==="pdf"){window.location.href="pdf-to-markdown-desktop.html";return}notify("演示：打开 "+app.name+"；尚未连接真实应用 Runtime")}
+  }
+  document.querySelectorAll("[data-category]").forEach(function(btn){btn.addEventListener("click",function(){activeCategory=btn.dataset.category;activeView="discover";document.querySelectorAll("[data-category]").forEach(function(x){x.classList.toggle("active",x===btn)});document.querySelectorAll("[data-view]").forEach(function(x){x.classList.toggle("active",x.dataset.view==="discover")});render()})});
+  document.querySelectorAll("[data-view]").forEach(function(btn){btn.addEventListener("click",function(){activeView=btn.dataset.view;activeCategory="全部";document.querySelectorAll("[data-view]").forEach(function(x){x.classList.toggle("active",x===btn)});document.querySelectorAll("[data-category]").forEach(function(x){x.classList.toggle("active",x.dataset.category==="全部")});render()})});
+  document.getElementById("search").addEventListener("input",function(e){query=e.target.value;render()});
+  grid.addEventListener("click",function(e){var action=e.target.closest("[data-action]");if(action){e.stopPropagation();performAction(action.dataset.id,action.dataset.action);return}var card=e.target.closest("[data-detail]");if(card)showModal(currentApp(card.dataset.detail))});
+  modal.addEventListener("click",function(e){if(e.target.closest("[data-close]"))closeModal();var a=e.target.closest("[data-modal-action]");if(a)performAction(a.dataset.modalAction,currentApp(a.dataset.modalAction).state==="installed"?"open":"install")});
+  backdrop.addEventListener("click",function(e){if(e.target===backdrop)closeModal()});
+  document.getElementById("featureDetails").addEventListener("click",function(){showModal(currentApp("pdf"))});
+  document.getElementById("featureOpen").addEventListener("click",function(){performAction("pdf","open")});
+  document.getElementById("browseBtn").addEventListener("click",function(){document.getElementById("appGrid").scrollIntoView({behavior:"smooth",block:"start"})});
+  document.getElementById("allAppsBtn").addEventListener("click",function(){activeCategory="全部";activeView="discover";query="";document.getElementById("search").value="";document.querySelectorAll("[data-category]").forEach(function(x){x.classList.toggle("active",x.dataset.category==="全部")});document.querySelectorAll("[data-view]").forEach(function(x){x.classList.toggle("active",x.dataset.view==="discover")});render()});
+  document.getElementById("aboutBtn").addEventListener("click",function(){showModal(null)});
+  document.getElementById("helpBtn").addEventListener("click",function(){notify("帮助入口为演示；正式帮助中心尚未接入")});
+  document.getElementById("accountBtn").addEventListener("click",function(){notify("本原型不接入账号系统")});
+  grid.addEventListener("click",function(e){if(e.target.id==="clearSearch"){activeCategory="全部";activeView="discover";query="";document.getElementById("search").value="";render()}});
+  render();
+})();
+</script>
+</body>
+</html>

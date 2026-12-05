@@ -12,6 +12,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: pdf-preview-ui-main
+  cancel-in-progress: true
+
 jobs:
   preview-smoke:
     runs-on: ubuntu-latest

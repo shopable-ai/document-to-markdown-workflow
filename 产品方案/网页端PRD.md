@@ -218,3 +218,35 @@ HTML 预览不连接真实 API，不上传真实 PDF，不伪造真实转换结�
 - 不默认保存用户 PDF 永久。
 - 不自动订阅营销消息。
 - 不在本 PRD 内实现 OpenDesk 本地桥接。
+
+
+## 2026-12-06 R1 源码审计补充
+
+本节基于 Shopable Station main 审计快照 9a5afcb1992f5d9687d7d657b90ab7d4fc649845；后续实现前必须重新核对最新 main。
+
+### Station 当前能力边界
+
+- 已有 Next.js 多站点运行时、产品路由、AuthService、NextAuth Credentials 和 Payload CMS 会员基础。
+- 当前 Pricing 页面属于模板模拟，不能作为 PDF 产品真实价格、套餐或支付能力。
+- Payload Media 使用本地媒体目录，当前公开读取策略不能直接复用为用户私有 PDF 存储。
+- 本轮未发现 PDF Conversion API、独立 Worker、持久任务队列、私有对象存储、任务授权下载与 TTL 清理闭环。
+- 现有 AuthService 不等于 OpenDesk 与 Station 的跨产品 SSO。
+
+### 在线转换服务边界
+
+- Next.js 只负责产品页面、认证和 API 网关；OCR、模型推理和长任务必须由独立 Conversion API / Worker 执行。
+- T7 之前，网页工作台只能是交互演示；不得接收或上传真实 PDF。
+- 正式上传必须由用户主动提交，并明确告知文件将发送到服务器；不得默认上传、静默上传或把 PDF 内容用于广告画像。
+- Worker、任务数据库、私有对象存储、用户/游客授权、短时下载凭据、失败清理和 TTL 必须作为独立服务设计。
+- 游客模式可作为后续产品决策，但需要高熵短期凭据和任务隔离；不能只凭 taskId 下载。
+- 不得把 CMS Media、Redis 缓存、Bun API 或 Go API 直接宣称为 PDF Worker/任务队列/私有存储。
+
+### 统一任务与结果合同
+
+桌面与网页共用 [共享任务与结果合同](共享任务与结果合同.md)，但不共享数据库、进程或文件目录。产品状态必须按合同映射底层状态；completed 不等于 succeeded，只有独立 Validator passed 且包完整性通过才是 succeeded。
+
+Reader Package 仍为 index.md + 可选 assets/。网页结果 ZIP 候选结构为 result/index.md、result/assets/、manifest.json、validation-report.json；manifest 和验收摘要属于产品交付封装，不是内部工程报告。
+
+### 网页预览
+
+[Shopable Station PDF Converter](交互预览/shopable-station-pdf-converter.html) 展示产品介绍、OpenDesk 桌面入口、在线任务演示、状态、ZIP、登录和历史记录。它不会连接 AuthService、CMS、支付、真实上传或 Conversion API。真实在线服务必须等 T7 与安全验收通过后才能开放。

@@ -1,0 +1,8 @@
+{
+  "name": "pdf-markdown-preview-smoke",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "smoke": "node preview-smoke.mjs"
+  }
+}

@@ -28,6 +28,8 @@
 
 要从零比较现成 PDF 转 Markdown 软件、开源转换引擎与完整产品架构，见 [开源 PDF 转 Markdown 方案与项目选型](references/开源PDF转Markdown方案与项目选型.md)。该文档是外部技术研究，不是当前项目的架构批准或实现状态。
 
+要查看 OpenDesk 桌面产品、Shopable Station 网页产品、总体方案评分、桌面/网页 PRD、UI 设计基准和九个研发工作包，见 [PDF 转 Markdown 产品化方案](产品方案/README.md)。该组文件是产品化提案，尚未批准为当前需求或架构基线。新对话执行入口：[产品化 R1 任务书](prompts/PDF转Markdown产品化R1-新对话任务书.md)。
+
 ## 现在已经有什么
 
 - 中文需求文件已经形成 C01—C07 的草稿，并从历史 GOAL、TASK 和旧 requirements 恢复了完整转换、内容/结构/视觉保真、可携带结果包和可复核交付主线。

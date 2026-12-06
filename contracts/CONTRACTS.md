@@ -447,3 +447,12 @@
 - I/O：输入 section/intent/optional references；输出 one raster + request/review records。
 - 状态/案例：独立运行或可选 handoff；无授权/provider 失败；恢复新 run。
 - 不变量/失效/示例：派生图不冒充来源图，不定义来源转换需求；source digest 变化使 run stale。
+
+
+## contract-ebook-md-workbench
+
+- contract_id: ebook-md-workbench；contract_version: 0.1.0；lifecycle: design-active；YAML: [ebook-md-workbench.yaml](ebook-md-workbench.yaml)
+- 目的与范围：定义 ebook-md 多格式输入适配、Canonical Markdown、既有修复引擎复用、独立验收、任务状态、安全与导出；不替代 PDF Workflow，也不覆盖知识资产下游。
+- I/O：输入用户明确选择的单本文件；输出 Markdown 读者内容、相对图片资产、轻量来源映射、转换/修复/验收报告与差异。多本文件由 batchId 组织独立任务。
+- 状态/案例：queued → inspecting → converting → normalizing → repairing → validating → succeeded/needs-review/failed；Markdown 可跳过 converting；取消经 cancel-requested → canceled；PDF 另用 productId=pdf-to-markdown。
+- 不变量/失效/示例：Adapter 不调用 AI、不写原文件；Canonical Markdown 不引入大型 AST；不确定项进入 sidecar review_items；模型不可用时保留输入；重试增加 attempt 且保留旧证据；示例为 EPUB → XHTML/spine adapter → index.md + assets + source-map。

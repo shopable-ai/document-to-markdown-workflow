@@ -11,6 +11,9 @@
 - [AI 知识资产平台总体架构](研究/知识资产平台/AI知识资产平台总体架构.md)：记录平台分层、知识资产与能力资产边界、应用方向和总体治理原则。
 - [知识资产完整生命周期](研究/知识资产平台/知识资产完整生命周期.md)：记录从来源登记、内容标准化、知识提取、归一、编译、检索、能力工程，到应用反馈、更新和撤回的完整过程。
 
+
+要了解多格式电子书工作台 ebook-md（MD/EPUB/TXT/DOCX/HTML）的现有工程审计、统一架构和阶段状态，见[ebook-md R2 产品方案](产品方案/Markdown电子书规范化修复工作流.md)与[机器任务合同](contracts/ebook-md-workbench.yaml)。PDF 仍走独立的 PDF Workflow。
+
 已有电子书 Markdown？直接打开手工修复提示词：[简版](prompts/ebook-md-电子书格式内容修复-简版.md) · [完整版](prompts/ebook-md-电子书格式内容修复-完整版.md)（[使用说明](prompts/README.md)）。
 
 只想清理读者副本里的失效图片链接？用 [清理 Markdown 图片链接 Skill](skills/clean-markdown-image-links/SKILL.md)，也可阅读[任务书](references/Markdown图片链接清洗任务书.md)和[验收规范](references/Markdown图片链接清洗验收规范.md)。默认只预览。

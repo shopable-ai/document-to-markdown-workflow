@@ -1,0 +1,49 @@
+name: ebook-md-preview-ui
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "preview/ebook-md-workbench.html"
+      - "preview/tests/ebook-md-workbench-smoke.mjs"
+      - ".github/workflows/ebook-md-preview-ui.yml"
+  pull_request:
+    paths:
+      - "preview/ebook-md-workbench.html"
+      - "preview/tests/ebook-md-workbench-smoke.mjs"
+      - ".github/workflows/ebook-md-preview-ui.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ebook-md-preview-ui
+  cancel-in-progress: true
+
+jobs:
+  browser-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Playwright and Chromium
+        working-directory: preview/tests
+        run: |
+          npm install --no-save playwright
+          npx playwright install --with-deps chromium
+      - name: Run ebook-md workbench browser tests
+        run: node preview/tests/ebook-md-workbench-smoke.mjs
+      - name: Upload browser evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ebook-md-preview-evidence
+          path: |
+            preview/evidence/ebook-md-workbench/
+            preview/evidence/ebook-md-workbench-smoke.md
+          if-no-files-found: warn
+          retention-days: 30

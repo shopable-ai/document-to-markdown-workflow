@@ -1,31 +1,277 @@
 <!doctype html>
 <html lang="zh-CN">
 <head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ebook-md · Markdown 电子书规范化工作台</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ebook-md · 多格式电子书工作台</title>
 <style>
-:root{color-scheme:light;--bg:#f3f5fa;--paper:#fff;--ink:#182238;--muted:#758198;--line:#e4e9f1;--blue:#435bd5;--soft:#eef2ff;--green:#16845a;--amber:#a66a16}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:13px/1.55 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}
-button,input{font:inherit}button{cursor:pointer}.shell{max-width:1600px;min-height:100vh;margin:auto;background:#fff;display:flex;flex-direction:column}.top{height:58px;border-bottom:1px solid var(--line);display:flex;align-items:center;padding:0 22px;gap:12px}.logo{width:30px;height:30px;border-radius:9px;background:var(--blue);color:#fff;display:grid;place-items:center;font-weight:800}.brand{font-weight:760;font-size:15px}.sub{color:var(--muted)}.spacer{flex:1}.tag{border:1px solid #e8cda5;background:#fff8eb;color:#8a5b19;border-radius:20px;padding:4px 9px;font-size:11px}
-.layout{display:grid;grid-template-columns:260px minmax(400px,1fr) 310px;min-height:calc(100vh - 58px)}aside,.right{background:#fbfcff;padding:18px;border-right:1px solid var(--line)}.right{border-right:0;border-left:1px solid var(--line)}h1{font-size:22px;letter-spacing:-.5px;margin:0 0 4px}.muted{color:var(--muted)}.upload{margin-top:16px;border:1.5px dashed #bfcbe3;border-radius:13px;background:#f9faff;padding:20px 12px;text-align:center;cursor:pointer}.upload strong{display:block;font-size:14px;margin-bottom:5px}.section{margin-top:20px}.section-title{font-weight:750;margin-bottom:10px}.filelist{display:grid;gap:7px}.file{padding:10px;border:1px solid var(--line);border-radius:9px;background:#fff;cursor:pointer;min-width:0}.file.active{border-color:#aab8f4;background:#f2f5ff}.filename{font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.meta{color:var(--muted);font-size:11px;margin-top:3px}.main{padding:22px;min-width:0}.intro{display:flex;justify-content:space-between;gap:10px;align-items:flex-start}.actions{display:flex;gap:7px;flex-wrap:wrap}.btn{border:1px solid var(--line);border-radius:8px;background:#fff;padding:8px 12px;color:#35415a}.btn.primary{background:var(--blue);color:white;border-color:var(--blue)}.btn:disabled{opacity:.45;cursor:not-allowed}.tabs{display:flex;gap:6px;border-bottom:1px solid var(--line);margin-top:20px}.tab{padding:9px 12px;border:0;border-bottom:2px solid transparent;background:transparent;color:var(--muted)}.tab.active{color:var(--blue);border-color:var(--blue);font-weight:700}.editor{margin-top:13px;border:1px solid var(--line);border-radius:11px;overflow:hidden}.editor-head{padding:9px 12px;background:#fafbfe;border-bottom:1px solid var(--line);display:flex;justify-content:space-between}.content{padding:15px;min-height:420px;max-height:calc(100vh - 280px);overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.7 ui-monospace,SFMono-Regular,Menlo,monospace;color:#35415a}.empty{min-height:420px;display:grid;place-items:center;text-align:center;color:var(--muted)}.metric{padding:11px 0;border-bottom:1px solid var(--line)}.metric strong{display:block;font-size:19px}.metric span{color:var(--muted);font-size:11px}.notice{margin-top:12px;padding:11px;border-radius:9px;background:#fff8eb;color:#815b20;border:1px solid #f0dfc2;font-size:12px}.check{display:flex;justify-content:space-between;gap:8px;padding:8px 0;border-bottom:1px solid var(--line)}.check b{font-weight:650}.ok{color:var(--green)}.warn{color:var(--amber)}.footer{padding:12px 20px;border-top:1px solid var(--line);color:var(--muted);font-size:11px}
-@media(max-width:1050px){.layout{grid-template-columns:220px minmax(0,1fr)}.right{grid-column:1/-1;border-left:0;border-top:1px solid var(--line)}}
-@media(max-width:650px){.layout{display:flex;flex-direction:column}aside,.right{border:0;border-bottom:1px solid var(--line)}.main{padding:16px}.content{max-height:55vh}.intro{display:block}.actions{margin-top:12px}}
+:root{color-scheme:light;--bg:#f4f6fa;--panel:#fff;--line:#e3e8f0;--text:#1e293b;--muted:#718096;--blue:#4059d8;--blue-soft:#eef2ff;--red:#b54747;--shadow:0 2px 10px rgba(22,34,55,.045)}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+.topbar{height:54px;background:#fff;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;padding:0 20px;position:sticky;top:0;z-index:5}.brand{font-size:16px;font-weight:800;letter-spacing:-.3px}.brand span{font-size:12px;color:var(--muted);font-weight:500;margin-left:8px}.mode{font-size:12px;color:#72551d;background:#fff8e9;border:1px solid #f0e1c4;border-radius:20px;padding:4px 10px}
+.notice{margin:12px 16px 0;padding:9px 12px;border:1px solid #e8dcbf;background:#fffaf0;border-radius:9px;color:#705624;font-size:12px}
+.workspace{display:grid;grid-template-columns:278px minmax(360px,1fr) 292px;gap:0;min-height:calc(100vh - 102px);margin:12px 16px 0;background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:hidden;box-shadow:var(--shadow)}
+.left,.right{background:#fbfcfe;padding:16px;min-width:0}.left{border-right:1px solid var(--line)}.right{border-left:1px solid var(--line)}.main{padding:18px 20px;min-width:0}
+.section-title{font-weight:750;font-size:13px;margin-bottom:10px;display:flex;align-items:center;justify-content:space-between}.muted{color:var(--muted)}.tiny{font-size:11px;color:var(--muted)}
+.dropzone{display:block;margin-top:13px;padding:18px 12px;text-align:center;border:1.5px dashed #b9c6e1;border-radius:10px;background:#f8faff;cursor:pointer;transition:.15s}.dropzone.drag{background:#eef2ff;border-color:var(--blue)}.dropzone strong{display:block;font-size:14px;margin-bottom:4px}.dropzone span{font-size:11px;color:var(--muted)}.dropzone input{display:none}
+.format-legend{display:flex;gap:5px;flex-wrap:wrap;margin-top:9px}.tag{font-size:10px;border:1px solid var(--line);background:#fff;border-radius:5px;padding:2px 6px;color:#526078}.tag.p0{color:#3154bf;border-color:#d8e0ff;background:#f3f5ff}.tag.p1{color:#4c687d}.tag.p2{color:#86631e}
+.filters{display:flex;gap:5px;flex-wrap:wrap;margin:17px 0 10px}.filter{border:1px solid var(--line);background:#fff;border-radius:7px;padding:5px 8px;font-size:11px;color:#5d6b80;cursor:pointer}.filter.active{background:var(--blue-soft);border-color:#cbd5ff;color:var(--blue);font-weight:700}
+.queue{display:grid;gap:7px;max-height:calc(100vh - 390px);min-height:110px;overflow:auto}.queue-empty{border:1px dashed var(--line);border-radius:9px;padding:18px 10px;text-align:center;color:var(--muted);font-size:12px}
+.file-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px;padding:9px;border:1px solid var(--line);border-radius:9px;background:#fff;cursor:pointer;min-width:0}.file-row.active{border-color:#aab8f4;background:#f4f6ff}.file-name{font-weight:650;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.file-meta{font-size:10px;color:var(--muted);margin-top:2px}.file-status{font-size:10px;margin-top:5px;color:#64748b}.file-status.waiting{color:#4761bd}.file-status.pdf{color:#8b641e}.file-status.unsupported{color:var(--red)}.remove{align-self:start;border:0;background:transparent;color:#8b96a8;cursor:pointer;font-size:17px;line-height:1;padding:0 2px}.remove:hover{color:var(--red)}
+.queue-actions{display:flex;gap:7px;margin-top:12px;flex-wrap:wrap}.btn{border:1px solid var(--line);border-radius:8px;background:#fff;padding:7px 10px;color:#46546b;font-size:12px;cursor:pointer}.btn:hover:not(:disabled){border-color:#b7c4ec;color:var(--blue)}.btn.primary{background:var(--blue);border-color:var(--blue);color:#fff}.btn:disabled{opacity:.4;cursor:not-allowed}
+.main-head{display:flex;justify-content:space-between;gap:12px;align-items:flex-start}.main-head h1{font-size:19px;letter-spacing:-.35px;margin:0 0 3px}.main-subtitle{font-size:11px;color:var(--muted)}.actions{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
+.tabs{display:flex;gap:4px;overflow-x:auto;border-bottom:1px solid var(--line);margin-top:18px;white-space:nowrap}.tab{border:0;border-bottom:2px solid transparent;background:transparent;padding:9px 10px;color:#758197;font-size:12px;cursor:pointer}.tab.active{color:var(--blue);border-bottom-color:var(--blue);font-weight:750}
+.viewer{margin-top:12px;border:1px solid var(--line);border-radius:10px;overflow:hidden}.viewer-head{display:flex;justify-content:space-between;gap:8px;padding:9px 11px;background:#fafbfe;border-bottom:1px solid var(--line);font-size:11px;color:#617087}.viewer-content{padding:14px;min-height:390px;max-height:calc(100vh - 320px);overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.75 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#35435a}.main-foot{font-size:11px;color:var(--muted);margin-top:8px;min-height:18px}
+.metric-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:12px 0 16px}.metric{background:#fff;border:1px solid var(--line);border-radius:9px;padding:9px}.metric strong{display:block;font-size:17px;font-variant-numeric:tabular-nums}.metric span{display:block;color:var(--muted);font-size:10px;margin-top:2px}
+.detail-list{display:grid;gap:0}.detail{display:flex;justify-content:space-between;gap:12px;padding:8px 0;border-bottom:1px solid var(--line);font-size:11px}.detail span:first-child{color:var(--muted)}.detail strong{text-align:right;font-weight:650;max-width:62%;overflow-wrap:anywhere}
+.right-section{margin-top:17px}.right-section .section-title{margin-bottom:6px}.check{display:flex;justify-content:space-between;gap:8px;padding:7px 0;border-bottom:1px solid var(--line);font-size:11px}.check span{color:var(--muted)}.check b{font-weight:650;color:#8a94a5}.state-note{font-size:11px;color:#795c27;background:#fff8e9;border:1px solid #f0e2c8;padding:9px;border-radius:8px;margin-top:12px}.export-note{font-size:11px;color:var(--muted);line-height:1.6}.footer{padding:12px 18px 18px;text-align:center;color:#8a95a8;font-size:10px}
+@media(max-width:1120px){.workspace{grid-template-columns:250px minmax(300px,1fr)}.right{grid-column:1/-1;border-left:0;border-top:1px solid var(--line)}.queue{max-height:360px}.viewer-content{max-height:560px}}
+@media(max-width:700px){.topbar{padding:0 12px}.brand span{display:none}.mode{font-size:10px;padding:3px 7px}.notice{margin:9px 9px 0}.workspace{display:flex;flex-direction:column;margin:9px;border-radius:10px}.left,.right{border:0;padding:13px}.left{border-bottom:1px solid var(--line)}.right{border-top:1px solid var(--line)}.main{padding:15px 13px}.queue{max-height:220px}.main-head{display:block}.actions{justify-content:flex-start;margin-top:10px}.viewer-content{min-height:300px;max-height:55vh}.tabs{margin-top:14px}.footer{padding:10px}}
 </style>
 </head>
-<body><div class="shell">
-<header class="top"><div class="logo">e</div><div class="brand">ebook-md</div><div class="sub">Markdown 电子书规范化工作台</div><div class="spacer"></div><span class="tag">交互预览 · 本地文件不上传</span><a class="btn" href="./index.html">返回 PDF 工作台</a></header>
-<div class="layout">
-<aside><div class="section-title">文件与任务</div><label class="upload" id="drop"><strong>＋ 选择 Markdown 文件</strong><span class="muted">支持多选或拖放 .md 文件</span><input id="files" type="file" accept=".md,text/markdown,text/plain" multiple hidden></label><div class="section"><div class="section-title">已导入 <span id="count" class="muted">0</span></div><div id="filelist" class="filelist"><div class="muted">尚未选择文件</div></div></div><div class="section"><button class="btn" id="clear" style="width:100%">清空当前列表</button></div></aside>
-<main class="main"><div class="intro"><div><h1>Markdown 规范化</h1><div class="muted">导入 → 预检 → 修复 → 差异复核 → 验收 → 导出</div></div><div class="actions"><button class="btn" id="download" disabled>导出原文副本</button><button class="btn primary" id="repair" disabled>运行修复引擎</button></div></div>
-<div class="tabs"><button class="tab active" data-tab="source">原始 Markdown</button><button class="tab" data-tab="outline">标题大纲</button><button class="tab" data-tab="preflight">预检结果</button></div>
-<div class="editor"><div class="editor-head"><span id="viewtitle">原始内容</span><span id="viewmeta" class="muted">等待导入文件</span></div><div id="content" class="content"><div class="empty">选择一本或多本 Markdown 电子书<br>开始检查文件结构与图片引用</div></div></div></main>
-<aside class="right"><div class="section-title">修复策略与质量检查</div><div class="metric"><strong id="chars">—</strong><span>字符数</span></div><div class="metric"><strong id="images">—</strong><span>图片引用数量（含重复项）</span></div><div class="metric"><strong id="headings">—</strong><span>检测到的标题</span></div><div class="section"><div class="section-title">执行状态</div><div class="check"><b>文件读取</b><span id="readstatus" class="muted">等待</span></div><div class="check"><b>内容预检</b><span id="prestatus" class="muted">等待</span></div><div class="check"><b>模型路由</b><span class="muted">未连接</span></div><div class="check"><b>修复执行</b><span class="muted">未连接</span></div><div class="check"><b>质量验收</b><span class="muted">未执行</span></div></div><div class="notice"><b>真实执行边界</b><br>当前页面已实现文件导入、内容预检和本地预览。Python 修复入口已加入仓库，但浏览器尚未接入受控本地执行宿主；因此不会伪造 AI 进度，也不会把原文副本标记为修复结果。</div></aside>
-</div><div class="footer">仅处理用户明确选择的 Markdown 文件。此预览不会扫描目录、上传内容或覆盖源文件。</div></div>
+<body>
+<header class="topbar">
+  <div class="brand">ebook-md <span>多格式电子书转换与规范化</span></div>
+  <div class="mode">交互预览 · 未连接执行宿主</div>
+</header>
+<div class="notice">预览模式：本页面只在浏览器中建立文件选择队列，不会执行真实转换、AI 修复或云端上传。文件格式目前按扩展名识别候选，最终内容签名、安全检查和任务状态必须由本地执行宿主确认。</div>
+<div class="workspace">
+  <aside class="left">
+    <div class="section-title">文件与任务 <span id="fileCount" class="tiny">0 个文件</span></div>
+    <label class="dropzone" id="dropzone">
+      <strong>＋ 选择或拖入电子书</strong>
+      <span>支持多选；一次可导入不同格式</span>
+      <input id="fileInput" type="file" multiple accept=".md,.epub,.txt,.docx,.html,.htm,.mobi,.azw3,.fb2,.pdf">
+    </label>
+    <div class="format-legend">
+      <span class="tag p0">P0 · MD / EPUB</span>
+      <span class="tag p1">P1 · TXT / DOCX / HTML</span>
+      <span class="tag p2">P2 · MOBI / AZW3 / FB2</span>
+    </div>
+    <div class="filters" id="filters">
+      <button class="filter active" data-filter="all">全部</button>
+      <button class="filter" data-filter="waiting">待执行</button>
+      <button class="filter" data-filter="pdf">PDF 分流</button>
+      <button class="filter" data-filter="unsupported">不支持/未配置</button>
+    </div>
+    <div class="section-title">选择队列 <span class="tiny" id="queueSummary">尚未导入</span></div>
+    <div class="queue" id="queue"><div class="queue-empty">拖入一本或多本电子书<br>开始建立处理队列</div></div>
+    <div class="queue-actions">
+      <button class="btn" id="clearQueue">清空队列</button>
+      <button class="btn" id="cancelTask" disabled>取消任务</button>
+      <button class="btn" id="retryTask" disabled>重试</button>
+    </div>
+  </aside>
+  <main class="main">
+    <div class="main-head">
+      <div><h1>电子书处理工作区</h1><div class="main-subtitle" id="selectedSubtitle">选择文件后查看来源、格式候选和处理准备情况</div></div>
+      <div class="actions"><button class="btn" id="downloadSource" disabled>下载原始文件</button><button class="btn primary" id="createTask" disabled>创建处理任务</button></div>
+    </div>
+    <div class="tabs" id="tabs">
+      <button class="tab active" data-tab="info">文件信息</button>
+      <button class="tab" data-tab="source">原始预览</button>
+      <button class="tab" data-tab="converted">转换 Markdown</button>
+      <button class="tab" data-tab="repaired">修复 Markdown</button>
+      <button class="tab" data-tab="diff">Diff</button>
+      <button class="tab" data-tab="outline">章节大纲</button>
+      <button class="tab" data-tab="assets">图片与资源</button>
+    </div>
+    <section class="viewer">
+      <div class="viewer-head"><span id="viewerTitle">工作区说明</span><span id="viewerMeta">尚无执行结果</span></div>
+      <div class="viewer-content" id="viewerContent">导入文件后，这里会显示文件信息和可用的预览。\n转换、修复和 Diff 只有在真实执行器返回结果后才会出现。</div>
+    </section>
+    <div class="main-foot" id="viewerNote">不会把原始文件当作已转换结果；不会生成模拟进度或虚构成功状态。</div>
+  </main>
+  <aside class="right">
+    <div class="section-title">处理与验收</div>
+    <div class="metric-grid">
+      <div class="metric"><strong id="metricSize">—</strong><span>来源文件大小</span></div>
+      <div class="metric"><strong id="metricPriority">—</strong><span>格式优先级</span></div>
+      <div class="metric"><strong id="metricImages">未检查</strong><span>图片引用守恒</span></div>
+      <div class="metric"><strong id="metricValidation">未执行</strong><span>质量验收</span></div>
+    </div>
+    <div class="right-section">
+      <div class="section-title">任务路由</div>
+      <div class="detail-list">
+        <div class="detail"><span>来源格式</span><strong id="detailFormat">—</strong></div>
+        <div class="detail"><span>Product ID</span><strong id="detailProduct">—</strong></div>
+        <div class="detail"><span>Adapter</span><strong id="detailAdapter">—</strong></div>
+        <div class="detail"><span>Adapter 版本</span><strong id="detailAdapterVersion">未执行</strong></div>
+        <div class="detail"><span>模型路由</span><strong id="detailModel">未调用</strong></div>
+        <div class="detail"><span>当前阶段</span><strong id="detailStage">未创建任务</strong></div>
+        <div class="detail"><span>Attempt</span><strong id="detailAttempt">—</strong></div>
+        <div class="detail"><span>Source SHA-256</span><strong id="detailHash">待宿主计算</strong></div>
+      </div>
+    </div>
+    <div class="right-section">
+      <div class="section-title">质量检查</div>
+      <div class="check"><span>章节与标题层级</span><b>未执行</b></div>
+      <div class="check"><span>正文完整性</span><b>未执行</b></div>
+      <div class="check"><span>图片路径、顺序与次数</span><b>未执行</b></div>
+      <div class="check"><span>表格、代码与公式</span><b>未执行</b></div>
+      <div class="check"><span>URL 与来源定位</span><b>未执行</b></div>
+      <div class="check"><span>待人工复核</span><b>未评估</b></div>
+    </div>
+    <div class="right-section">
+      <div class="section-title">导出设置</div>
+      <div class="export-note">目标格式：Markdown<br>单本：书名.md + 必要的 assets/<br>批量：books/ + reports/ + diffs/ + batch-manifest.json</div>
+      <div class="state-note">尚未连接 OpenDesk 本地 Runner。当前不能创建真实任务、运行模型、生成 Markdown 或导出处理结果。</div>
+    </div>
+  </aside>
+</div>
+<div class="footer">ebook-md R2 · 多格式输入 Adapter / Canonical Markdown / Repair Engine / Independent Validator · 预览不代表生产执行能力</div>
 <script>
-const $=s=>document.querySelector(s);let books=[],active=0,tab="source";
-const imgRe=/!\[[^\]]*\]\(([^)]+)\)/g;
-function inspect(text){let lines=text.split(/\r?\n/),fence=false,headings=[],images=[...text.matchAll(imgRe)].map(m=>m[0]),unclosed=false;for(let i=0;i<lines.length;i++){let line=lines[i];if(/^\s*(`{3,}|~{3,})/.test(line)){fence=!fence;continue}if(!fence){let m=line.match(/^(#{1,6})\s+(.+)$/);if(m)headings.push({level:m[1].length,text:m[2],line:i+1})}}unclosed=fence;return{lines:lines.length,chars:text.length,headings,images,unclosed}}
-function render(){let list=$("#filelist");list.innerHTML="";books.forEach((b,i)=>{let el=document.createElement("div");el.className="file"+(i===active?" active":"");el.innerHTML='<div class="filename"></div><div class="meta"></div>';el.querySelector(".filename").textContent=b.name;el.querySelector(".meta").textContent=(b.size/1024).toFixed(1)+" KB · "+b.report.chars+" 字符";el.onclick=()=>{active=i;render()};list.append(el)});$("#count").textContent=books.length;let b=books[active];$("#download").disabled=!b;$("#repair").disabled=true;if(!b){$("#content").innerHTML='<div class="empty">尚未选择文件</div>';$("#viewmeta").textContent="等待导入文件";["chars","images","headings"].forEach(x=>$("#"+x).textContent="—");return}$("#chars").textContent=b.report.chars.toLocaleString();$("#images").textContent=b.report.images.length;$("#headings").textContent=b.report.headings.length;$("#readstatus").textContent="已读取";$("#readstatus").className="ok";$("#prestatus").textContent="已完成";$("#prestatus").className="ok";$("#viewmeta").textContent=b.report.lines+" 行 · "+b.report.chars+" 字符";$("#viewtitle").textContent=b.name;let c=$("#content");c.textContent=tab==="source"?b.text:tab==="outline"?b.report.headings.map(h=>"  ".repeat(h.level-1)+"H"+h.level+"  "+h.text+"  (L"+h.line+")").join("\n")||"未识别到 Markdown 标题":JSON.stringify({line_count:b.report.lines,character_count:b.report.chars,h1_count:b.report.headings.filter(h=>h.level===1).length,heading_count:b.report.headings.length,unclosed_code_fence:b.report.unclosed,image_reference_count:b.report.images.length,image_references:b.report.images},null,2);document.querySelectorAll(".tab").forEach(x=>x.classList.toggle("active",x.dataset.tab===tab))}
-async function add(files){for(const file of files){if(!file.name.toLowerCase().endsWith(".md"))continue;let text=await file.text();books.push({name:file.name,size:file.size,text,report:inspect(text)})}active=Math.max(0,books.length-1);render()}
-$("#drop").onclick=()=>$("#files").click();$("#files").onchange=e=>{add(e.target.files);e.target.value=""};$("#drop").ondragover=e=>{e.preventDefault();$("#drop").style.background="#eef2ff"};$("#drop").ondragleave=()=>$("#drop").style.background="";$("#drop").ondrop=e=>{e.preventDefault();$("#drop").style.background="";add(e.dataTransfer.files)};$("#clear").onclick=()=>{books=[];active=0;render()};document.querySelectorAll(".tab").forEach(x=>x.onclick=()=>{tab=x.dataset.tab;render()});$("#download").onclick=()=>{let b=books[active];if(!b)return;let a=document.createElement("a"),url=URL.createObjectURL(new Blob([b.text],{type:"text/markdown;charset=utf-8"}));a.href=url;a.download=b.name.replace(/\.md$/i,"")+".source-copy.md";a.click();URL.revokeObjectURL(url)};render();
-</script></body></html>
+(function(){
+  "use strict";
+  var formats={
+    md:{label:"Markdown",priority:"P0",adapter:"markdown-native",product:"ebook-md-repair",state:"waiting",stage:"待修复执行"},
+    epub:{label:"EPUB",priority:"P0",adapter:"epub-native",product:"ebook-md-repair",state:"waiting",stage:"待转换执行"},
+    txt:{label:"TXT",priority:"P1",adapter:"txt-native（待实现）",product:"ebook-md-repair",state:"waiting",stage:"待接入 Adapter"},
+    docx:{label:"DOCX",priority:"P1",adapter:"docx-workflow-a",product:"ebook-md-repair",state:"waiting",stage:"待接入任务编排"},
+    html:{label:"HTML",priority:"P1",adapter:"html-pandoc（待实现）",product:"ebook-md-repair",state:"waiting",stage:"待接入 Adapter"},
+    htm:{label:"HTML",priority:"P1",adapter:"html-pandoc（待实现）",product:"ebook-md-repair",state:"waiting",stage:"待接入 Adapter"},
+    mobi:{label:"MOBI",priority:"P2",adapter:"calibre-import（候选）",product:"ebook-md-repair",state:"unsupported",stage:"Calibre 未配置"},
+    azw3:{label:"AZW3",priority:"P2",adapter:"calibre-import（候选）",product:"ebook-md-repair",state:"unsupported",stage:"Calibre 未配置"},
+    fb2:{label:"FB2",priority:"P2",adapter:"calibre-import（候选）",product:"ebook-md-repair",state:"unsupported",stage:"Calibre 未配置"},
+    pdf:{label:"PDF",priority:"独立产品",adapter:"pdf-workflow-delegator",product:"pdf-to-markdown",state:"pdf",stage:"交由独立 PDF Workflow"}
+  };
+  var items=[],activeId=null,activeTab="info",activeFilter="all",nextId=1;
+  var $=function(id){return document.getElementById(id);};
+  var fileInput=$("fileInput"),dropzone=$("dropzone");
+  function extension(name){var i=name.lastIndexOf(".");return i<0?"":name.slice(i+1).toLowerCase();}
+  function sizeText(bytes){if(bytes<1024)return bytes+" B";if(bytes<1048576)return (bytes/1024).toFixed(1)+" KB";return (bytes/1048576).toFixed(2)+" MB";}
+  function classify(file){
+    var ext=extension(file.name),meta=formats[ext];
+    if(!meta)return {format:"未知",extension:ext||"无扩展名",priority:"—",adapter:"—",product:"—",state:"unsupported",stage:"不支持的文件格式",reason:"当前工作台没有登记此扩展名对应的 Adapter。"};
+    if(meta.state==="pdf")return Object.assign({},meta,{format:meta.label,extension:ext,reason:"PDF 使用独立 productId=pdf-to-markdown，不会合并到 ebook-md 任务。"});
+    if(meta.priority==="P2")return Object.assign({},meta,{format:meta.label,extension:ext,reason:"已识别为 P2 候选格式，但当前未配置 Calibre 执行器。不会尝试绕过 DRM。"});
+    return Object.assign({},meta,{format:meta.label,extension:ext,reason:"格式由扩展名初步识别；真实内容签名、安全检查和 Adapter 可用性须由本地宿主再次确认。"});
+  }
+  async function previewText(file,ext){
+    if(["md","txt","html","htm"].indexOf(ext)<0)return {text:null,note:"二进制来源；当前浏览器预览不解析此格式。"};
+    if(file.size>2097152)return {text:null,note:"文件超过 2 MB，预览不读取全文；源文件未被修改。"};
+    try{
+      var text=await file.text(),note="";
+      if(text.indexOf("\uFFFD")>=0)note="浏览器 UTF-8 试读出现替换字符；编码尚未由 TXT/HTML Adapter 验证。";
+      else if(ext==="txt")note="仅按 UTF-8 试读原文；正式编码识别仍须由 Adapter 执行。";
+      else if(ext==="html"||ext==="htm")note="显示的是原始 HTML 源码，不会执行或渲染 HTML。";
+      else note="原始 Markdown 预览；尚未执行修复。";
+      if(text.length>500000){text=text.slice(0,500000);note+=" 预览最多显示前 500,000 个字符，源文件未被截断。";}
+      return {text:text,note:note};
+    }catch(e){return {text:null,note:"无法读取文本预览："+String(e&&e.message||e)};}
+  }
+  async function addFiles(fileList){
+    var list=Array.prototype.slice.call(fileList||[]);
+    for(var i=0;i<list.length;i++){
+      var file=list[i],meta=classify(file),ext=extension(file.name),preview=await previewText(file,ext);
+      items.push({id:nextId++,file:file,meta:meta,preview:preview.text,previewNote:preview.note});
+    }
+    if(!activeId&&items.length)activeId=items[0].id;
+    render();
+  }
+  function activeItem(){return items.find(function(x){return x.id===activeId;})||null;}
+  function visibleItems(){return items.filter(function(x){return activeFilter==="all"||x.meta.state===activeFilter;});}
+  function renderQueue(){
+    var root=$("queue");root.textContent="";
+    var visible=visibleItems();
+    if(!visible.length){var empty=document.createElement("div");empty.className="queue-empty";empty.textContent=items.length?"当前筛选没有文件":"拖入一本或多本电子书，开始建立处理队列";root.appendChild(empty);}
+    visible.forEach(function(item){
+      var row=document.createElement("div");row.className="file-row"+(item.id===activeId?" active":"");
+      var body=document.createElement("div");body.style.minWidth="0";
+      var name=document.createElement("div");name.className="file-name";name.textContent=item.file.name;
+      var meta=document.createElement("div");meta.className="file-meta";meta.textContent=item.meta.format+" · "+sizeText(item.file.size)+" · "+item.meta.priority;
+      var state=document.createElement("div");state.className="file-status "+item.meta.state;state.textContent=item.meta.stage;
+      body.appendChild(name);body.appendChild(meta);body.appendChild(state);
+      var remove=document.createElement("button");remove.className="remove";remove.type="button";remove.setAttribute("aria-label","移除 "+item.file.name);remove.textContent="×";
+      remove.addEventListener("click",function(event){event.stopPropagation();items=items.filter(function(x){return x.id!==item.id;});if(activeId===item.id)activeId=items.length?items[0].id:null;render();});
+      row.appendChild(body);row.appendChild(remove);
+      row.addEventListener("click",function(){activeId=item.id;activeTab="info";render();});
+      root.appendChild(row);
+    });
+    $("fileCount").textContent=items.length+" 个文件";
+    $("queueSummary").textContent=items.length?items.filter(function(x){return x.meta.state==="waiting";}).length+" 待执行 · "+items.filter(function(x){return x.meta.state==="pdf";}).length+" PDF · "+items.filter(function(x){return x.meta.state==="unsupported";}).length+" 未接入":"尚未导入";
+  }
+  function setDetail(id,value){$(id).textContent=value;}
+  function renderDetails(item){
+    var has=!!item,meta=has?item.meta:null;
+    setDetail("metricSize",has?sizeText(item.file.size):"—");
+    setDetail("metricPriority",has?meta.priority:"—");
+    setDetail("metricImages","未检查");
+    setDetail("metricValidation","未执行");
+    setDetail("detailFormat",has?meta.format:"—");
+    setDetail("detailProduct",has?meta.product:"—");
+    setDetail("detailAdapter",has?meta.adapter:"—");
+    setDetail("detailAdapterVersion","未执行");
+    setDetail("detailModel","未调用");
+    setDetail("detailStage",has?meta.stage:"未创建任务");
+    setDetail("detailAttempt",has?"尚未创建":"—");
+    setDetail("detailHash","待宿主计算");
+    $("downloadSource").disabled=!has;
+    $("createTask").disabled=true;
+    $("cancelTask").disabled=true;
+    $("retryTask").disabled=true;
+    $("selectedSubtitle").textContent=has?item.file.name+" · "+meta.format+" · "+sizeText(item.file.size):"选择文件后查看来源、格式候选和处理准备情况";
+  }
+  function outlineFor(markdown){
+    if(!markdown)return "当前文件没有可用的 Markdown 原文预览。";
+    var lines=markdown.split(/\r?\n/),result=[],fence=false;
+    lines.forEach(function(line,index){
+      if(/^\s*(?:\x60\x60\x60|~~~)/.test(line)){fence=!fence;return;}
+      if(fence)return;
+      var match=/^(#{1,6})\s+(.+?)\s*$/.exec(line);
+      if(match)result.push("  ".repeat(match[1].length-1)+"H"+match[1].length+"  "+match[2]+"  (L"+(index+1)+")");
+    });
+    return result.length?result.join("\n"):"没有识别到 Markdown 标题行；这不是语义标题缺失的最终判断。";
+  }
+  function viewFor(item){
+    if(!item)return {title:"工作区说明",meta:"尚无执行结果",text:"导入文件后，这里会显示文件信息和可用的预览。\n转换、修复和 Diff 只有在真实执行器返回结果后才会出现。",note:"不会把原始文件当作已转换结果；不会生成模拟进度或虚构成功状态。"};
+    var m=item.meta,f=item.file,base="文件："+f.name+"\n格式候选："+m.format+"\n优先级："+m.priority+"\nAdapter："+m.adapter+"\nProduct ID："+m.product+"\n文件大小："+sizeText(f.size)+"\n修改时间："+(f.lastModified?new Date(f.lastModified).toLocaleString():"未知")+"\n当前状态："+m.stage+"\n\n"+m.reason;
+    if(activeTab==="info")return {title:"文件信息",meta:"格式候选 · 未创建任务",text:base,note:"扩展名识别不等于内容签名确认；宿主执行前仍需检查 MIME、文件头、压缩包和安全限制。"};
+    if(activeTab==="source")return {title:"原始文件预览",meta:item.preview===null?"当前格式不提供文本预览":"浏览器文本试读",text:item.preview===null?base+"\n\n"+item.previewNote:item.preview,note:item.previewNote};
+    if(activeTab==="converted")return {title:"转换后的 Markdown",meta:"尚未转换",text:"尚无真实转换结果。\n\n当前 Adapter 状态："+m.adapter+"\n\n只有本地执行宿主实际完成转换并返回结果后，才会在此显示 Canonical Markdown。",note:"不使用 Mock 或预设文本冒充转换结果。"};
+    if(activeTab==="repaired")return {title:"修复后的 Markdown",meta:"尚未修复",text:"尚未调用 Repair Engine。\n\n待接入现有 Markdown Skill、模型路由、结构守卫和差异记录。",note:"模型路由未调用；不显示虚构模型名或修复数量。"};
+    if(activeTab==="diff")return {title:"原文与结果 Diff",meta:"尚无 Diff",text:"尚无原始转换结果和修复结果，不能生成有意义的 Diff。",note:"Diff 必须由真实输入与真实输出计算。"};
+    if(activeTab==="outline")return {title:"章节大纲",meta:"原始标题候选",text:m.format==="Markdown"?outlineFor(item.preview):"章节大纲将在真实转换完成后生成。\n\n当前不会仅根据文件名或扩展名推断章节。",note:"Markdown 这里仅展示原文中的标题行，不代表语义层级验收通过。"};
+    return {title:"图片与资源",meta:"尚未提取",text:"尚未执行资源提取。\n\n转换后需要记录图片引用顺序、重复次数、相对路径、文件存在性和 SHA-256。\n\nMarkdown 原始图片路径必须守恒；其他格式提取出的图片必须建立来源映射。",note:"没有执行图片审计，因此不能显示“图片守恒通过”。"};
+  }
+  function renderView(item){
+    var view=viewFor(item);
+    $("viewerTitle").textContent=view.title;
+    $("viewerMeta").textContent=view.meta;
+    $("viewerContent").textContent=view.text;
+    $("viewerNote").textContent=view.note;
+    document.querySelectorAll(".tab").forEach(function(tab){tab.classList.toggle("active",tab.dataset.tab===activeTab);});
+  }
+  function render(){
+    renderQueue();
+    var item=activeItem();
+    renderDetails(item);
+    renderView(item);
+    document.querySelectorAll(".filter").forEach(function(button){button.classList.toggle("active",button.dataset.filter===activeFilter);});
+  }
+  fileInput.addEventListener("change",function(){addFiles(fileInput.files);fileInput.value="";});
+  dropzone.addEventListener("dragover",function(event){event.preventDefault();dropzone.classList.add("drag");});
+  dropzone.addEventListener("dragleave",function(){dropzone.classList.remove("drag");});
+  dropzone.addEventListener("drop",function(event){event.preventDefault();dropzone.classList.remove("drag");addFiles(event.dataTransfer.files);});
+  $("clearQueue").addEventListener("click",function(){items=[];activeId=null;render();});
+  $("downloadSource").addEventListener("click",function(){
+    var item=activeItem();if(!item)return;
+    var url=URL.createObjectURL(item.file),link=document.createElement("a");
+    link.href=url;link.download=item.file.name;document.body.appendChild(link);link.click();link.remove();
+    window.setTimeout(function(){URL.revokeObjectURL(url);},1000);
+  });
+  $("filters").addEventListener("click",function(event){
+    var button=event.target.closest("button[data-filter]");if(!button)return;
+    activeFilter=button.dataset.filter;
+    if(activeId&&!items.some(function(x){return x.id===activeId&&(activeFilter==="all"||x.meta.state===activeFilter);}))activeId=null;
+    if(!activeId){var first=visibleItems()[0];activeId=first?first.id:null;}
+    render();
+  });
+  $("tabs").addEventListener("click",function(event){
+    var button=event.target.closest("button[data-tab]");if(!button)return;
+    activeTab=button.dataset.tab;renderView(activeItem());
+  });
+  render();
+})();
+</script>
+</body>
+</html>

@@ -95,4 +95,4 @@ def test_invalid_docx_does_not_publish_empty_package(tmp_path: Path):
     result = _cli('workflow_a_source_runner.py', '--source', source, '--output-root', output, '--execute')
     assert result.returncode == 2
     assert json.loads(result.stdout)['status'] == 'failed'
-    assert not list(output.iterdir())
+    # The shared task runner may create its internal lock directory before source validation.\n    # That directory is not a published reader package or conversion output.\n    published = [item for item in output.iterdir() if item.name != '.pdf-task-locks']\n    assert not published

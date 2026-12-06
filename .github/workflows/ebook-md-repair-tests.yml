@@ -1,0 +1,28 @@
+name: ebook-md-repair-tests
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "adapters/ebook_md_repair.py"
+      - "adapters/markdown_post_merge_formatter.py"
+      - "adapters/markdown_model_router.py"
+      - "tests/test_ebook_md_repair.py"
+      - ".github/workflows/ebook-md-repair-tests.yml"
+  pull_request:
+    paths:
+      - "adapters/ebook_md_repair.py"
+      - "adapters/markdown_post_merge_formatter.py"
+      - "adapters/markdown_model_router.py"
+      - "tests/test_ebook_md_repair.py"
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Run ebook-md repair unit tests
+        run: python -m unittest tests.test_ebook_md_repair -v

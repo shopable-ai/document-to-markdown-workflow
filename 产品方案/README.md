@@ -69,10 +69,10 @@
 
 - **T1 已完成：** 已核对 Markdown、EPUB、DOCX、PDF 的现有 Skill、Adapter、测试、合同和 CI；确认 TXT/HTML 尚无独立 Adapter。
 - **T2 已完成：** 已确定 Input Adapter → Canonical Markdown → Repair Engine → Independent Validator → Export；采用 Markdown + 轻量 sidecar，不引入大型 AST。
-- **T3 未完成：** 当前工作台仍是 Markdown 预览，尚未形成多格式真实任务交互。
-- **T4 未完成：** 尚未完成 P0 EPUB 复杂结构和 TXT/DOCX 的真实转换 POC。
+- **T3 预览完成：** 多格式三栏工作台已实现浏览器 Smoke 11/11；尚未连接真实 Runner。
+- **T4 部分完成：** 已有 MD fixture、EPUB Pandoc CLI POC 和 DOCX/Pandoc/OOXML 测试；仍需真实出版物样本、AnyDoc 比较和生产级校验。
 - **T5 未完成：** 尚无本轮真实 Ollama/在线模型调用证据。
-- **T6 未完成：** 尚未建立覆盖多格式、批量、取消、重试、安全和 ZIP 的端到端 CI。
+- **T6 部分完成：** 浏览器 Smoke 和格式转换 POC 已进入 CI；后端批量、取消、重试、安全、ZIP 和真实模型 E2E 尚未完成。
 
 设计阶段和真实工程阶段均以 95/100 为通过门槛。不能把设计文件、模拟进度、Mock 模型或静态代码审计当作工程验收通过。
 

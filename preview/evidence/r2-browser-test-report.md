@@ -59,17 +59,18 @@ At 320 × 568, the directory modal measured 284 × 351px at x=18, y≈108 and st
 - Demo task changes are in-memory and reset on a fresh page load.
 - The sandbox blocked direct `file://` and localhost navigation (`ERR_BLOCKED_BY_ADMINISTRATOR`); the HTML was instead loaded into Chromium using Playwright `page.set_content`, and all listed interactions ran in that browser context. Direct navigation from a normal browser file picker was therefore not independently verified in this session.
 
-## Screenshots
+## Reference image and screenshots
 
-The delivery includes:
-- `pdf-to-markdown-workbench-r2-test.png` — desktop 1672 × 941
-- `pdf-to-markdown-workbench-r2-mobile-test.png` — mobile 390 × 844
-- `pdf-to-markdown-workbench-r2-mobile-320-test.png` — narrow mobile 320 × 568
+- Source attachment: `macOS风格 PDF 转 Markdown 工作台.webp` (1672 × 941). The named ZIP was not present in this turn; the supplied WEBP itself was used as the source.
+- Reference PNG: `preview/pdf-to-markdown-workbench-reference.png` (1672 × 941), converted directly from the supplied WEBP without redesigning or recoloring it.
+- Desktop screenshot: `preview/evidence/pdf-to-markdown-workbench-r2-desktop.png` (1672 × 941).
+- Mobile screenshot: `preview/evidence/pdf-to-markdown-workbench-r2-mobile.png` (390 × 844).
+- Narrow mobile screenshot: `preview/evidence/pdf-to-markdown-workbench-r2-mobile-320.png` (320 × 568).
 
-These screenshots were generated from Chromium. They are attached with this delivery; the GitHub binary screenshot upload is separate from this text report.
+All three Chromium screenshots and the reference PNG are committed as binary files in the repository and were fetched back successfully from `main`. The reference PNG also rendered from the fetched repository bytes.
 
 ## Overall result
 
-**UI implementation and tested interactions: PASS for the Demo scope.**
+**UI implementation, reference PNG storage, and tested Demo interactions: PASS for the requested preview scope.**
 
-The result is not a production PDF converter and must not be presented as one. The separate reference PNG binary upload is tracked as a delivery item; do not mark that item complete until the exact 1672 × 941 PNG is visible and opens from the repository.
+The result is not a production PDF converter and must not be presented as one. The reference PNG, standalone HTML, browser screenshots, and this report are all present on `main`. The protected `preview/single-pdf-to-markdown.html` file remains unchanged.

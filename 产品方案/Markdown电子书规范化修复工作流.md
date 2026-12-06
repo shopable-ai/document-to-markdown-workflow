@@ -409,6 +409,7 @@ Markdown 输入可以跳过 converting，直接进入 normalizing。没有真实
 - EPUB/DOCX 转换 POC：新增 `adapters/epub_pandoc_poc.py`、`tests/test_epub_pandoc_poc.py`、P0 Markdown fixture 和 `.github/workflows/ebook-md-conversion-poc.yml`。Pandoc 对合法 EPUB fixture 执行真实 CLI 转换，提取图片并生成 Markdown；报告明确标记 source map 和独立验收尚未完成。
 - DOCX 复用既有 Workflow A/Pandoc/OOXML Validator。CI 首轮发现一个旧测试把共享 `.pdf-task-locks` 内部目录误认为读者输出；仅修正测试断言，不修改 PDF Runtime 或转换逻辑。
 - 当前已知成功的转换 POC Run：[47660339625](https://github.com/shopable-ai/document-to-markdown-workflow/actions/runs/47660339625)。后续加强结构断言的运行以最新 Actions 状态为准。
+- 该绿灯运行发生在 EPUB 结构断言与 FB2 UI 覆盖的后续增强提交之前；这些增强已推送，但本次回执未能确认其最新 CI 结果。不得把上一轮绿灯冒充最新提交验收。
 
 ## 12. 设计验收门槛与评审规则
 

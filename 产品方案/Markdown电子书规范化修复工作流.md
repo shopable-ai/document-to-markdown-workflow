@@ -15,7 +15,7 @@
 本轮明确三个边界：
 
 1. EPUB、DOCX、TXT、HTML、Markdown 等格式由各自 Adapter 处理；转换和修复不能混成一个模块。
-2. PDF 只通过适配接口委派给现有 PDF Workflow，任务身份仍为 productId=\`pdf-to-markdown\`，不在 ebook-md 内重新实现 PDF 解析、OCR 或页面视觉重建。
+2. PDF 只通过适配接口委派给现有 PDF Workflow，任务身份仍为 productId=`pdf-to-markdown`，不在 ebook-md 内重新实现 PDF 解析、OCR 或页面视觉重建。
 3. Markdown 是阅读与后续知识处理的交付格式；知识资产、RAG、知识图谱、Book-to-Skill 均属于下游独立工作流。
 
 最终产品目标是：**拖入受支持格式的电子书后，用户无需手动复制提示词或逐本上传 ChatGPT；系统能够真实地识别、转换、规范化、修复、验收和导出，并保留原始来源及复核证据。**
@@ -28,16 +28,16 @@
 
 ### 1.2 原始 705 行规范恢复
 
-仓库原先的 README 已经引用 \`prompts/ebook-md-电子书格式内容修复-完整版.md\`，但 main 文件树中缺少该文件；当时存在的通用版不能冒充用户上传的原始完整版。
+仓库原先的 README 已经引用 `prompts/ebook-md-电子书格式内容修复-完整版.md`，但 main 文件树中缺少该文件；当时存在的通用版不能冒充用户上传的原始完整版。
 
 本轮已将当前会话上传的原始文件逐字恢复至该路径，并在写入后重新读取仓库文件与上传源进行全文字符串比较，结果完全一致。
 
 | 属性 | 实测 |
 |---|---:|
-| 文件 | \`prompts/ebook-md-电子书格式内容修复-完整版.md\` |
+| 文件 | `prompts/ebook-md-电子书格式内容修复-完整版.md` |
 | 逻辑行数 | 705 |
 | 字节数 | 27,139 |
-| SHA-256 | \`f6581bff7c58bc0cde9601297314a247f67203e9875d2f116f2f603fa5ec768e\` |
+| SHA-256 | `f6581bff7c58bc0cde9601297314a247f67203e9875d2f116f2f603fa5ec768e` |
 | 上传源与仓库副本 | 全文一致 |
 
 该文件是整书 Markdown 修复规则的原始来源。后续修改 Skill 时应做规则映射和差异审查，不得重建、缩写或用其他版本覆盖它。
@@ -46,28 +46,28 @@
 
 | 领域 | 当前资产 | 真实职责与可复用结论 |
 |---|---|---|
-| 整书 Markdown 规则 | \`skills/markdown-format-repair/SKILL.md\` | 复用为整书修复政策基线；需与原始 705 行文件做规则映射 |
-| 页面单元修复规则 | \`skills/markdown-content-repair/SKILL.md\` | 输入、页标记和写回边界针对页面单元；不能直接当整书 Adapter |
-| 模型路由 | \`adapters/markdown_model_router.py\`、\`config/markdown-post-merge-models.toml\` | 已有 LAN Ollama、LAN SSH Ollama、Codex 等路由配置；配置不等于模型当前可用 |
-| 保守格式化 | \`adapters/markdown_post_merge_formatter.py\` | 可复用确定性整理和模型格式化；仍需整书级独立守卫 |
-| 整书入口 | \`adapters/ebook_md_repair.py\` | 现有独立入口只接收 .md；已有哈希、图片引用序列、代码围栏和正文长度守卫 |
-| Markdown 单元测试 | \`tests/test_ebook_md_repair.py\` | 4 项基础测试；测试用 fake formatter 替代真实模型，不能作为真实 AI 证据 |
-| EPUB Skill | \`skills/native-epub-to-markdown/SKILL.md\` | AnyDoc 优先、本地 OPF/XHTML 脚本兜底 |
-| EPUB 转换器 | \`skills/native-epub-to-markdown/scripts/epub_to_markdown.py\` | Python 标准库读取 OPF、spine、XHTML、导航与图片 |
-| EPUB 测试 | \`tests/test_native_epub_to_markdown.py\` | 1 个程序生成的 EPUB fixture，执行本地转换；目前未纳入 ebook-md 专项 CI |
-| DOCX 转换 | \`adapters/workflow_a_docx.py\` | 已有 Pandoc JSON AST、图片导出和暂存发布 |
-| DOCX 独立校验 | \`adapters/validate_docx_markdown.py\` | 比较 OOXML 正文、表格数量、图片顺序与字节；无法确认的对象进入 review |
-| DOCX Skill / 测试 | \`skills/docx-structure-extraction/SKILL.md\`、\`tests/test_workflow_a_docx.py\` | 现有 Workflow A DOCX 路线；测试依赖本机 Pandoc，缺失时跳过 |
-| 原生结构模型 | \`contracts/native-content-model.yaml\` | A2 原生提取的结构证据合同；可选复用，不是所有电子书必须经过的大型 AST |
-| PDF 读者包合同 | \`contracts/reader-markdown-output-layout.yaml\` | Workflow A 读者包规则；不应直接把其 PDF 专用目录要求强加给 ebook-md |
-| PDF 工作台 | \`preview/index.html\` | 保留原 PDF 工作台及其入口，不改写成 ebook-md |
-| ebook-md 预览 | \`preview/ebook-md-workbench.html\` | 当前以 Markdown 文件导入、预检和本地预览为主；不是多格式真实执行服务 |
+| 整书 Markdown 规则 | `skills/markdown-format-repair/SKILL.md` | 复用为整书修复政策基线；需与原始 705 行文件做规则映射 |
+| 页面单元修复规则 | `skills/markdown-content-repair/SKILL.md` | 输入、页标记和写回边界针对页面单元；不能直接当整书 Adapter |
+| 模型路由 | `adapters/markdown_model_router.py`、`config/markdown-post-merge-models.toml` | 已有 LAN Ollama、LAN SSH Ollama、Codex 等路由配置；配置不等于模型当前可用 |
+| 保守格式化 | `adapters/markdown_post_merge_formatter.py` | 可复用确定性整理和模型格式化；仍需整书级独立守卫 |
+| 整书入口 | `adapters/ebook_md_repair.py` | 现有独立入口只接收 .md；已有哈希、图片引用序列、代码围栏和正文长度守卫 |
+| Markdown 单元测试 | `tests/test_ebook_md_repair.py` | 4 项基础测试；测试用 fake formatter 替代真实模型，不能作为真实 AI 证据 |
+| EPUB Skill | `skills/native-epub-to-markdown/SKILL.md` | AnyDoc 优先、本地 OPF/XHTML 脚本兜底 |
+| EPUB 转换器 | `skills/native-epub-to-markdown/scripts/epub_to_markdown.py` | Python 标准库读取 OPF、spine、XHTML、导航与图片 |
+| EPUB 测试 | `tests/test_native_epub_to_markdown.py` | 1 个程序生成的 EPUB fixture，执行本地转换；目前未纳入 ebook-md 专项 CI |
+| DOCX 转换 | `adapters/workflow_a_docx.py` | 已有 Pandoc JSON AST、图片导出和暂存发布 |
+| DOCX 独立校验 | `adapters/validate_docx_markdown.py` | 比较 OOXML 正文、表格数量、图片顺序与字节；无法确认的对象进入 review |
+| DOCX Skill / 测试 | `skills/docx-structure-extraction/SKILL.md`、`tests/test_workflow_a_docx.py` | 现有 Workflow A DOCX 路线；测试依赖本机 Pandoc，缺失时跳过 |
+| 原生结构模型 | `contracts/native-content-model.yaml` | A2 原生提取的结构证据合同；可选复用，不是所有电子书必须经过的大型 AST |
+| PDF 读者包合同 | `contracts/reader-markdown-output-layout.yaml` | Workflow A 读者包规则；不应直接把其 PDF 专用目录要求强加给 ebook-md |
+| PDF 工作台 | `preview/index.html` | 保留原 PDF 工作台及其入口，不改写成 ebook-md |
+| ebook-md 预览 | `preview/ebook-md-workbench.html` | 当前以 Markdown 文件导入、预检和本地预览为主；不是多格式真实执行服务 |
 
 ### 1.4 已确认的实现缺口
 
 **Markdown 修复：**
 
-- 现有 \`ebook_md_repair.py\` 只接受一个显式选择的 .md 文件，不是多格式任务调度器。
+- 现有 `ebook_md_repair.py` 只接受一个显式选择的 .md 文件，不是多格式任务调度器。
 - 当前图片守卫主要通过正则收集常见内联图片引用；不能完整覆盖所有 CommonMark 图片语法、HTML 图片和资源文件哈希。
 - 现有长度缩减阈值只是截断风险守卫，不是正文完整性证明。
 - 当前 4 项单元测试使用 fake formatter，不证明真实 Ollama、Codex 或在线模型已连通。
@@ -75,16 +75,16 @@
 **EPUB：**
 
 - 现有本地脚本能读取 EPUB 3 nav、OPF manifest、spine XHTML 和正文图片；测试覆盖书名、目录链接、章节、图片和注释。
-- \`render_block\` 对非 p 节点主要折叠为普通文本，当前没有可靠保留 ol/ul/li、table、pre/code、MathML 的专门转换逻辑。
+- `render_block` 对非 p 节点主要折叠为普通文本，当前没有可靠保留 ol/ul/li、table、pre/code、MathML 的专门转换逻辑。
 - 目录读取主要依赖 EPUB 3 nav，缺少完整 EPUB 2 NCX 回退。
 - 尚未看到 ZIP 成员数量、解压总量、压缩比、路径规范化等完整生产级资源限制。
-- \`--overwrite\` 会清理输出根下受管的 assets/evidence/reports；正式 Adapter 必须额外验证输出根与来源隔离，并采用受控 staging。
-- 当前 Skill 的 AnyDoc CLI 示例只写 Markdown；官方 AnyDoc 文档说明图片原始字节位于 document model，需使用 \`toDocument\` 路径或等效 API 提取。只执行 Markdown CLI 不能自动证明图片守恒。
+- `--overwrite` 会清理输出根下受管的 assets/evidence/reports；正式 Adapter 必须额外验证输出根与来源隔离，并采用受控 staging。
+- 当前 Skill 的 AnyDoc CLI 示例只写 Markdown；官方 AnyDoc 文档说明图片原始字节位于 document model，需使用 `toDocument` 路径或等效 API 提取。只执行 Markdown CLI 不能自动证明图片守恒。
 
 **DOCX：**
 
 - 已有较成熟的 Pandoc + OOXML 独立比较路径，可作为 P1 的主要复用对象，不另写第二套 DOCX 解析器。
-- 当前 \`workflow_a_docx.py\` 会把 \`reports/validation-result.json\` 写入其输出目录，而 Workflow A 的 reader-only 契约禁止读者包含 reports。ebook-md 必须把 reader package 和工程 evidence 分层，不能直接复制整个目录作为最终读者包。
+- 当前 `workflow_a_docx.py` 会把 `reports/validation-result.json` 写入其输出目录，而 Workflow A 的 reader-only 契约禁止读者包含 reports。ebook-md 必须把 reader package 和工程 evidence 分层，不能直接复制整个目录作为最终读者包。
 - 现有校验对公式、代码块、超链接、脚注和特殊对象的覆盖仍需扩展，不能只凭正文文本和图片比较宣称完整保真。
 
 **TXT / HTML：**
@@ -95,7 +95,7 @@
 
 **CI：**
 
-- \`.github/workflows/ebook-md-repair-tests.yml\` 当前只运行 \`test_ebook_md_repair.py\`。
+- `.github/workflows/ebook-md-repair-tests.yml` 当前只运行 `test_ebook_md_repair.py`。
 - EPUB fixture 测试和 DOCX 测试没有进入 ebook-md 的统一 CI 验收。
 - 本轮未运行本地测试、未执行真实 EPUB/DOCX 转换，也未调用真实 AI 模型；不能把静态审计写成测试通过。
 
@@ -115,19 +115,19 @@
 
 ### 2.2 工具选择依据
 
-1. **AnyDoc：** 当前 EPUB Skill 已经采用它作为首选。官方项目支持 EPUB、DOCX 等格式，采用 MIT 许可，Node 包要求 Node 20+；其统一文档模型能够暴露嵌入资产。POC 必须测试 \`toDocument\` 资产路径，而不只比较 Markdown 文本。CLI 首次运行会获取平台二进制，不应把每次 \`pnpm dlx\` 下载当作离线生产路线。  
+1. **AnyDoc：** 当前 EPUB Skill 已经采用它作为首选。官方项目支持 EPUB、DOCX 等格式，采用 MIT 许可，Node 包要求 Node 20+；其统一文档模型能够暴露嵌入资产。POC 必须测试 `toDocument` 资产路径，而不只比较 Markdown 文本。CLI 首次运行会获取平台二进制，不应把每次 `pnpm dlx` 下载当作离线生产路线。  
    参考：[AnyDoc 项目与格式支持](https://github.com/firecrawl/anydoc)、[AnyDoc API 与资产模型](https://github.com/firecrawl/anydoc/blob/main/README.md)。
 
-2. **Pandoc：** 当前 DOCX 工程已经使用它。官方手册明确支持 HTML → Markdown，且有 \`--extract-media\`；可作为 DOCX 复用工具和 HTML Adapter 的首选候选。它不能保证任意复杂表格无损，官方项目也明确说明跨格式转换可能有损。Pandoc 为 GPL-2.0-or-later；优先检测用户/系统已安装的独立 CLI，不把大型运行时打包进 OpenDesk App。  
+2. **Pandoc：** 当前 DOCX 工程已经使用它。官方手册明确支持 HTML → Markdown，且有 `--extract-media`；可作为 DOCX 复用工具和 HTML Adapter 的首选候选。它不能保证任意复杂表格无损，官方项目也明确说明跨格式转换可能有损。Pandoc 为 GPL-2.0-or-later；优先检测用户/系统已安装的独立 CLI，不把大型运行时打包进 OpenDesk App。  
    参考：[Pandoc User’s Guide](https://pandoc.org/MANUAL.html)、[Pandoc README 与限制](https://github.com/jgm/pandoc)。
 
 3. **TXT 编码：** 优先 BOM、严格 UTF-8，再使用可选 charset-normalizer 给出候选编码。该库是 MIT、纯 Python，但编码检测属于启发式；短文本、混合语言或相近编码不能被强制判定。低置信或多候选应让用户确认编码，不得使用替换字符静默吞掉原文。  
    参考：[charset-normalizer](https://github.com/jawah/charset_normalizer)。
 
-4. **Calibre：** 官方 \`ebook-convert\` 支持 AZW/AZW3、MOBI、FB2、EPUB、HTML、TXT、DOCX 等输入，适合 P2 作为可选外部格式桥接器。Calibre 是 GPL-3.0；官方 FAQ 明确指出可自由使用其转换结果，但不能把其代码或库嵌入闭源软件而不遵守 GPL。第一阶段不随 App 分发 Calibre，只检测外部可执行文件并调用独立进程。  
+4. **Calibre：** 官方 `ebook-convert` 支持 AZW/AZW3、MOBI、FB2、EPUB、HTML、TXT、DOCX 等输入，适合 P2 作为可选外部格式桥接器。Calibre 是 GPL-3.0；官方 FAQ 明确指出可自由使用其转换结果，但不能把其代码或库嵌入闭源软件而不遵守 GPL。第一阶段不随 App 分发 Calibre，只检测外部可执行文件并调用独立进程。  
    参考：[Calibre 支持格式与转换 CLI](https://manual.calibre-ebook.com/faq.html)、[ebook-convert](https://manual.calibre-ebook.com/en/generated/en/ebook-convert.html)、[Calibre 许可说明](https://manual.calibre-ebook.com/faq.html#how-is-calibre-licensed)。
 
-5. **Beautiful Soup：** 可用 Python 内置 \`html.parser\`，也可接 lxml/html5lib；不同 parser 对损坏 HTML 的树结构可能不同。它是解析库，不替代 Markdown 序列化和媒体守恒校验。因此本阶段优先复用 Pandoc，Beautiful Soup/lxml 只作为后续 HTML 解析增强候选。  
+5. **Beautiful Soup：** 可用 Python 内置 `html.parser`，也可接 lxml/html5lib；不同 parser 对损坏 HTML 的树结构可能不同。它是解析库，不替代 Markdown 序列化和媒体守恒校验。因此本阶段优先复用 Pandoc，Beautiful Soup/lxml 只作为后续 HTML 解析增强候选。  
    参考：[Beautiful Soup Parser 说明](https://www.crummy.com/software/BeautifulSoup/bs4/doc/)。
 
 ### 2.3 DRM 与不支持格式
@@ -189,12 +189,12 @@ PDF 分支只在工作台层面统一展示任务入口，不进入 ebook-md 的
 
 **Canonical 的正文主体就是 Markdown。** 额外只保存完成回溯和验收所必需的轻量结构：
 
-- \`canonical-manifest.json\`：书名、副标题、作者、语言、出版信息、来源格式、来源哈希、Adapter 版本。
-- \`source-map.json\`：Markdown 行区间与原始来源位置的映射。
-- \`asset-inventory.json\` 或 manifest 内资产节：资源路径、MIME、SHA-256、来源位置、出现次数。
-- \`review-items.json\`：不能高置信自动处理的内容及其来源定位。
+- `canonical-manifest.json`：书名、副标题、作者、语言、出版信息、来源格式、来源哈希、Adapter 版本。
+- `source-map.json`：Markdown 行区间与原始来源位置的映射。
+- `asset-inventory.json` 或 manifest 内资产节：资源路径、MIME、SHA-256、来源位置、出现次数。
+- `review-items.json`：不能高置信自动处理的内容及其来源定位。
 
-不复制一份完整 Markdown AST，也不让每个格式重复实现第二套正文存储。现有 \`contracts/native-content-model.yaml\` 可以给需要原生结构提取的 Adapter 提供候选证据，但不作为 TXT/MD/HTML 等所有格式的强制中间层。
+不复制一份完整 Markdown AST，也不让每个格式重复实现第二套正文存储。现有 `contracts/native-content-model.yaml` 可以给需要原生结构提取的 Adapter 提供候选证据，但不作为 TXT/MD/HTML 等所有格式的强制中间层。
 
 ### 4.2 必须保留的内容
 
@@ -268,10 +268,10 @@ ebook-md-<batch-id>.zip
 
 每种 Adapter 必须实现相同的生命周期接口：
 
-1. \`inspect(source)\`：检测格式、MIME、大小、SHA-256、加密/DRM、压缩资源风险和可支持能力。
-2. \`convert(source, staging, options)\`：在受控临时目录内转换，返回 Canonical Markdown、资产清单、来源映射和转换报告。
-3. \`cancel(taskId)\`：停止受管子进程或当前转换单元。
-4. \`cleanup(staging)\`：只清理本任务创建的临时资源，并保留失败证据。
+1. `inspect(source)`：检测格式、MIME、大小、SHA-256、加密/DRM、压缩资源风险和可支持能力。
+2. `convert(source, staging, options)`：在受控临时目录内转换，返回 Canonical Markdown、资产清单、来源映射和转换报告。
+3. `cancel(taskId)`：停止受管子进程或当前转换单元。
+4. `cleanup(staging)`：只清理本任务创建的临时资源，并保留失败证据。
 
 Adapter 不调用 AI，不修改原文件，不访问未授权路径，不静默丢弃无法表达的元素。Adapter 必须记录 id、version、实际工具版本、输入 hash 和转换结果 hash。
 
@@ -286,11 +286,11 @@ Adapter 不调用 AI，不修改原文件，不访问未授权路径，不静默
 
 优先复用：
 
-- \`skills/markdown-format-repair/SKILL.md\`
-- \`skills/markdown-content-repair/SKILL.md\`（只复用适用规则，不扩大页面输入合同）
-- \`adapters/markdown_model_router.py\`
-- \`adapters/markdown_post_merge_formatter.py\`
-- \`adapters/ebook_md_repair.py\`
+- `skills/markdown-format-repair/SKILL.md`
+- `skills/markdown-content-repair/SKILL.md`（只复用适用规则，不扩大页面输入合同）
+- `adapters/markdown_model_router.py`
+- `adapters/markdown_post_merge_formatter.py`
+- `adapters/ebook_md_repair.py`
 
 默认路由沿用现有配置的局域网 Ollama、LAN SSH Ollama、Codex 等路线。配置存在不代表当前服务可用；执行时必须记录真实 route、model、model version、调用结果和回退原因。
 
@@ -319,8 +319,8 @@ Validator 不依赖修复模型自报，至少检查：
 
 产品任务类型：
 
-- ebook-md：\`productId=ebook-md-repair\`
-- PDF：\`productId=pdf-to-markdown\`
+- ebook-md：`productId=ebook-md-repair`
+- PDF：`productId=pdf-to-markdown`
 
 每个文件创建独立 task；多个 task 通过 batchId 组织。这样不同格式可以批量拖入，但每个文件仍有自己的 Adapter、模型路线、失败证据和重试次数。
 
@@ -391,7 +391,7 @@ Markdown 输入可以跳过 converting，直接进入 normalizing。没有真实
 |---|---|---|
 | T1 多格式现有能力审计 | 已完成静态审计 | 当前 main 文件树、Skill、Adapter、Contract、Test、CI 已核对 |
 | 原始 705 行规范恢复 | 已完成 | 仓库文件与上传源全文一致 |
-| T2 统一产品架构 | 已形成设计基线 | 本文第 3–10 节与 \`contracts/ebook-md-workbench.yaml\` |
+| T2 统一产品架构 | 已形成设计基线 | 本文第 3–10 节与 `contracts/ebook-md-workbench.yaml` |
 | T3 多格式交互工作台 | 未完成 | 现有 preview 仍需改造；不能宣称多格式可执行 |
 | T4 多格式转换 POC | 未完成 | 必须真实运行 MD、EPUB、TXT/DOCX；EPUB 需覆盖列表、表格、代码、公式、图片、目录 |
 | T5 真实 AI 修复 POC | 未完成 | 必须真实调用 LAN Ollama/Mac96；在线回退单独授权 |

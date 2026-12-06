@@ -71,9 +71,9 @@ input_formats:
   - format: fb2
     extensions: [.fb2]
     priority: P2
-    adapter_id: calibre-import
-    conversion: calibre-to-intermediate-epub-or-html
-    dependencies: [optional-external-calibre]
+    adapter_id: pandoc-fb2
+    conversion: pandoc-to-gfm
+    dependencies: [optional-external-pandoc]
     status: candidate
   - format: pdf
     extensions: [.pdf]
@@ -238,6 +238,7 @@ task:
     - taskId
     - batchId
     - productId
+    - status
     - sourceFiles
     - sourceFormat
     - adapterId
@@ -257,6 +258,7 @@ task:
     taskId: stable_unique_task_identifier
     batchId: optional_group_identifier
     productId: ebook-md-repair
+    status: one_of_declared_task_states
     sourceFiles: one_or_more_explicitly_selected_source_file_records
     sourceFormat: detected_format_after_content_inspection
     adapterId: selected_adapter_identifier

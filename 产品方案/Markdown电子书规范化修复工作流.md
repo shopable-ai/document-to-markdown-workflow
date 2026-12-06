@@ -127,7 +127,7 @@
 4. **Calibre：** 官方 `ebook-convert` 支持 AZW/AZW3、MOBI、FB2、EPUB、HTML、TXT、DOCX 等输入，适合 P2 作为可选外部格式桥接器。Calibre 是 GPL-3.0；官方 FAQ 明确指出可自由使用其转换结果，但不能把其代码或库嵌入闭源软件而不遵守 GPL。第一阶段不随 App 分发 Calibre，只检测外部可执行文件并调用独立进程。  
    参考：[Calibre 支持格式与转换 CLI](https://manual.calibre-ebook.com/faq.html)、[ebook-convert](https://manual.calibre-ebook.com/en/generated/en/ebook-convert.html)、[Calibre 许可说明](https://manual.calibre-ebook.com/faq.html#how-is-calibre-licensed)。
 
-5. **Beautiful Soup：** 可用 Python 内置 `html.parser`，也可接 lxml/html5lib；不同 parser 对损坏 HTML 的树结构可能不同。它是解析库，不替代 Markdown 序列化和媒体守恒校验。因此本阶段优先复用 Pandoc，Beautiful Soup/lxml 只作为后续 HTML 解析增强候选。  
+5. **Beautiful Soup：** 可用 Python 内置 `html.parser`，也可接 lxml/html5lib；不同 parser 对损坏 HTML 的树结构可能不同。它是解析库，不替代 Markdown 序列化和媒体守恒校验。Beautiful Soup 4 为 MIT 许可；本阶段优先复用 Pandoc，Beautiful Soup/lxml 只作为后续 HTML 解析增强候选。参考：[Beautiful Soup 许可](https://github.com/deepin-community/beautifulsoup4/blob/master/LICENSE)。  
    参考：[Beautiful Soup Parser 说明](https://www.crummy.com/software/BeautifulSoup/bs4/doc/)。
 
 ### 2.3 DRM 与不支持格式

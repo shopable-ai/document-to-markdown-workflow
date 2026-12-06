@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import re
 import shutil
 import tempfile
 import unittest
@@ -75,12 +76,16 @@ class PandocEpubConversionPocTests(unittest.TestCase):
             self.assertIn("Beta item", markdown)
             self.assertIn("Step one", markdown)
             self.assertIn("Step two", markdown)
-            self.assertIn("Key", markdown)
-            self.assertIn("Value", markdown)
+            self.assertRegex(markdown, r"(?m)^\\s*[-*+]\\s+Alpha item")
+            self.assertRegex(markdown, r"(?m)^\\s*[-*+]\\s+Beta item")
+            self.assertRegex(markdown, r"(?m)^\\s*1\\.\\s+Step one")
+            self.assertRegex(markdown, r"(?m)^\\s*2\\.\\s+Step two")
+            self.assertRegex(markdown, r"(?m)^\\|.*Key.*\\|.*Value.*\\|$")
+            self.assertRegex(markdown, r"(?m)^\\|.*A.*\\|.*1.*\\|$")
             self.assertIn("https://example.com", markdown)
-            self.assertIn("print", markdown)
-            self.assertIn("x", markdown)
-            self.assertIn("y", markdown)
+            self.assertRegex(markdown, r"(?s)(?:\\x60\\x60\\x60|~~~)[^\\n]*\\nprint")
+            self.assertRegex(markdown, r"x\\s*=\\s*y")
+            self.assertRegex(markdown, r"!\\[[^\\]]*\\]\\(assets/")
             self.assertGreaterEqual(report["assetCount"], 1)
             self.assertTrue(report["assetInventory"])
             for asset in report["assetInventory"]:

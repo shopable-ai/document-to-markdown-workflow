@@ -1,0 +1,62 @@
+name: ebook-md-conversion-poc
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "adapters/ebook_md_repair.py"
+      - "adapters/epub_pandoc_poc.py"
+      - "adapters/workflow_a_docx.py"
+      - "adapters/validate_docx_markdown.py"
+      - "skills/native-epub-to-markdown/**"
+      - "tests/test_ebook_md_repair.py"
+      - "tests/test_native_epub_to_markdown.py"
+      - "tests/test_epub_pandoc_poc.py"
+      - "tests/test_workflow_a_docx.py"
+      - "tests/fixtures/ebook_md/**"
+      - ".github/workflows/ebook-md-conversion-poc.yml"
+  pull_request:
+    paths:
+      - "adapters/ebook_md_repair.py"
+      - "adapters/epub_pandoc_poc.py"
+      - "adapters/workflow_a_docx.py"
+      - "adapters/validate_docx_markdown.py"
+      - "skills/native-epub-to-markdown/**"
+      - "tests/test_ebook_md_repair.py"
+      - "tests/test_native_epub_to_markdown.py"
+      - "tests/test_epub_pandoc_poc.py"
+      - "tests/test_workflow_a_docx.py"
+      - "tests/fixtures/ebook_md/**"
+      - ".github/workflows/ebook-md-conversion-poc.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ebook-md-conversion-poc
+  cancel-in-progress: true
+
+jobs:
+  conversion-poc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install Pandoc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pandoc
+          pandoc --version
+      - name: Install test runner
+        run: python -m pip install --upgrade pytest
+      - name: Run Markdown, native EPUB, Pandoc EPUB and DOCX tests
+        run: |
+          python -m pytest -q \
+            tests/test_ebook_md_repair.py \
+            tests/test_native_epub_to_markdown.py \
+            tests/test_epub_pandoc_poc.py \
+            tests/test_workflow_a_docx.py

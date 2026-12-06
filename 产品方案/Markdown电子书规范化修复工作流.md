@@ -64,6 +64,7 @@
 | 原生结构模型 | `contracts/native-content-model.yaml` | A2 原生提取的结构证据合同；可选复用，不是所有电子书必须经过的大型 AST |
 | PDF 读者包合同 | `contracts/reader-markdown-output-layout.yaml` | Workflow A 读者包规则；不应直接把其 PDF 专用目录要求强加给 ebook-md |
 | PDF 工作台 | `preview/index.html` | 保留原 PDF 工作台及其入口，不改写成 ebook-md |
+| 既有本地工作台 | `workbench/server.py`、`workbench/app.js`、`workbench/index.html` | R3 只读观察已登记 PDF 集合；仅提供快照/事件，不支持 ebook-md 文件提交、转换、修复或取消；不能作为本产品后端 |
 | ebook-md 预览 | `preview/ebook-md-workbench.html` | 当前以 Markdown 文件导入、预检和本地预览为主；不是多格式真实执行服务 |
 
 ### 1.4 已确认的实现缺口
@@ -403,7 +404,32 @@ Markdown 输入可以跳过 converting，直接进入 normalizing。没有真实
 | T7 OpenDesk | 未开始 | T4–T6 通过后接入受控 Runner |
 | T8 Station | 预留 | 第一阶段不建设云端 SaaS |
 
-## 11.1 本轮 POC 与 CI 证据
+## 11.1 HTML 预览与业务逻辑的明确边界
+
+本轮对当前 main 的二次源码核对确认：`preview/ebook-md-workbench.html` 只有浏览器侧交互原型，不是已连接的业务工作台。
+
+- 文件拖放/选择、扩展名候选、文件列表、筛选、原文预览、标题候选和下载原始文件由页面 JavaScript 本地完成。
+- `createTask` 在渲染时始终保持 disabled；`cancelTask` 和 `retryTask` 也始终 disabled。
+- 页面没有调用 Python Adapter 的 HTTP/IPC 接口，没有 `fetch`、XHR、WebSocket、EventSource 或宿主消息桥接。
+- 转换 Markdown、修复 Markdown、Diff、图片资源、质量检查目前都是结果展示区域，不是已运行的业务功能。
+- 页面显示的格式优先级和 Adapter 名称是前端登记的候选信息，不代表文件内容签名已确认，也不代表 Adapter 已安装或可执行。
+
+因此，T3 只能标记为“浏览器交互预览完成”，不得标记为“工作台业务功能完成”或“端到端流程完成”。
+
+独立代码的真实范围：
+
+| 代码 | 已实现 | 未实现 |
+|---|---|---|
+| `adapters/ebook_md_repair.py` | 单本 .md 的修复编排入口，复用既有 formatter/model router；含基础守卫与报告 | 多格式 Adapter 调度、批量任务状态、HTML/桌面桥接、完整 Validator |
+| `adapters/epub_pandoc_poc.py` | 调用真实 Pandoc CLI，把 EPUB fixture 转为 Markdown 并提取资产、生成 hash 报告 | 生产级 EPUB 安全、来源映射、独立验收、任务队列、HTML 接入 |
+| `adapters/workflow_a_docx.py` | 既有 DOCX/Pandoc/OOXML 转换与校验 | ebook-md 专用包装和统一结果合同 |
+| TXT / HTML | 仅在 UI 中有扩展名候选和文本试读 | 尚无正式转换 Adapter |
+
+仓库中的 `workbench/` 是另一条既有 PDF 工作流：其 R3 本地服务只读已登记 PDF collection 的状态快照和事件，不能提交 ebook-md 任务。它与本轮 `preview/ebook-md-workbench.html` 没有连接关系。
+
+**下一阶段必须先做真实业务纵向切片：** 从 HTML 文件选择一个 .md → 受控本地 Runner 接收并校验 → 调用现有 `ebook_md_repair.py` → 保存输出/报告 → 把真实 task 状态与结果回传 HTML。该链路真实通过后，才扩展 EPUB Adapter；不能先把所有格式按钮做全，再假设后端自然存在。
+
+## 11.2 本轮 POC 与 CI 证据
 
 - 多格式工作台浏览器 Smoke：GitHub Actions Run [47659373011](https://github.com/shopable-ai/document-to-markdown-workflow/actions/runs/47659373011)，11/11 通过；Artifact ID 15991831934 保存桌面和窄屏截图及报告。
 - 该绿灯运行早于后续 FB2 P2 候选路由与对应测试用例；这项增量已推送，但本次回执未确认更新后的最新 UI CI 结果。
@@ -443,7 +469,7 @@ Markdown 输入可以跳过 converting，直接进入 normalizing。没有真实
 
 \[ (97+95+96+95+94+95+96+92) / 8 = 95.0 \]
 
-**阶段判断：有条件达到总体设计门槛，但尚未获得最终设计签字。** UI/UX（94）和商业产品（92）低于 95，必须继续改进；总分不能掩盖这两个维度。工程验收分暂不计算，因为 T5 真实模型、T6 后端端到端测试仍未完成。
+**阶段判断：设计阶段尚未通过 95 分门槛。** 虽然等权算术平均为 95.0，但 UI/UX（94）和商业产品（92）低于 95，按任务要求不能宣告通过；而且这只是基于源码和预览证据的内部模拟评审，不是外部专家签字。必须改进低于 95 的维度并重新评审。工程验收分暂不计算，因为 HTML 未连接真实任务后端、T5 真实模型和 T6 端到端测试仍未完成。
 
 ### 13.1 进入下一阶段前的阻塞项
 

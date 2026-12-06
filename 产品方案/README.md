@@ -1,4 +1,4 @@
-# PDF 转 Markdown 产品化方案
+# 文档转换产品方案与 Markdown 电子书修复工作台
 
 > 状态：产品化提案，待用户确认；不是当前转换需求基线，也不是已实现产品。
 > 研究快照：2026-12-06
@@ -56,7 +56,7 @@
 以上未决事项不得由实现代码、历史 UI 或 AI 推测自动关闭。
 
 
-## R1 执行与交互预览
+## ebook-md R1：Markdown 电子书规范化修复\n\nMarkdown 修复是独立产品任务，productId 为 `ebook-md-repair`，不复用 `pdf-to-markdown`。审计与执行合同见[Markdown 电子书规范化修复工作流](Markdown电子书规范化修复工作流.md)。交互入口为 `preview/index.html`，其 Markdown 工作台入口打开 `preview/ebook-md-workbench.html`。当前页面实现文件导入、预检和本地预览；Python 修复入口已建立，但尚未在受控本地宿主中完成端到端联调。\n\n## R1 执行与交互预览
 
 本轮源码审计和产品合同复核已形成独立记录：
 

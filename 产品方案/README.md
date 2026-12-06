@@ -65,11 +65,14 @@
 3. [原始 705 行 Markdown 电子书修复规范](../prompts/ebook-md-电子书格式内容修复-完整版.md)：逐字恢复的原始规则，不得由通用版替代。
 4. [手工提示词目录](../prompts/README.md)：简版、通用版、原始完整版及适用边界。
 
+
+**重要边界：** `preview/ebook-md-workbench.html` 目前只是前端交互原型；MD 修复、EPUB Pandoc 转换、DOCX Workflow 是独立代码资产，尚未通过本地 Runner 与 HTML 串成一次真实任务。仓库既有 `workbench/` 是 PDF collection 的只读观察工作台，不是 ebook-md 后端。
+
 ### ebook-md 当前阶段
 
 - **T1 已完成：** 已核对 Markdown、EPUB、DOCX、PDF 的现有 Skill、Adapter、测试、合同和 CI；确认 TXT/HTML 尚无独立 Adapter。
 - **T2 已完成：** 已确定 Input Adapter → Canonical Markdown → Repair Engine → Independent Validator → Export；采用 Markdown + 轻量 sidecar，不引入大型 AST。
-- **T3 预览完成（增量回归待确认）：** 三栏多格式工作台及浏览器 Smoke 已有 11/11 绿灯；后续增加 FB2 P2 候选路由与测试用例，最新回归结果待确认；尚未连接真实 Runner。
+- **T3 仅交互预览完成：** 三栏多格式 HTML 已通过包含 FB2 P2 候选路由的浏览器 Smoke 11/11；但 `createTask`/`cancelTask`/`retryTask` 均未启用，页面没有调用后端接口，不代表业务工作台已实现。
 - **T4 部分完成：** 已有 MD fixture、EPUB Pandoc CLI POC 和 DOCX/Pandoc/OOXML 测试；仍需真实出版物样本、AnyDoc 比较和生产级校验。
 - **T5 未完成：** 尚无本轮真实 Ollama/在线模型调用证据。
 - **T6 部分完成：** 浏览器 Smoke 和格式转换 POC 已进入 CI；后端批量、取消、重试、安全、ZIP 和真实模型 E2E 尚未完成。

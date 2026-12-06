@@ -58,7 +58,10 @@
 | DOCX 转换 | `adapters/workflow_a_docx.py` | 已有 Pandoc JSON AST、图片导出和暂存发布 |
 | DOCX 独立校验 | `adapters/validate_docx_markdown.py` | 比较 OOXML 正文、表格数量、图片顺序与字节；无法确认的对象进入 review |
 | DOCX Skill / 测试 | `skills/docx-structure-extraction/SKILL.md`、`tests/test_workflow_a_docx.py` | 现有 Workflow A DOCX 路线；Pandoc 安装后纳入转换 POC CI |
-| EPUB Pandoc POC | `adapters/epub_pandoc_poc.py`、`tests/test_epub_pandoc_poc.py` | 隔离候选适配器；输出 Markdown、提取媒体、hash 和转换报告；明确标记 source-map/独立验收缺失 |\n| P0 Markdown fixture | `tests/fixtures/ebook_md/basic.md` | 独立覆盖标题、正文、列表、表格、代码、公式、链接和图片引用 |\n| 转换 POC CI | `.github/workflows/ebook-md-conversion-poc.yml` | 执行 Markdown、native EPUB、Pandoc EPUB 和 DOCX 测试；不代表真实模型 E2E |\n| 原生结构模型 | `contracts/native-content-model.yaml` | A2 原生提取的结构证据合同；可选复用，不是所有电子书必须经过的大型 AST |
+| EPUB Pandoc POC | `adapters/epub_pandoc_poc.py`、`tests/test_epub_pandoc_poc.py` | 隔离候选适配器；输出 Markdown、提取媒体、hash 和转换报告；明确标记 source-map/独立验收缺失 |
+| P0 Markdown fixture | `tests/fixtures/ebook_md/basic.md` | 独立覆盖标题、正文、列表、表格、代码、公式、链接和图片引用 |
+| 转换 POC CI | `.github/workflows/ebook-md-conversion-poc.yml` | 执行 Markdown、native EPUB、Pandoc EPUB 和 DOCX 测试；不代表真实模型 E2E |
+| 原生结构模型 | `contracts/native-content-model.yaml` | A2 原生提取的结构证据合同；可选复用，不是所有电子书必须经过的大型 AST |
 | PDF 读者包合同 | `contracts/reader-markdown-output-layout.yaml` | Workflow A 读者包规则；不应直接把其 PDF 专用目录要求强加给 ebook-md |
 | PDF 工作台 | `preview/index.html` | 保留原 PDF 工作台及其入口，不改写成 ebook-md |
 | ebook-md 预览 | `preview/ebook-md-workbench.html` | 当前以 Markdown 文件导入、预检和本地预览为主；不是多格式真实执行服务 |
@@ -110,7 +113,8 @@
 | P1 | .txt | 严格编码识别 + 轻量段落/标题 Adapter | Python 标准库；可选 charset-normalizer（MIT） | 可离线、适合批量 | 尚无 Adapter；编码识别是启发式，歧义必须 needs-review |
 | P1 | .docx | 复用 Workflow A DOCX + Pandoc + OOXML Validator | 外部 Pandoc（GPL-2.0-or-later） | 本地离线；批量可编排 | 已有转换和独立校验；需分离 reader package 与工程 evidence |
 | P1 | .html/.htm | Pandoc HTML → GFM + 本地媒体提取 | 外部 Pandoc（GPL-2.0-or-later）；Beautiful Soup 可作解析候选但不是首选转换器 | 本地离线；禁止默认抓取远程资源 | 尚无专用 Adapter；需限制本地资源根目录并保留表格/代码/链接 |
-| P2 | .mobi/.azw3 | 可选 Calibre CLI 转为中间 EPUB/HTML，再进入统一 Adapter | Calibre GPL-3.0；不嵌入或复制其库到专有 App 包，分发需法务核对 | 安装后可本地运行；外部进程可批量 | 候选能力，不纳入 P0/P1 验收 |\n| P2 | .fb2 | Pandoc FB2 reader → GFM；Calibre 可作为备选 | 外部 Pandoc（GPL-2.0-or-later） | 本地离线；外部 CLI 可批量 | 官方 Pandoc reader 支持 FB2；尚未接入专用 Adapter |
+| P2 | .mobi/.azw3 | 可选 Calibre CLI 转为中间 EPUB/HTML，再进入统一 Adapter | Calibre GPL-3.0；不嵌入或复制其库到专有 App 包，分发需法务核对 | 安装后可本地运行；外部进程可批量 | 候选能力，不纳入 P0/P1 验收 |
+| P2 | .fb2 | Pandoc FB2 reader → GFM；Calibre 可作为备选 | 外部 Pandoc（GPL-2.0-or-later） | 本地离线；外部 CLI 可批量 | 官方 Pandoc reader 支持 FB2；尚未接入专用 Adapter |
 | 独立产品 | .pdf | 调用现有 PDF Workflow | 沿用 PDF Workflow 自己的依赖和许可审计 | 由 PDF Workflow 决定 | 不重写、不合并 productId |
 
 ### 2.2 工具选择依据
@@ -399,7 +403,14 @@ Markdown 输入可以跳过 converting，直接进入 normalizing。没有真实
 | T7 OpenDesk | 未开始 | T4–T6 通过后接入受控 Runner |
 | T8 Station | 预留 | 第一阶段不建设云端 SaaS |
 
-## 11.1 本轮 POC 与 CI 证据\n\n- 多格式工作台浏览器 Smoke：GitHub Actions Run [47659373011](https://github.com/shopable-ai/document-to-markdown-workflow/actions/runs/47659373011)，11/11 通过；Artifact ID 15991831934 保存桌面和窄屏截图及报告。\n- EPUB/DOCX 转换 POC：新增 `adapters/epub_pandoc_poc.py`、`tests/test_epub_pandoc_poc.py`、P0 Markdown fixture 和 `.github/workflows/ebook-md-conversion-poc.yml`。Pandoc 对合法 EPUB fixture 执行真实 CLI 转换，提取图片并生成 Markdown；报告明确标记 source map 和独立验收尚未完成。\n- DOCX 复用既有 Workflow A/Pandoc/OOXML Validator。CI 首轮发现一个旧测试把共享 `.pdf-task-locks` 内部目录误认为读者输出；仅修正测试断言，不修改 PDF Runtime 或转换逻辑。\n- 当前已知成功的转换 POC Run：[47660339625](https://github.com/shopable-ai/document-to-markdown-workflow/actions/runs/47660339625)。后续加强结构断言的运行以最新 Actions 状态为准。\n\n## 12. 设计验收门槛与评审规则
+## 11.1 本轮 POC 与 CI 证据
+
+- 多格式工作台浏览器 Smoke：GitHub Actions Run [47659373011](https://github.com/shopable-ai/document-to-markdown-workflow/actions/runs/47659373011)，11/11 通过；Artifact ID 15991831934 保存桌面和窄屏截图及报告。
+- EPUB/DOCX 转换 POC：新增 `adapters/epub_pandoc_poc.py`、`tests/test_epub_pandoc_poc.py`、P0 Markdown fixture 和 `.github/workflows/ebook-md-conversion-poc.yml`。Pandoc 对合法 EPUB fixture 执行真实 CLI 转换，提取图片并生成 Markdown；报告明确标记 source map 和独立验收尚未完成。
+- DOCX 复用既有 Workflow A/Pandoc/OOXML Validator。CI 首轮发现一个旧测试把共享 `.pdf-task-locks` 内部目录误认为读者输出；仅修正测试断言，不修改 PDF Runtime 或转换逻辑。
+- 当前已知成功的转换 POC Run：[47660339625](https://github.com/shopable-ai/document-to-markdown-workflow/actions/runs/47660339625)。后续加强结构断言的运行以最新 Actions 状态为准。
+
+## 12. 设计验收门槛与评审规则
 
 - 设计阶段门槛：95/100。
 - 工程验收阶段门槛：95/100。

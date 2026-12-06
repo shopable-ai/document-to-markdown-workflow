@@ -43,6 +43,20 @@ class EbookMarkdownRepairTests(unittest.TestCase):
             self.assertEqual(output.read_text(encoding="utf-8"), original)
             self.assertTrue(report.is_file())
 
+
+    def test_p0_markdown_fixture_preserves_reader_structures(self):
+        fixture = Path(__file__).parent / "fixtures" / "ebook_md" / "basic.md"
+        source = fixture.read_text(encoding="utf-8")
+        report = preflight(source)
+        self.assertEqual(report["h1_count"], 1)
+        self.assertGreaterEqual(report["heading_count"], 2)
+        self.assertFalse(report["unclosed_code_fence"])
+        self.assertEqual(image_references(source), ["![Cover](assets/cover.png)"])
+        self.assertIn("| Alpha | 1 |", source)
+        self.assertIn('print("preserve code")', source)
+        self.assertIn("$E = mc^2$", source)
+        self.assertIn("https://example.com", source)
+
     def test_image_mutation_blocks_output(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

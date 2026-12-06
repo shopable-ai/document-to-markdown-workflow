@@ -54,11 +54,11 @@
 | Markdown 单元测试 | `tests/test_ebook_md_repair.py` | 4 项基础测试；测试用 fake formatter 替代真实模型，不能作为真实 AI 证据 |
 | EPUB Skill | `skills/native-epub-to-markdown/SKILL.md` | AnyDoc 优先、本地 OPF/XHTML 脚本兜底 |
 | EPUB 转换器 | `skills/native-epub-to-markdown/scripts/epub_to_markdown.py` | Python 标准库读取 OPF、spine、XHTML、导航与图片 |
-| EPUB 测试 | `tests/test_native_epub_to_markdown.py` | 1 个程序生成的 EPUB fixture，执行本地转换；目前未纳入 ebook-md 专项 CI |
+| EPUB 测试 | `tests/test_native_epub_to_markdown.py`、`tests/test_epub_pandoc_poc.py` | 原生 XHTML 路线 1 个 fixture；Pandoc POC 另有复杂 EPUB fixture，真实调用 CLI 并验证章节、列表、表格、代码、公式文本和图片资产 |
 | DOCX 转换 | `adapters/workflow_a_docx.py` | 已有 Pandoc JSON AST、图片导出和暂存发布 |
 | DOCX 独立校验 | `adapters/validate_docx_markdown.py` | 比较 OOXML 正文、表格数量、图片顺序与字节；无法确认的对象进入 review |
-| DOCX Skill / 测试 | `skills/docx-structure-extraction/SKILL.md`、`tests/test_workflow_a_docx.py` | 现有 Workflow A DOCX 路线；测试依赖本机 Pandoc，缺失时跳过 |
-| 原生结构模型 | `contracts/native-content-model.yaml` | A2 原生提取的结构证据合同；可选复用，不是所有电子书必须经过的大型 AST |
+| DOCX Skill / 测试 | `skills/docx-structure-extraction/SKILL.md`、`tests/test_workflow_a_docx.py` | 现有 Workflow A DOCX 路线；Pandoc 安装后纳入转换 POC CI |
+| EPUB Pandoc POC | `adapters/epub_pandoc_poc.py`、`tests/test_epub_pandoc_poc.py` | 隔离候选适配器；输出 Markdown、提取媒体、hash 和转换报告；明确标记 source-map/独立验收缺失 |\n| P0 Markdown fixture | `tests/fixtures/ebook_md/basic.md` | 独立覆盖标题、正文、列表、表格、代码、公式、链接和图片引用 |\n| 转换 POC CI | `.github/workflows/ebook-md-conversion-poc.yml` | 执行 Markdown、native EPUB、Pandoc EPUB 和 DOCX 测试；不代表真实模型 E2E |\n| 原生结构模型 | `contracts/native-content-model.yaml` | A2 原生提取的结构证据合同；可选复用，不是所有电子书必须经过的大型 AST |
 | PDF 读者包合同 | `contracts/reader-markdown-output-layout.yaml` | Workflow A 读者包规则；不应直接把其 PDF 专用目录要求强加给 ebook-md |
 | PDF 工作台 | `preview/index.html` | 保留原 PDF 工作台及其入口，不改写成 ebook-md |
 | ebook-md 预览 | `preview/ebook-md-workbench.html` | 当前以 Markdown 文件导入、预检和本地预览为主；不是多格式真实执行服务 |
@@ -97,7 +97,7 @@
 
 - `.github/workflows/ebook-md-repair-tests.yml` 当前只运行 `test_ebook_md_repair.py`。
 - EPUB fixture 测试和 DOCX 测试没有进入 ebook-md 的统一 CI 验收。
-- 本轮未运行本地测试、未执行真实 EPUB/DOCX 转换，也未调用真实 AI 模型；不能把静态审计写成测试通过。
+- 本轮没有本地终端执行环境；GitHub Actions 已真实执行 Markdown、EPUB 和 DOCX 转换测试。EPUB POC 使用程序生成的合法复杂 EPUB fixture，不是出版物样本；真实 AI 模型仍未调用。
 
 ## 2. 产品范围与格式支持矩阵
 
@@ -110,7 +110,7 @@
 | P1 | .txt | 严格编码识别 + 轻量段落/标题 Adapter | Python 标准库；可选 charset-normalizer（MIT） | 可离线、适合批量 | 尚无 Adapter；编码识别是启发式，歧义必须 needs-review |
 | P1 | .docx | 复用 Workflow A DOCX + Pandoc + OOXML Validator | 外部 Pandoc（GPL-2.0-or-later） | 本地离线；批量可编排 | 已有转换和独立校验；需分离 reader package 与工程 evidence |
 | P1 | .html/.htm | Pandoc HTML → GFM + 本地媒体提取 | 外部 Pandoc（GPL-2.0-or-later）；Beautiful Soup 可作解析候选但不是首选转换器 | 本地离线；禁止默认抓取远程资源 | 尚无专用 Adapter；需限制本地资源根目录并保留表格/代码/链接 |
-| P2 | .mobi/.azw3/.fb2 | 可选 Calibre CLI 转为中间 EPUB/HTML，再进入统一 Adapter | Calibre GPL-3.0；不嵌入或复制其库到专有 App 包，分发需法务核对 | 安装后可本地运行；外部进程可批量 | 候选能力，不纳入 P0/P1 验收 |
+| P2 | .mobi/.azw3 | 可选 Calibre CLI 转为中间 EPUB/HTML，再进入统一 Adapter | Calibre GPL-3.0；不嵌入或复制其库到专有 App 包，分发需法务核对 | 安装后可本地运行；外部进程可批量 | 候选能力，不纳入 P0/P1 验收 |\n| P2 | .fb2 | Pandoc FB2 reader → GFM；Calibre 可作为备选 | 外部 Pandoc（GPL-2.0-or-later） | 本地离线；外部 CLI 可批量 | 官方 Pandoc reader 支持 FB2；尚未接入专用 Adapter |
 | 独立产品 | .pdf | 调用现有 PDF Workflow | 沿用 PDF Workflow 自己的依赖和许可审计 | 由 PDF Workflow 决定 | 不重写、不合并 productId |
 
 ### 2.2 工具选择依据
@@ -118,13 +118,13 @@
 1. **AnyDoc：** 当前 EPUB Skill 已经采用它作为首选。官方项目支持 EPUB、DOCX 等格式，采用 MIT 许可，Node 包要求 Node 20+；其统一文档模型能够暴露嵌入资产。POC 必须测试 `toDocument` 资产路径，而不只比较 Markdown 文本。CLI 首次运行会获取平台二进制，不应把每次 `pnpm dlx` 下载当作离线生产路线。  
    参考：[AnyDoc 项目与格式支持](https://github.com/firecrawl/anydoc)、[AnyDoc API 与资产模型](https://github.com/firecrawl/anydoc/blob/main/README.md)。
 
-2. **Pandoc：** 当前 DOCX 工程已经使用它。官方手册明确支持 HTML → Markdown，且有 `--extract-media`；可作为 DOCX 复用工具和 HTML Adapter 的首选候选。它不能保证任意复杂表格无损，官方项目也明确说明跨格式转换可能有损。Pandoc 为 GPL-2.0-or-later；优先检测用户/系统已安装的独立 CLI，不把大型运行时打包进 OpenDesk App。  
+2. **Pandoc：** 当前 DOCX 工程已经使用它。官方手册列出 EPUB、FB2、DOCX、HTML 和 plain 等 reader，支持 HTML → Markdown，且有 `--extract-media`；可作为 EPUB POC、DOCX 复用工具和 HTML Adapter 的共同转换引擎候选。它不能保证任意复杂表格无损，官方项目也明确说明跨格式转换可能有损。Pandoc 为 GPL-2.0-or-later；优先检测用户/系统已安装的独立 CLI，不把大型运行时打包进 OpenDesk App。  
    参考：[Pandoc User’s Guide](https://pandoc.org/MANUAL.html)、[Pandoc README 与限制](https://github.com/jgm/pandoc)。
 
 3. **TXT 编码：** 优先 BOM、严格 UTF-8，再使用可选 charset-normalizer 给出候选编码。该库是 MIT、纯 Python，但编码检测属于启发式；短文本、混合语言或相近编码不能被强制判定。低置信或多候选应让用户确认编码，不得使用替换字符静默吞掉原文。  
    参考：[charset-normalizer](https://github.com/jawah/charset_normalizer)。
 
-4. **Calibre：** 官方 `ebook-convert` 支持 AZW/AZW3、MOBI、FB2、EPUB、HTML、TXT、DOCX 等输入，适合 P2 作为可选外部格式桥接器。Calibre 是 GPL-3.0；官方 FAQ 明确指出可自由使用其转换结果，但不能把其代码或库嵌入闭源软件而不遵守 GPL。第一阶段不随 App 分发 Calibre，只检测外部可执行文件并调用独立进程。  
+4. **Calibre：** 官方 `ebook-convert` 支持 AZW/AZW3、MOBI、FB2、EPUB、HTML、TXT、DOCX 等输入，适合 MOBI/AZW3 的 P2 外部格式桥接器；FB2 已有 Pandoc reader 候选，不必强制依赖 Calibre。Calibre 是 GPL-3.0；官方 FAQ 明确指出可自由使用其转换结果，但不能把其代码或库嵌入闭源软件而不遵守 GPL。第一阶段不随 App 分发 Calibre，只检测外部可执行文件并调用独立进程。  
    参考：[Calibre 支持格式与转换 CLI](https://manual.calibre-ebook.com/faq.html)、[ebook-convert](https://manual.calibre-ebook.com/en/generated/en/ebook-convert.html)、[Calibre 许可说明](https://manual.calibre-ebook.com/faq.html#how-is-calibre-licensed)。
 
 5. **Beautiful Soup：** 可用 Python 内置 `html.parser`，也可接 lxml/html5lib；不同 parser 对损坏 HTML 的树结构可能不同。它是解析库，不替代 Markdown 序列化和媒体守恒校验。Beautiful Soup 4 为 MIT 许可；本阶段优先复用 Pandoc，Beautiful Soup/lxml 只作为后续 HTML 解析增强候选。参考：[Beautiful Soup 许可](https://github.com/deepin-community/beautifulsoup4/blob/master/LICENSE)。  

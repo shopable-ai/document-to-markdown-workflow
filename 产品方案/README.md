@@ -69,7 +69,7 @@
 
 - **T1 已完成：** 已核对 Markdown、EPUB、DOCX、PDF 的现有 Skill、Adapter、测试、合同和 CI；确认 TXT/HTML 尚无独立 Adapter。
 - **T2 已完成：** 已确定 Input Adapter → Canonical Markdown → Repair Engine → Independent Validator → Export；采用 Markdown + 轻量 sidecar，不引入大型 AST。
-- **T3 预览完成：** 多格式三栏工作台已实现浏览器 Smoke 11/11；尚未连接真实 Runner。
+- **T3 预览完成（增量回归待确认）：** 三栏多格式工作台及浏览器 Smoke 已有 11/11 绿灯；后续增加 FB2 P2 候选路由与测试用例，最新回归结果待确认；尚未连接真实 Runner。
 - **T4 部分完成：** 已有 MD fixture、EPUB Pandoc CLI POC 和 DOCX/Pandoc/OOXML 测试；仍需真实出版物样本、AnyDoc 比较和生产级校验。
 - **T5 未完成：** 尚无本轮真实 Ollama/在线模型调用证据。
 - **T6 部分完成：** 浏览器 Smoke 和格式转换 POC 已进入 CI；后端批量、取消、重试、安全、ZIP 和真实模型 E2E 尚未完成。

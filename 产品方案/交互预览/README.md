@@ -46,3 +46,14 @@ node preview-smoke.mjs
 ~~~
 
 脚本会在 evidence/ 写入 JPEG 截图，并在本目录写入 preview-test-report.md。浏览器自动化通过不等于 OpenDesk 真机 Runtime、Station 云端 API 或真实转换引擎验收。
+
+
+## 视觉概念版本
+
+视觉概念图与 HTML 交互预览分开维护，概念图不代表生产 UI 或可点击交互。
+
+| 版本 | 文件 | 定位 | 评审结论 |
+|---|---|---|---|
+| R1.1 Layout Candidate V2 | [SVG 概念图](concepts/pdf-to-markdown-desktop-r1.1-layout-v2.svg) · [评审记录](concepts/pdf-to-markdown-desktop-r1.1-layout-v2.md) | 三栏布局候选 | 保留布局结构；视觉风格不通过，不得作为最终视觉基准 |
+
+V2 的用户评审反馈：布局约 65/100，整体视觉偏传统管理后台。下一轮应保留三栏结构，重新设计视觉语言、字体层级、任务列表、Markdown 预览和右侧检查器；不得沿用上一轮 95.5/100 的主观评分。

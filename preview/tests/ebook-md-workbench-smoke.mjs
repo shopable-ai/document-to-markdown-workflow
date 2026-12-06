@@ -61,13 +61,14 @@ try {
     { name: "sample.html", mimeType: "text/html", buffer: Buffer.from("<script>window.__ebookMdXss = true</script><p>HTML source</p>", "utf8") },
     { name: "sample.pdf", mimeType: "application/pdf", buffer: Buffer.from("%PDF-1.4\nfixture", "utf8") },
     { name: "sample.mobi", mimeType: "application/x-mobipocket-ebook", buffer: Buffer.from("MOBI fixture") },
+    { name: "sample.fb2", mimeType: "application/xml", buffer: Buffer.from("<FictionBook/>") },
     { name: "sample.unknown", mimeType: "application/octet-stream", buffer: Buffer.from("unknown") }
   ];
 
   await check("多格式文件导入：MD/EPUB/TXT/DOCX/HTML/PDF/P2/未知格式均进入队列", async () => {
     await page.locator("#fileInput").setInputFiles(fixtures);
-    await page.waitForFunction(() => document.querySelector("#fileCount").textContent.trim() === "8 个文件");
-    assert.equal(await page.locator("#queue .file-row").count(), 8);
+    await page.waitForFunction(() => document.querySelector("#fileCount").textContent.trim() === "9 个文件");
+    assert.equal(await page.locator("#queue .file-row").count(), 9);
     await screenshot(page, "multi-format-queue-1440x960");
   });
 
@@ -111,7 +112,7 @@ try {
 
   await check("未知格式与未配置 P2 格式不会静默丢弃", async () => {
     await page.locator(".filter").filter({ hasText: "不支持/未配置" }).click();
-    assert.equal(await page.locator("#queue .file-row").count(), 2);
+    assert.equal(await page.locator("#queue .file-row").count(), 3);
     assert.match(await page.locator("#queue").innerText(), /sample\.mobi/);
     assert.match(await page.locator("#queue").innerText(), /sample\.unknown/);
   });
@@ -120,7 +121,7 @@ try {
     await page.locator(".filter").filter({ hasText: "全部" }).click();
     const unknownRow = page.locator(".file-row").filter({ hasText: "sample.unknown" });
     await unknownRow.locator("button.remove").click();
-    assert.equal(await page.locator("#fileCount").innerText(), "7 个文件");
+    assert.equal(await page.locator("#fileCount").innerText(), "8 个文件");
   });
 
   await check("下载原始文件而不是伪造修复结果", async () => {

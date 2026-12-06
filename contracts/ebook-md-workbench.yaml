@@ -1,7 +1,7 @@
 contract: ebook-md-workbench
 id: ebook-md-workbench
 version: 0.1.0
-human_reference: ../产品方案/Markdown电子书规范化修复工作流.md#contract-ebook-md-workbench
+human_reference: CONTRACTS.md#contract-ebook-md-workbench
 lifecycle_status: design-active
 description: 多格式电子书导入、独立格式适配、Canonical Markdown 规范化、受控 AI 修复、独立质量验收与导出合同。
 
@@ -235,24 +235,54 @@ task:
   one_source_file_per_task: true
   batch_groups_tasks_by_batch_id: true
   required_fields:
-    - task_id
-    - batch_id
-    - product_id
-    - source_files
-    - source_format
-    - adapter_id
-    - adapter_version
-    - output_format
-    - model_route
-    - model_version
+    - taskId
+    - batchId
+    - productId
+    - sourceFiles
+    - sourceFormat
+    - adapterId
+    - adapterVersion
+    - outputFormat
+    - modelRoute
+    - modelVersion
     - attempt
     - progress
     - timestamps
-    - source_hash
-    - result_hash
-    - image_audit
-    - validation_report
-    - failure_report
+    - sourceHash
+    - resultHash
+    - imageAudit
+    - validationReport
+    - failureReport
+  field_shapes:
+    taskId: stable_unique_task_identifier
+    batchId: optional_group_identifier
+    productId: ebook-md-repair
+    sourceFiles: one_or_more_explicitly_selected_source_file_records
+    sourceFormat: detected_format_after_content_inspection
+    adapterId: selected_adapter_identifier
+    adapterVersion: exact_adapter_version
+    outputFormat: markdown
+    modelRoute: actual_route_or_null_when_no_model_used
+    modelVersion: actual_model_version_or_null_when_no_model_used
+    attempt: positive_integer; each retry increments
+    progress:
+      phase: current_state
+      completedUnits: measured_integer_or_null
+      totalUnits: measured_integer_or_null
+      percent: only_when_both_unit_counts_are_measured
+    timestamps:
+      createdAt: required
+      startedAt: nullable
+      updatedAt: required
+      completedAt: nullable
+    sourceHash: sha256_of_immutable_source_snapshot
+    resultHash: sha256_of_published_markdown_and_asset_manifest
+    imageAudit: before_after_reference_and_asset_sequence_comparison
+    validationReport: independent_validator_result
+    failureReport: stage_code_retryability_and_evidence_or_empty_report
+  attempt_history:
+    preserve_previous_attempts: true
+    retry_must_not_overwrite_failure_evidence: true
   states:
     - queued
     - inspecting

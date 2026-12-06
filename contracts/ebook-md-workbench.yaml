@@ -31,8 +31,8 @@ input_formats:
     priority: P0
     adapter_id: epub-native
     conversion: opf-spine-xhtml-to-markdown
-    dependencies: [python-stdlib, optional-anydoc]
-    status: existing-skill-and-fallback; p0-poc-required
+    dependencies: [python-stdlib, optional-anydoc, optional-pandoc]
+    status: existing-skill-and-fallback; pandoc-poc-added; production-selection-pending
   - format: text
     extensions: [.txt]
     priority: P1
@@ -46,7 +46,7 @@ input_formats:
     adapter_id: docx-workflow-a
     conversion: existing-pandoc-and-ooxml-validation
     dependencies: [external-pandoc]
-    status: existing-workflow-adapter-required
+    status: existing-workflow; pandoc-and-ooxml-poc-tested; wrapper-and-output-boundary-pending
   - format: html
     extensions: [.html, .htm]
     priority: P1

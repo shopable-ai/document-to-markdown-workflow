@@ -131,7 +131,7 @@
     htm:{label:"HTML",priority:"P1",adapter:"html-pandoc（待实现）",product:"ebook-md-repair",state:"waiting",stage:"待接入 Adapter"},
     mobi:{label:"MOBI",priority:"P2",adapter:"calibre-import（候选）",product:"ebook-md-repair",state:"unsupported",stage:"Calibre 未配置"},
     azw3:{label:"AZW3",priority:"P2",adapter:"calibre-import（候选）",product:"ebook-md-repair",state:"unsupported",stage:"Calibre 未配置"},
-    fb2:{label:"FB2",priority:"P2",adapter:"calibre-import（候选）",product:"ebook-md-repair",state:"unsupported",stage:"Calibre 未配置"},
+    fb2:{label:"FB2",priority:"P2",adapter:"pandoc-fb2（候选）",product:"ebook-md-repair",state:"unsupported",stage:"Pandoc FB2 Adapter 未接入"},
     pdf:{label:"PDF",priority:"独立产品",adapter:"pdf-workflow-delegator",product:"pdf-to-markdown",state:"pdf",stage:"交由独立 PDF Workflow"}
   };
   var items=[],activeId=null,activeTab="info",activeFilter="all",nextId=1;
@@ -143,7 +143,7 @@
     var ext=extension(file.name),meta=formats[ext];
     if(!meta)return {format:"未知",extension:ext||"无扩展名",priority:"—",adapter:"—",product:"—",state:"unsupported",stage:"不支持的文件格式",reason:"当前工作台没有登记此扩展名对应的 Adapter。"};
     if(meta.state==="pdf")return Object.assign({},meta,{format:meta.label,extension:ext,reason:"PDF 使用独立 productId=pdf-to-markdown，不会合并到 ebook-md 任务。"});
-    if(meta.priority==="P2")return Object.assign({},meta,{format:meta.label,extension:ext,reason:"已识别为 P2 候选格式，但当前未配置 Calibre 执行器。不会尝试绕过 DRM。"});
+    if(meta.priority==="P2")return Object.assign({},meta,{format:meta.label,extension:ext,reason:ext==="fb2"?"已识别为 FB2 P2 候选；Pandoc 可作为转换路线，但当前尚未接入执行 Adapter。":"已识别为 P2 候选格式，但当前未配置 Calibre 执行器。不会尝试绕过 DRM。"});
     return Object.assign({},meta,{format:meta.label,extension:ext,reason:"格式由扩展名初步识别；真实内容签名、安全检查和 Adapter 可用性须由本地宿主再次确认。"});
   }
   async function previewText(file,ext){

@@ -78,8 +78,8 @@ def run(source: Path, destination: Path, report_path: Path, *, mode: str, config
     report_path = report_path.expanduser().resolve()
     if source.suffix.lower() != ".md" or not source.is_file():
         raise ValueError("input must be an explicitly selected .md file")
-    if destination == source or destination.is_relative_to(source.parent) and destination == source:
-        raise ValueError("output must not overwrite the source")
+    if destination == source or report_path == source or report_path == destination:
+        raise ValueError("source, output, and report paths must be distinct")
     if destination.exists():
         raise FileExistsError(f"refusing to overwrite existing output: {destination}")
     original = source.read_text(encoding="utf-8")
@@ -103,6 +103,8 @@ def run(source: Path, destination: Path, report_path: Path, *, mode: str, config
         blockers: list[str] = []
         if not repaired.strip():
             blockers.append("empty_output")
+        if after["h1_count"] != 1:
+            blockers.append("output_must_have_exactly_one_h1")
         if before["image_references"] != after["image_references"]:
             blockers.append("image_reference_sequence_changed")
         if before["unclosed_code_fence"] != after["unclosed_code_fence"] or after["unclosed_code_fence"]:

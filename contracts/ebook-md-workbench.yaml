@@ -1,0 +1,325 @@
+contract: ebook-md-workbench
+id: ebook-md-workbench
+version: 0.1.0
+human_reference: ../产品方案/Markdown电子书规范化修复工作流.md#contract-ebook-md-workbench
+lifecycle_status: design-active
+description: 多格式电子书导入、独立格式适配、Canonical Markdown 规范化、受控 AI 修复、独立质量验收与导出合同。
+
+product:
+  product_id: ebook-md-repair
+  output_format: markdown
+  purpose:
+    - 将受支持的电子书输入转换为可独立阅读、可回溯的 Markdown 读者内容
+    - 保留原始章节、正文、图片、表格、代码、公式和链接
+    - 将不确定内容留给人工复核，不允许模型猜测补写
+  non_goals:
+    - pdf解析或OCR引擎重开发
+    - 知识库、RAG、知识图谱或Book-to-Skill
+    - 未经用户选择的目录扫描
+    - 默认云端上传或自动联网获取外部资源
+
+input_formats:
+  - format: markdown
+    extensions: [.md]
+    priority: P0
+    adapter_id: markdown-native
+    conversion: pass-through
+    dependencies: [python-stdlib]
+    status: existing-repair-entry
+  - format: epub
+    extensions: [.epub]
+    priority: P0
+    adapter_id: epub-native
+    conversion: opf-spine-xhtml-to-markdown
+    dependencies: [python-stdlib, optional-anydoc]
+    status: existing-skill-and-fallback; p0-poc-required
+  - format: text
+    extensions: [.txt]
+    priority: P1
+    adapter_id: txt-native
+    conversion: strict-decode-then-paragraph-and-heading-normalization
+    dependencies: [python-stdlib, optional-charset-normalizer]
+    status: planned
+  - format: docx
+    extensions: [.docx]
+    priority: P1
+    adapter_id: docx-workflow-a
+    conversion: existing-pandoc-and-ooxml-validation
+    dependencies: [external-pandoc]
+    status: existing-workflow-adapter-required
+  - format: html
+    extensions: [.html, .htm]
+    priority: P1
+    adapter_id: html-pandoc
+    conversion: html-to-gfm-with-local-media-extraction
+    dependencies: [external-pandoc]
+    status: planned
+  - format: mobi
+    extensions: [.mobi]
+    priority: P2
+    adapter_id: calibre-import
+    conversion: calibre-to-intermediate-epub-or-html
+    dependencies: [optional-external-calibre]
+    status: candidate
+  - format: azw3
+    extensions: [.azw3]
+    priority: P2
+    adapter_id: calibre-import
+    conversion: calibre-to-intermediate-epub-or-html
+    dependencies: [optional-external-calibre]
+    status: candidate
+  - format: fb2
+    extensions: [.fb2]
+    priority: P2
+    adapter_id: calibre-import
+    conversion: calibre-to-intermediate-epub-or-html
+    dependencies: [optional-external-calibre]
+    status: candidate
+  - format: pdf
+    extensions: [.pdf]
+    priority: separate-product
+    adapter_id: pdf-workflow-delegator
+    product_id: pdf-to-markdown
+    conversion: delegate-only
+    status: existing-independent-workflow
+
+format_detection:
+  policy:
+    - inspect_explicitly_selected_file_bytes_and_extension
+    - prefer_validated_content_signature_over_extension
+    - report_extension_mismatch
+    - reject_ambiguous_or_unsupported_content_with_reason
+    - detect_archive_encryption_and_resource_limits_before_conversion
+  no_directory_scan: true
+  no_network_resource_fetch: true
+
+adapter_contract:
+  methods:
+    inspect:
+      input: selected_source_file
+      output: detected_format, media_type, size_bytes, source_hash, safety_findings, supported
+    convert:
+      input: inspected_source, isolated_staging_directory, conversion_options
+      output:
+        - canonical_markdown_package
+        - conversion_report
+        - source_map
+        - asset_inventory
+        - review_items
+    cancel:
+      input: task_id
+      output: cancellation_acknowledgement
+    cleanup:
+      input: managed_staging_root
+      output: cleanup_report
+  invariants:
+    - adapters_do_not_call_ai_repair_models
+    - adapters_never_modify_original_sources
+    - adapters_write_only_inside_task_owned_staging
+    - adapters_preserve_source_order_and_source_locations_when_available
+    - adapters_report_loss_or_unsupported_elements_instead_of_silently_dropping_them
+    - adapter_version_is_recorded_for_every_attempt
+
+canonical_markdown:
+  representation: markdown-plus-lightweight-sidecar
+  markdown_entrypoint: index.md
+  optional_asset_directory: assets/
+  sidecars:
+    manifest: canonical-manifest.json
+    source_map: source-map.json
+    conversion_report: conversion-report.json
+    review_items: review-items.json
+  metadata_fields:
+    - title
+    - subtitle
+    - authors
+    - language
+    - publisher
+    - identifiers
+    - source_filename
+    - source_format
+    - source_sha256
+  structural_fields:
+    - sections
+    - source_locations
+    - asset_inventory
+    - review_items
+  markdown_native_content:
+    - paragraphs
+    - heading_hierarchy
+    - lists
+    - tables
+    - code_blocks
+    - formulas
+    - hyperlinks
+    - block_quotes
+  source_location_examples:
+    markdown: line_range
+    epub: spine_index, xhtml_path, element_id, text_offset
+    docx: package_part, paragraph_or_table_index, relationship_id
+    text: byte_range, line_range
+    html: source_path, dom_locator, source_line_when_available
+    pdf: delegated_page_or_region_reference
+  review_item_fields:
+    - review_id
+    - category
+    - severity
+    - source_location
+    - markdown_anchor
+    - evidence
+    - reason
+    - resolution_status
+  rules:
+    - markdown_is_the_reader_content_authority
+    - sidecars_are_not_a_second_full_ast
+    - source_locations_and_asset_mapping_are_kept_outside_reader_markdown
+    - uncertainty_is_stored_as_review_items_not_injected_as_factual_prose
+    - markdown_input_image_reference_strings_are_preserved_exactly
+    - extracted_assets_are_addressed_by_relative_paths_and_sha256
+
+repair_engine:
+  sequence:
+    - deterministic_cleanup
+    - ai_semantic_repair
+    - structural_guards
+    - diff_and_audit_record
+  reuse:
+    - skills/markdown-format-repair/SKILL.md
+    - skills/markdown-content-repair/SKILL.md
+    - adapters/markdown_model_router.py
+    - adapters/markdown_post_merge_formatter.py
+    - adapters/ebook_md_repair.py
+  model_policy:
+    default_route_order_from_existing_config: [lan-ollama, lan-ollama-ssh, codex-default]
+    actual_model_version_must_be_recorded: true
+    online_fallback_requires_explicit_task_authorization: true
+    model_unavailable_policy: preserve_input_and_mark_needs_review
+    mock_calls_are_not_real_model_evidence: true
+  guards:
+    - preserve_source_body_and_meaning
+    - preserve_markdown_image_reference_sequence
+    - protect_code_fences_and_inline_code
+    - protect_formula_delimiters_and_formula_payloads
+    - protect_urls_and_link_targets
+    - reject_unsupported_or_unverified_model_changes
+    - write_only_after_guards_pass
+
+quality_validation:
+  independent_from_repair_model: true
+  required_checks:
+    - source_and_result_hashes
+    - nonempty_output
+    - chapter_and_section_coverage
+    - heading_hierarchy
+    - body_completeness_and_truncation
+    - image_reference_sequence_and_duplicate_count
+    - extracted_asset_existence_and_hashes
+    - table_count_and_cell_structure
+    - code_fence_balance_and_code_block_inventory
+    - formula_inventory_and_delimiter_integrity
+    - hyperlink_and_anchor_integrity
+    - source_order_and_available_source_locations
+    - unsupported_content_and_conversion_loss
+    - unsupported_or_invented_content
+    - residual_conversion_noise
+    - output_package_integrity
+  result_states: [passed, needs-review, failed]
+  policy:
+    - deterministic_hard_failures_block_succeeded
+    - heuristic_candidates_are_not_actionable_defects_without_evidence
+    - unresolved_content_is_needs_review
+    - validator_must_not_reuse_the_repair_models_judgement_as_its_only_evidence
+
+task:
+  product_id: ebook-md-repair
+  one_source_file_per_task: true
+  batch_groups_tasks_by_batch_id: true
+  required_fields:
+    - task_id
+    - batch_id
+    - product_id
+    - source_files
+    - source_format
+    - adapter_id
+    - adapter_version
+    - output_format
+    - model_route
+    - model_version
+    - attempt
+    - progress
+    - timestamps
+    - source_hash
+    - result_hash
+    - image_audit
+    - validation_report
+    - failure_report
+  states:
+    - queued
+    - inspecting
+    - converting
+    - normalizing
+    - repairing
+    - validating
+    - succeeded
+    - needs-review
+    - failed
+    - cancel-requested
+    - canceled
+  transitions:
+    queued: [inspecting, cancel-requested]
+    inspecting: [converting, normalizing, failed, cancel-requested]
+    converting: [normalizing, needs-review, failed, cancel-requested]
+    normalizing: [repairing, validating, needs-review, failed, cancel-requested]
+    repairing: [validating, needs-review, failed, cancel-requested]
+    validating: [succeeded, needs-review, failed, cancel-requested]
+    cancel-requested: [canceled, failed]
+  rules:
+    - markdown_adapter_may_skip_converting_and_enter_normalizing
+    - succeeded_requires_independent_validator_pass
+    - needs_review_must_include_review_items
+    - failed_must_include_failure_report
+    - progress_percent_requires_measured_units
+    - without_measurable_units_show_stage_only
+    - retry_increments_attempt_and_preserves_prior_evidence
+    - pdf_tasks_keep_product_id_pdf_to_markdown_and_separate_task_identity
+
+export:
+  single_book:
+    reader_content: <book-title>.md
+    optional_assets: assets/
+    engineering_evidence_separate: true
+  batch_zip:
+    reader_books_root: books/
+    evidence_root: reports/
+    diff_root: diffs/
+    manifest: batch-manifest.json
+  invariants:
+    - never_overwrite_original_source
+    - publish_only_validated_staging_output
+    - use_atomic_publish
+    - reject_path_traversal_and_symlink_escape
+    - validate_zip_after_creation
+    - reader_package_does_not_require_engineering_reports
+
+security:
+  selected_files_only: true
+  automatic_upload: false
+  api_keys_in_browser: false
+  drm_bypass: false
+  zip_limits_required: true
+  reject_archive_path_traversal: true
+  reject_symlink_escape: true
+  managed_temp_cleanup_on_cancel_or_failure: true
+  local_resource_fetch_default: false
+  network_fetch_requires_explicit_policy: true
+
+platforms:
+  opendesk:
+    first_execution_target: controlled_local_runner
+    local_models_allowed: true
+    runtime_core_modification: false
+    app_zip_contains_large_model: false
+  shopable_station:
+    first_phase: preview_and_product_entry_only
+    cloud_worker: future_separate_api
+    implicit_upload: false

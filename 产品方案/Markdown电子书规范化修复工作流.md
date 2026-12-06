@@ -392,14 +392,14 @@ Markdown 输入可以跳过 converting，直接进入 normalizing。没有真实
 | T1 多格式现有能力审计 | 已完成静态审计 | 当前 main 文件树、Skill、Adapter、Contract、Test、CI 已核对 |
 | 原始 705 行规范恢复 | 已完成 | 仓库文件与上传源全文一致 |
 | T2 统一产品架构 | 已形成设计基线 | 本文第 3–10 节与 `contracts/ebook-md-workbench.yaml` |
-| T3 多格式交互工作台 | 未完成 | 现有 preview 仍需改造；不能宣称多格式可执行 |
-| T4 多格式转换 POC | 未完成 | 必须真实运行 MD、EPUB、TXT/DOCX；EPUB 需覆盖列表、表格、代码、公式、图片、目录 |
-| T5 真实 AI 修复 POC | 未完成 | 必须真实调用 LAN Ollama/Mac96；在线回退单独授权 |
-| T6 端到端与 CI | 未完成 | 需要 P0 fixtures、批量、取消、重试、失败、安全和 ZIP 测试 |
+| T3 多格式交互工作台 | 预览完成 | 三栏多格式队列、格式候选、文件筛选、原文预览、Diff/目录/资源占位和窄屏布局已实现；GitHub Actions 浏览器 Smoke 11/11 通过；尚未连接真实 Runner |
+| T4 多格式转换 POC | 部分完成 | MD fixture、现有 native EPUB 转换、Pandoc EPUB 真实 CLI POC、DOCX/Pandoc/OOXML 测试已接入；EPUB POC 使用程序生成的合法复杂 EPUB，不是 Mock；仍需真实出版物样本、AnyDoc 资产路线比较和生产级安全/来源映射 |
+| T5 真实 AI 修复 POC | 未完成 | 本轮没有可访问的本地 Ollama/Mac96 执行端点；未调用在线模型，避免越过任务授权；必须在 OpenDesk 本地 Runner 接通后真实调用并记录模型版本 |
+| T6 端到端与 CI | 部分完成 | 新增浏览器 Smoke 与 Markdown/EPUB/DOCX 转换 POC CI；批量后端编排、取消/重试、失败清理、ZIP 校验、路径逃逸和真实模型端到端仍未覆盖 |
 | T7 OpenDesk | 未开始 | T4–T6 通过后接入受控 Runner |
 | T8 Station | 预留 | 第一阶段不建设云端 SaaS |
 
-## 12. 设计验收门槛与评审规则
+## 11.1 本轮 POC 与 CI 证据\n\n- 多格式工作台浏览器 Smoke：GitHub Actions Run [47659373011](https://github.com/shopable-ai/document-to-markdown-workflow/actions/runs/47659373011)，11/11 通过；Artifact ID 15991831934 保存桌面和窄屏截图及报告。\n- EPUB/DOCX 转换 POC：新增 `adapters/epub_pandoc_poc.py`、`tests/test_epub_pandoc_poc.py`、P0 Markdown fixture 和 `.github/workflows/ebook-md-conversion-poc.yml`。Pandoc 对合法 EPUB fixture 执行真实 CLI 转换，提取图片并生成 Markdown；报告明确标记 source map 和独立验收尚未完成。\n- DOCX 复用既有 Workflow A/Pandoc/OOXML Validator。CI 首轮发现一个旧测试把共享 `.pdf-task-locks` 内部目录误认为读者输出；仅修正测试断言，不修改 PDF Runtime 或转换逻辑。\n- 当前已知成功的转换 POC Run：[47660339625](https://github.com/shopable-ai/document-to-markdown-workflow/actions/runs/47660339625)。后续加强结构断言的运行以最新 Actions 状态为准。\n\n## 12. 设计验收门槛与评审规则
 
 - 设计阶段门槛：95/100。
 - 工程验收阶段门槛：95/100。

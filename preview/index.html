@@ -1205,18 +1205,20 @@
     }
     function classifyPdf(m){
       const reasons=[];
-      if(m.parseError)reasons.push("PDF 无法可靠读取或超过安全预检上限");
+      if(m.tooLarge)reasons.push("文件超过浏览器预检上限");
+      if(m.parseError)reasons.push("浏览器暂时无法可靠读取此 PDF");
       if(m.fileSize>PREFLIGHT_LIMITS.maxOriginalBytes)reasons.push("原始文件较大");
       if(m.pages!==null&&m.pages>PREFLIGHT_LIMITS.maxPages)reasons.push("页数较多");
       if(m.coverage===null||m.coverage<PREFLIGHT_LIMITS.minTextCoverage)reasons.push("文字层覆盖不足，可能需要 OCR");
       if(m.averageCharsPerPage!==null&&m.averageCharsPerPage<PREFLIGHT_LIMITS.minAverageCharsPerPage)reasons.push("平均文字密度偏低");
       if(m.textBytes!==null&&m.textBytes>PREFLIGHT_LIMITS.maxExtractedTextBytes)reasons.push("提取文本仍然较大");
-      const ok=!m.parseError&&m.fileSize<=PREFLIGHT_LIMITS.maxOriginalBytes&&m.pages!==null&&m.pages<=PREFLIGHT_LIMITS.maxPages&&m.coverage!==null&&m.coverage>=PREFLIGHT_LIMITS.minTextCoverage&&m.averageCharsPerPage>=PREFLIGHT_LIMITS.minAverageCharsPerPage&&m.textBytes<=PREFLIGHT_LIMITS.maxExtractedTextBytes;
+      const ok=!m.parseError&&!m.tooLarge&&m.fileSize<=PREFLIGHT_LIMITS.maxOriginalBytes&&m.pages!==null&&m.pages<=PREFLIGHT_LIMITS.maxPages&&m.coverage!==null&&m.coverage>=PREFLIGHT_LIMITS.minTextCoverage&&m.averageCharsPerPage>=PREFLIGHT_LIMITS.minAverageCharsPerPage&&m.textBytes<=PREFLIGHT_LIMITS.maxExtractedTextBytes;
+      if(m.parseError)return {route:"preflight_unavailable",routeLabel:"暂无法判断",reason:"本地检测未能完成，文件未上传。可重试，或改用桌面客户端。"};
       return {route:ok?"cloud_candidate":"desktop_recommended",routeLabel:ok?"建议网页快速通道":"建议桌面客户端",reason:ok?"文字层覆盖和文本体积符合轻量云端候选条件；仍需通过价格与利润规则后才能开放付费转换。":(reasons.join("；")||"处理复杂度较高，建议本地客户端处理。")};
     }
     async function inspectPdfLocally(file,onProgress){
       const t0=performance.now(),m={fileSize:file.size,pages:null,pagesWithText:0,totalChars:0,textBytes:0,coverage:null,averageCharsPerPage:null,elapsedMs:0};
-      if(file.size>PREFLIGHT_LIMITS.hardParseLimitBytes){m.parseError=true;m.elapsedMs=Math.round(performance.now()-t0);return Object.assign(m,classifyPdf(m),{skipped:true});}
+      if(file.size>PREFLIGHT_LIMITS.hardParseLimitBytes){m.tooLarge=true;m.elapsedMs=Math.round(performance.now()-t0);return Object.assign(m,classifyPdf(m),{skipped:true});}
       let pdf=null;
       try{
         const lib=await loadPdfJs(),bytes=new Uint8Array(await file.arrayBuffer()),loading=lib.getDocument({data:bytes,isEvalSupported:false});
@@ -1238,7 +1240,7 @@
       const panel=$("#preflightPanel");panel.hidden=false;
       if(progress){panel.innerHTML="<h3>正在进行本地 PDF 预检</h3><p>"+escapeHtml(progress)+"</p><p>文件只在当前浏览器中读取，尚未上传服务器。</p>";return;}
       const cloud=results.filter(function(x){return x.route==="cloud_candidate";}).length;
-      panel.innerHTML="<h3>本地预检完成 · "+results.length+" 个文件</h3><p>网页快速通道候选："+cloud+" 个；建议桌面客户端："+(results.length-cloud)+" 个。</p><div class='preflight-list'>"+results.map(function(x){return "<div class='preflight-row'><div><strong>"+escapeHtml(x.fileName)+"</strong><small>"+formatBytes(x.fileSize)+" · "+(x.pages===null?"页数未读取":x.pages+" 页")+" · "+(x.coverage===null?"文字层未检测":"文字覆盖 "+(x.coverage*100).toFixed(1)+"%")+" · "+x.totalChars.toLocaleString("zh-CN")+" 字符</small><small>"+escapeHtml(x.reason)+"</small></div><span class='route-label "+(x.route==="cloud_candidate"?"route-cloud":"route-client")+"'>"+escapeHtml(x.routeLabel)+"</span></div>";}).join("")+"</div><p class='preflight-note'>本轮仅完成本地检测和路线建议，不会上传、扣费或执行真实转换。云端支付与客户端下载安装入口尚未接入。</p>";
+      panel.innerHTML="<h3>本地预检完成 · "+results.length+" 个文件</h3><p>网页快速通道候选："+cloud+" 个；建议桌面客户端："+(results.length-cloud-unknown)+" 个；暂无法判断："+unknown+" 个。</p><div class='preflight-list'>"+results.map(function(x){return "<div class='preflight-row'><div><strong>"+escapeHtml(x.fileName)+"</strong><small>"+formatBytes(x.fileSize)+" · "+(x.pages===null?"页数未读取":x.pages+" 页")+" · "+(x.coverage===null?"文字层未检测":"文字覆盖 "+(x.coverage*100).toFixed(1)+"%")+" · "+x.totalChars.toLocaleString("zh-CN")+" 字符</small><small>"+escapeHtml(x.reason)+"</small></div><span class='route-label "+(x.route==="cloud_candidate"?"route-cloud":"route-client")+"'>"+escapeHtml(x.routeLabel)+"</span></div>";}).join("")+"</div><p class='preflight-note'>本轮仅完成本地检测和路线建议，不会上传、扣费或执行真实转换。云端支付与客户端下载安装入口尚未接入。</p>";
     }
     async function addFiles(fileList){
       const files=Array.from(fileList||[]);if(!files.length)return;
@@ -1263,8 +1265,9 @@
       state.tasks.unshift.apply(state.tasks,added);state.selectedTaskId=added[0].id;state.filter="all";state.search="";$("#globalSearch").value="";
       render();showPreflightResults(results);
       const cloud=results.filter(function(x){return x.route==="cloud_candidate";}).length;
+      const unknown=results.filter(function(x){return x.route==="preflight_unavailable";}).length;
       showModal({title:"PDF 本地预检完成",subtitle:"文件没有上传服务器。以下是处理路线建议，不代表已经开始转换。",
-        content:"<p>网页快速通道候选：<strong>"+cloud+"</strong> 个；建议桌面客户端：<strong>"+(results.length-cloud)+"</strong> 个。</p><div class='directory-list'>"+results.map(function(x){return "<div class='directory-row'><span>"+escapeHtml(x.fileName)+"<br><small>"+escapeHtml(x.reason)+"</small></span><small>"+escapeHtml(x.routeLabel)+"</small></div>";}).join("")+"</div><p>网页端真实转换、付费校验和客户端下载地址尚未接入。本地预检结果只用于路线判断。</p>",
+        content:"<p>网页快速通道候选：<strong>"+cloud+"</strong> 个；建议桌面客户端：<strong>"+(results.length-cloud-unknown)+"</strong> 个；暂无法判断：<strong>"+unknown+"</strong> 个。</p><div class='directory-list'>"+results.map(function(x){return "<div class='directory-row'><span>"+escapeHtml(x.fileName)+"<br><small>"+escapeHtml(x.reason)+"</small></span><small>"+escapeHtml(x.routeLabel)+"</small></div>";}).join("")+"</div><p>网页端真实转换、付费校验和客户端下载地址尚未接入。本地预检结果只用于路线判断。</p>",
         actions:[{action:"close-modal",label:"知道了",primary:true}]});
     }
     function handleAction(action, id, extra) {

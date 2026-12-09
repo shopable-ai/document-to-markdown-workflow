@@ -890,7 +890,7 @@
           <dt>创建时间</dt><dd>${escapeHtml(task.createdAt)}</dd>
           <dt>更新时间</dt><dd>${escapeHtml(task.updatedAt)}</dd>
           <dt>输出格式</dt><dd>Markdown（.md）</dd>
-          ${task.preflight ? `<dt>本地预检</dt><dd>${escapeHtml(task.preflight.routeLabel)}</dd><dt>文字覆盖</dt><dd>${task.preflight.coverage == null ? "未扫描" : (task.preflight.coverage * 100).toFixed(1) + "%"}</dd><dt>提取字符</dt><dd>${task.preflight.totalChars == null ? "未检测" : task.preflight.totalChars.toLocaleString("zh-CN")}</dd><dt>建议</dt><dd>${escapeHtml(task.preflight.reason)}</dd>` : ""}
+          ${task.preflight ? `<dt>本地预检</dt><dd>${escapeHtml(task.preflight.routeLabel)}</dd><dt>文字覆盖</dt><dd>${task.preflight.sampleTextPageRatio == null ? "未判断" : (task.preflight.sampleTextPageRatio * 100).toFixed(0) + "%"}</dd><dt>提取字符</dt><dd>${task.preflight.sampleChars == null ? "未检测" : task.preflight.sampleChars.toLocaleString("zh-CN")}</dd><dt>建议</dt><dd>${escapeHtml(task.preflight.reason)}</dd>` : ""}
           <dt>输出目录</dt><dd class="path-value"><span title="${escapeHtml(outputPath(task))}">${escapeHtml(outputPath(task))}</span><button data-action="open-folder" data-id="${task.id}" title="查看输出目录" aria-label="查看输出目录">${icon("folder", 14)}</button></dd>
         </dl>`;
       const checks = task.status === "completed"
@@ -1275,7 +1275,7 @@
         id:"preflight-"+Date.now()+"-"+i,name:x.fileName,size:x.fileSize,pages:x.pages===null?"未读取":x.pages,status:"review",progress:100,
         elapsedSeconds:Math.round(x.elapsedMs/1000),createdAt:"刚刚",updatedAt:"刚刚",demo:true,
         preflight:{route:x.route,routeLabel:x.routeLabel,reason:x.reason,sampleTextPageRatio:x.sampleTextPageRatio,sampledPages:x.sampledPages,sampleTextPages:x.sampleTextPages,sampleChars:x.sampleChars,elapsedMs:x.elapsedMs,skipped:x.skipped},
-        markdown:"# "+x.fileName.replace(/\.pdf$/i,"")+"\n\n本地 PDF 预检已完成，但尚未执行真实转换。\n\n- 分流建议："+x.routeLabel+"\n- 原因："+x.reason+"\n- 页数："+(x.pages===null?"未读取":x.pages)+"\n- 抽样文字页比例："+(x.sampleTextPageRatio===null?"未检测":(x.sampleTextPageRatio*100).toFixed(0)+"%")+"\n- 提取字符数："+x.totalChars+"\n\n> 当前版本仅演示本地预检和成本分流，不会上传 PDF、扣费或生成真实转换结果。"
+        markdown:"# "+x.fileName.replace(/\.pdf$/i,"")+"\n\n本地 PDF 预检已完成，但尚未执行真实转换。\n\n- 分流建议："+x.routeLabel+"\n- 原因："+x.reason+"\n- 页数："+(x.pages===null?"未读取":x.pages)+"\n- 抽样文字页比例："+(x.sampleTextPageRatio===null?"未检测":(x.sampleTextPageRatio*100).toFixed(0)+"%")+"\n- 提取字符数："+x.sampleChars+"\n\n> 当前版本仅演示本地预检和成本分流，不会上传 PDF、扣费或生成真实转换结果。"
       };});
       state.tasks.unshift.apply(state.tasks,added);state.selectedTaskId=added[0].id;state.filter="all";state.search="";$("#globalSearch").value="";
       render();showPreflightResults(results);

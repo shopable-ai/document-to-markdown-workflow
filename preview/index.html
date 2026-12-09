@@ -1243,9 +1243,9 @@
       if(!host)return false;
       const localSuffixes=["localhost","local","lan","home","home.arpa","internal","intranet","localdomain","test","invalid","example"];
       if(localSuffixes.some(function(suffix){return host===suffix||host.endsWith("."+suffix);}))return false;
-      if(!host.includes("."))return false;
       if(host.includes(":"))return !isNonPublicIPv6(host);
       if(isNonPublicIPv4(host))return false;
+      if(!host.includes("."))return false;
       return true;
     }
     let pdfJsPromise=null;

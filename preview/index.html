@@ -1218,7 +1218,7 @@
     }
     async function inspectPdfLocally(file,onProgress){
       const t0=performance.now(),m={fileSize:file.size,pages:null,pagesWithText:0,totalChars:0,textBytes:0,coverage:null,averageCharsPerPage:null,elapsedMs:0};
-      if(file.size>PREFLIGHT_LIMITS.hardParseLimitBytes){m.tooLarge=true;m.elapsedMs=Math.round(performance.now()-t0);return Object.assign(m,classifyPdf(m),{skipped:true});}
+      if(file.size>PREFLIGHT_LIMITS.maxOriginalBytes){m.tooLarge=true;m.elapsedMs=Math.round(performance.now()-t0);return Object.assign(m,classifyPdf(m),{skipped:true});}
       let pdf=null;
       try{
         const lib=await loadPdfJs(),bytes=new Uint8Array(await file.arrayBuffer()),loading=lib.getDocument({data:bytes,isEvalSupported:false});

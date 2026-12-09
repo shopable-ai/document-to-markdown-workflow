@@ -890,7 +890,7 @@
           <dt>创建时间</dt><dd>${escapeHtml(task.createdAt)}</dd>
           <dt>更新时间</dt><dd>${escapeHtml(task.updatedAt)}</dd>
           <dt>输出格式</dt><dd>Markdown（.md）</dd>
-          ${task.preflight ? `<dt>本地预检</dt><dd>${escapeHtml(task.preflight.routeLabel)}</dd><dt>文字覆盖</dt><dd>${task.preflight.sampleTextPageRatio == null ? "未判断" : (task.preflight.sampleTextPageRatio * 100).toFixed(0) + "%"}</dd><dt>提取字符</dt><dd>${task.preflight.sampleChars == null ? "未检测" : task.preflight.sampleChars.toLocaleString("zh-CN")}</dd><dt>建议</dt><dd>${escapeHtml(task.preflight.reason)}</dd>` : ""}
+          ${task.preflight ? `<dt>本地预检</dt><dd>${escapeHtml(task.preflight.routeLabel)}</dd><dt>文字覆盖</dt><dd>${task.preflight.coverage == null ? "未扫描" : (task.preflight.coverage * 100).toFixed(1) + "%"}</dd><dt>提取字符</dt><dd>${task.preflight.sampleChars == null ? "未检测" : task.preflight.sampleChars.toLocaleString("zh-CN")}</dd><dt>建议</dt><dd>${escapeHtml(task.preflight.reason)}</dd>` : ""}
           <dt>输出目录</dt><dd class="path-value"><span title="${escapeHtml(outputPath(task))}">${escapeHtml(outputPath(task))}</span><button data-action="open-folder" data-id="${task.id}" title="查看输出目录" aria-label="查看输出目录">${icon("folder", 14)}</button></dd>
         </dl>`;
       const checks = task.status === "completed"
@@ -1196,92 +1196,269 @@
         showToast("浏览器阻止了弹出窗口，请允许此页面打开新窗口。", "warning");
       }
     }
-    // 仅在远程部署的网站启用商业预检；本地文件、localhost 和私有开发地址不做分流。
-    const PREFLIGHT_LIMITS={maxCloudCandidateBytes:30*1024*1024,hardParseLimitBytes:30*1024*1024,samplePages:5,minCharsPerSamplePage:80,minSampleTextPageRatio:.6};
+    // Hosted website only: skip this commercial routing logic in local preview/dev environments.
+    const PREFLIGHT={maxBytes:30*1024*1024,samplePages:5,minChars:80,minTextRatio:.6};
     function isRemoteHostedWebsite(){
       if(location.protocol!=="http:"&&location.protocol!=="https:")return false;
       const host=String(location.hostname||"").toLowerCase().replace(/^\[|\]$/g,"");
-      if(!host||host==="localhost"||host.endsWith(".localhost")||host.endsWith(".local")||host==="::1")return false;
-      if(/^127\./.test(host)||host==="0.0.0.0")return false;
-      if(/^10\./.test(host)||/^192\.168\./.test(host))return false;
-      const match=host.match(/^172\.(\d+)\./);
-      if(match&&Number(match[1])>=16&&Number(match[1])<=31)return false;
+      if(!host||host==="localhost"||host.endsWith(".localhost")||host.endsWith(".local")||host==="::1"||/^127\./.test(host)||host==="0.0.0.0"||/^10\./.test(host)||/^192\.168\./.test(host))return false;
+      const m=host.match(/^172\.(\d+)\./);if(m&&+m[1]>=16&&+m[1]<=31)return false;
       return true;
     }
     let pdfJsPromise=null;
     async function loadPdfJs(){
-      if(!pdfJsPromise)pdfJsPromise=import("https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.min.mjs").then(function(lib){lib.GlobalWorkerOptions.workerSrc="https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.worker.min.mjs";return lib;}).catch(function(err){pdfJsPromise=null;throw err;});
+      if(!pdfJsPromise)pdfJsPromise=import("https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.min.mjs").then(function(lib){lib.GlobalWorkerOptions.workerSrc="https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.worker.min.mjs";return lib;}).catch(function(e){pdfJsPromise=null;throw e;});
       return pdfJsPromise;
-    }
-    function classifyPdf(m){
-      if(m.parseError)return {route:"preflight_unavailable",routeLabel:"暂无法判断",reason:"本地快速检测未能完成，文件未上传；可重试或使用客户端。"};
-      const reasons=[];
-      if(m.fileSize>PREFLIGHT_LIMITS.maxCloudCandidateBytes)reasons.push("原始 PDF 较大，上传等待时间可能较长");
-      if(m.sampleTextPageRatio===null||m.sampleTextPageRatio<PREFLIGHT_LIMITS.minSampleTextPageRatio)reasons.push("抽样页面未发现足够文字层，可能是扫描版或以图片为主");
-      const ok=m.fileSize<=PREFLIGHT_LIMITS.maxCloudCandidateBytes&&m.sampleTextPageRatio!==null&&m.sampleTextPageRatio>=PREFLIGHT_LIMITS.minSampleTextPageRatio;
-      return {route:ok?"cloud_candidate":"desktop_recommended",routeLabel:ok?"适合网页快速处理":"建议使用桌面客户端",reason:ok?"文件体积较小，抽样页面以可提取文字为主；少量内嵌图片不影响进入网页快速处理候选。":reasons.join("；")};
     }
     async function inspectPdfLocally(file,onProgress){
       const t0=performance.now(),m={fileSize:file.size,pages:null,sampledPages:0,sampleTextPages:0,sampleTextPageRatio:null,sampleChars:0,elapsedMs:0};
-      if(file.size>PREFLIGHT_LIMITS.hardParseLimitBytes){m.tooLarge=true;m.elapsedMs=Math.round(performance.now()-t0);return Object.assign(m,{route:"desktop_recommended",routeLabel:"建议使用桌面客户端",reason:"原始 PDF 较大，为避免本地预检本身造成等待，跳过解析并建议客户端。",skipped:true});}
+      if(file.size>PREFLIGHT.maxBytes)return Object.assign(m,{route:"desktop_recommended",routeLabel:"建议使用桌面客户端",reason:"原始 PDF 较大，上传等待时间可能较长；跳过逐页预检。",skipped:true});
       let pdf=null;
       try{
-        const lib=await loadPdfJs(),bytes=new Uint8Array(await file.arrayBuffer()),loading=lib.getDocument({data:bytes,isEvalSupported:false});
-        pdf=await loading.promise;m.pages=pdf.numPages;
-        const count=Math.min(pdf.numPages,PREFLIGHT_LIMITS.samplePages),indexes=new Set();
-        if(count===1)indexes.add(1);else for(let i=0;i<count;i++)indexes.add(1+Math.round(i*(pdf.numPages-1)/(count-1)));
-        const sample=[...indexes].sort((a,b)=>a-b);
+        const lib=await loadPdfJs(),data=new Uint8Array(await file.arrayBuffer());
+        pdf=await lib.getDocument({data:data,isEvalSupported:false}).promise;m.pages=pdf.numPages;
+        const count=Math.min(pdf.numPages,PREFLIGHT.samplePages),pages=new Set();
+        if(count===1)pages.add(1);else for(let i=0;i<count;i++)pages.add(1+Math.round(i*(pdf.numPages-1)/(count-1)));
+        const sample=Array.from(pages).sort(function(a,b){return a-b;});
         for(let i=0;i<sample.length;i++){
           const page=await pdf.getPage(sample[i]),content=await page.getTextContent();
-          const text=content.items.filter(function(x){return typeof x.str==="string";}).map(function(x){return x.str;}).join(" ").trim();
+          const text=content.items.filter(function(x){return typeof x.str==="string";}).map(function(x){return x.str;}).join(" ");
           const chars=text.replace(/\s/g,"").length;m.sampledPages++;m.sampleChars+=chars;
-          if(chars>=PREFLIGHT_LIMITS.minCharsPerSamplePage)m.sampleTextPages++;
+          if(chars>=PREFLIGHT.minChars)m.sampleTextPages++;
           page.cleanup();if(onProgress)onProgress(i+1,sample.length);
         }
         m.sampleTextPageRatio=m.sampledPages?m.sampleTextPages/m.sampledPages:0;
-      }catch(err){m.parseError=true;m.errorMessage=err&&err.message?err.message:"PDF 解析失败";}
+      }catch(e){m.parseError=true;m.errorMessage=e&&e.message?e.message:"PDF 解析失败";}
       finally{try{if(pdf)await pdf.destroy();}catch(_){}}
       m.elapsedMs=Math.round(performance.now()-t0);
-      return Object.assign(m,classifyPdf(m),{skipped:false});
+      if(m.parseError)return Object.assign(m,{route:"preflight_unavailable",routeLabel:"暂无法判断",reason:"快速预检未能完成，文件未上传；可重试或使用客户端。"});
+      const ok=file.size<=PREFLIGHT.maxBytes&&m.sampleTextPageRatio>=PREFLIGHT.minTextRatio;
+      return Object.assign(m,{route:ok?"cloud_candidate":"desktop_recommended",routeLabel:ok?"适合网页快速处理":"建议使用桌面客户端",reason:ok?"文件较小，抽样页面以可提取文字为主；少量内嵌图片不影响网页快速处理候选。":"文件较大或抽样页面文字层不足，可能带来较长上传等待或需要 OCR。"});
     }
     function showPreflightResults(results,progress){
       const panel=$("#preflightPanel");panel.hidden=false;
-      if(progress){panel.innerHTML="<h3>正在进行本地快速预检</h3><p>"+escapeHtml(progress)+"</p><p>只抽样检查少量页面，不上传 PDF 内容。</p>";return;}
-      const cloud=results.filter(function(x){return x.route==="cloud_candidate";}).length,unknown=results.filter(function(x){return x.route==="preflight_unavailable";}).length;
-      panel.innerHTML="<h3>本地快速预检完成 · "+results.length+" 个文件</h3><p>网页快速处理候选："+cloud+" 个；建议客户端："+(results.length-cloud-unknown)+" 个；暂无法判断："+unknown+" 个。</p><div class='preflight-list'>"+results.map(function(x){return "<div class='preflight-row'><div><strong>"+escapeHtml(x.fileName)+"</strong><small>"+formatBytes(x.fileSize)+" · "+(x.pages===null?"页数未读取":x.pages+" 页")+" · "+(x.sampleTextPageRatio===null?"文字层未判断":"抽样文字页 "+(x.sampleTextPageRatio*100).toFixed(0)+"%")+" · 抽样 "+x.sampledPages+" 页</small><small>"+escapeHtml(x.reason)+"</small></div><span class='route-label "+(x.route==="cloud_candidate"?"route-cloud":"route-client")+"'>"+escapeHtml(x.routeLabel)+"</span></div>";}).join("")+"</div><p class='preflight-note'>少量内嵌图片不会单独导致转客户端。本轮只给出上传路线建议，不会自动上传、扣费或开始转换。</p>";
+      if(progress){panel.innerHTML="<h3>正在快速预检</h3><p>"+escapeHtml(progress)+"</p><p>仅在浏览器抽样读取文字层，不上传 PDF。</p>";return;}
+      const cloud=results.filter(function(x){return x.route==="cloud_candidate";}).length;
+      panel.innerHTML="<h3>本地快速预检完成</h3><p>网页快速处理候选："+cloud+" 个；建议客户端："+(results.length-cloud)+" 个。</p><div class='preflight-list'>"+results.map(function(x){return "<div class='preflight-row'><div><strong>"+escapeHtml(x.fileName)+"</strong><small>"+formatBytes(x.fileSize)+" · "+(x.pages===null?"页数未读取":x.pages+" 页")+" · 抽样文字页 "+(x.sampleTextPageRatio===null?"未判断":(x.sampleTextPageRatio*100).toFixed(0)+"%")+"</small><small>"+escapeHtml(x.reason)+"</small></div><span class='route-label "+(x.route==="cloud_candidate"?"route-cloud":"route-client")+"'>"+escapeHtml(x.routeLabel)+"</span></div>";}).join("")+"</div><p class='preflight-note'>少量内嵌图片不单独触发客户端分流。此处只给路线建议，不上传、不收费、不开始真实转换。</p>";
     }
     function addFilesLocally(fileList){
-      const files=Array.from(fileList||[]);if(!files.length)return;
-      const valid=files.filter(function(file){return file.name.toLowerCase().endsWith(".pdf")||file.type==="application/pdf";});
+      const files=Array.from(fileList||[]),valid=files.filter(function(file){return file.name.toLowerCase().endsWith(".pdf")||file.type==="application/pdf";});
       const invalid=files.length-valid.length;if(invalid)showToast(invalid+" 个文件不是 PDF，已跳过。","warning");if(!valid.length)return;
-      const added=valid.map(function(file,index){return {id:"upload-"+Date.now()+"-"+index,name:file.name,size:file.size,pages:"待识别",status:"processing",progress:0,elapsedSeconds:0,createdAt:"刚刚",updatedAt:"刚刚",demo:true,markdown:"# "+file.name.replace(/\.pdf$/i,"")+"\n\n此文件已加入本地预览演示队列。\n\n> 当前本地预览不执行真实 PDF 转换。"};});
+      const added=valid.map(function(file,i){return {id:"upload-"+Date.now()+"-"+i,name:file.name,size:file.size,pages:"待识别",status:"processing",progress:0,elapsedSeconds:0,createdAt:"刚刚",updatedAt:"刚刚",demo:true,markdown:"# "+file.name.replace(/\.pdf$/i,"")+"\n\n本地预览演示任务；此环境跳过服务器商业预检。"};});
       state.tasks.unshift.apply(state.tasks,added);state.selectedTaskId=added[0].id;state.filter="all";state.search="";$("#globalSearch").value="";render();
-      showToast("本地预览环境：已加入演示任务，跳过服务器商业预检。","success");
-    }    async function addFiles(fileList){
-      if(!isRemoteHostedWebsite()){addFilesLocally(fileList);return;}\n      const files=Array.from(fileList||[]);if(!files.length)return;
-      const valid=files.filter(function(file){return file.name.toLowerCase().endsWith(".pdf")||file.type==="application/pdf";});
+      showToast("本地预览环境：跳过服务器商业预检。","success");
+    }
+    async function addFiles(fileList){
+      if(!isRemoteHostedWebsite()){addFilesLocally(fileList);return;}
+      const files=Array.from(fileList||[]),valid=files.filter(function(file){return file.name.toLowerCase().endsWith(".pdf")||file.type==="application/pdf";});
       const invalid=files.length-valid.length;if(invalid)showToast(invalid+" 个文件不是 PDF，已跳过。","warning");if(!valid.length)return;
       const title=$(".upload-title",$("#uploadZone")),original=title.textContent,results=[];
       $("#uploadZone").setAttribute("aria-busy","true");
       try{
         for(let i=0;i<valid.length;i++){
-          const file=valid[i];title.textContent="正在本地检查 "+(i+1)+"/"+valid.length+"："+file.name;
-          showPreflightResults([],"正在检查 "+file.name+"，读取 PDF 文字层；不会上传原始文件。");
-          const metrics=await inspectPdfLocally(file,function(page,total){showPreflightResults([],""+file.name+"：正在检查第 "+page+"/"+total+" 页。");});
-          results.push(Object.assign(metrics,{fileName:file.name}));
+          const file=valid[i];title.textContent="正在预检 "+(i+1)+"/"+valid.length+"："+file.name;
+          showPreflightResults([],"抽样检查 "+file.name+" 的文字层；不会上传文件。");
+          const result=await inspectPdfLocally(file,function(page,total){showPreflightResults([],"抽样读取第 "+page+"/"+total+" 页。");});
+          results.push(Object.assign(result,{fileName:file.name}));
         }
       }finally{title.textContent=original;$("#uploadZone").removeAttribute("aria-busy");}
-      const added=results.map(function(x,i){return {
-        id:"preflight-"+Date.now()+"-"+i,name:x.fileName,size:x.fileSize,pages:x.pages===null?"未读取":x.pages,status:"review",progress:100,
-        elapsedSeconds:Math.round(x.elapsedMs/1000),createdAt:"刚刚",updatedAt:"刚刚",demo:true,
-        preflight:{route:x.route,routeLabel:x.routeLabel,reason:x.reason,sampleTextPageRatio:x.sampleTextPageRatio,sampledPages:x.sampledPages,sampleTextPages:x.sampleTextPages,sampleChars:x.sampleChars,elapsedMs:x.elapsedMs,skipped:x.skipped},
-        markdown:"# "+x.fileName.replace(/\.pdf$/i,"")+"\n\n本地 PDF 预检已完成，但尚未执行真实转换。\n\n- 分流建议："+x.routeLabel+"\n- 原因："+x.reason+"\n- 页数："+(x.pages===null?"未读取":x.pages)+"\n- 抽样文字页比例："+(x.sampleTextPageRatio===null?"未检测":(x.sampleTextPageRatio*100).toFixed(0)+"%")+"\n- 提取字符数："+x.sampleChars+"\n\n> 当前版本仅演示本地预检和成本分流，不会上传 PDF、扣费或生成真实转换结果。"
-      };});
-      state.tasks.unshift.apply(state.tasks,added);state.selectedTaskId=added[0].id;state.filter="all";state.search="";$("#globalSearch").value="";
-      render();showPreflightResults(results);
-      const cloud=results.filter(function(x){return x.route==="cloud_candidate";}).length;
-      const unknown=results.filter(function(x){return x.route==="preflight_unavailable";}).length;
-      showModal({title:"PDF 本地预检完成",subtitle:"文件没有上传服务器。以下是处理路线建议，不代表已经开始转换。",
-        content:"<p>网页快速通道候选：<strong>"+cloud+"</strong> 个；建议桌面客户端：<strong>"+(results.length-cloud-unknown)+"</strong> 个；暂无法判断：<strong>"+unknown+"</strong> 个。</p><div class='directory-list'>"+results.map(function(x){return "<div class='directory-row'><span>"+escapeHtml(x.fileName)+"<br><small>"+escapeHtml(x.reason)+"</small></span><small>"+escapeHtml(x.routeLabel)+"</small></div>";}).join("")+"</div><p>网页端真实转换、付费校验和客户端下载地址尚未接入。本地预检结果只用于路线判断。</p>",
-        actions:[{action:"close-modal",label:"知道了",primary:true}]});
+      const added=results.map(function(x,i){return {id:"preflight-"+Date.now()+"-"+i,name:x.fileName,size:x.fileSize,pages:x.pages===null?"未读取":x.pages,status:"review",progress:100,elapsedSeconds:Math.round(x.elapsedMs/1000),createdAt:"刚刚",updatedAt:"刚刚",demo:true,preflight:{route:x.route,routeLabel:x.routeLabel,reason:x.reason,sampleTextPageRatio:x.sampleTextPageRatio,sampledPages:x.sampledPages,sampleChars:x.sampleChars},markdown:"# "+x.fileName.replace(/\.pdf$/i,"")+"\n\n预检建议："+x.routeLabel+"\n"+x.reason+"\n\n> 当前仅为本地预检原型，不会上传、收费或真实转换。"};});
+      state.tasks.unshift.apply(state.tasks,added);state.selectedTaskId=added[0].id;state.filter="all";state.search="";$("#globalSearch").value="";render();showPreflightResults(results);
+      showModal({title:"PDF 快速预检完成",subtitle:"文件尚未上传服务器。",content:"<p>网页快速处理候选："+results.filter(function(x){return x.route==="cloud_candidate";}).length+" 个；建议客户端："+results.filter(function(x){return x.route!=="cloud_candidate";}).length+" 个。</p><p>真实云端转换、支付和客户端下载尚未接入。</p>",actions:[{action:"close-modal",label:"知道了",primary:true}]});
     }
+    function handleAction(action, id, extra) {
+      const task = id ? state.tasks.find((item) => item.id === id) : selectedTask();
+      switch (action) {
+        case "clear-completed": {
+          const count = state.tasks.filter((item) => item.status === "completed").length;
+          if (!count) { showToast("没有可清理的已完成任务。"); return; }
+          showModal({
+            title: "清理已完成任务",
+            subtitle: "此操作只影响当前浏览器中的演示列表。",
+            content: `确定移除 ${count} 个已完成任务吗？待复核和进行中的任务不会受到影响。`,
+            actions: [{ action: "close-modal", label: "取消" }, { action: "confirm-clear-completed", label: "清理任务", danger: true }]
+          });
+          break;
+        }
+        case "confirm-clear-completed": {
+          const before = state.tasks.length;
+          state.tasks = state.tasks.filter((item) => item.status !== "completed");
+          state.selectedIds = state.selectedIds.filter((selectedId) => state.tasks.some((item) => item.id === selectedId));
+          closeModal(); render(); showToast(`已清理 ${before - state.tasks.length} 个已完成演示任务。`, "success");
+          break;
+        }
+        case "more":
+          state.menuFor = state.menuFor === id ? null : id;
+          renderRows();
+          break;
+        case "open-folder":
+        case "more-open":
+        case "open-directory":
+          if (id) state.selectedTaskId = id;
+          render(); openDirectory(task || selectedTask());
+          break;
+        case "more-details":
+          state.selectedTaskId = id; state.menuFor = null; render();
+          $("#detailCard").scrollIntoView({ behavior: "smooth", block: "nearest" });
+          showToast("已切换到该任务的文件详情。");
+          break;
+        case "more-review":
+          if (task) { task.status = "review"; task.progress = 100; task.updatedAt = "刚刚"; state.selectedTaskId = id; state.menuFor = null; render(); showToast("已将演示任务标记为待复核。", "success"); }
+          break;
+        case "more-delete":
+          if (!task) return;
+          showModal({
+            title: "删除任务",
+            subtitle: "仅从当前演示列表中移除。",
+            content: `确定删除「${escapeHtml(task.name)}」吗？此操作不会删除电脑上的任何文件。`,
+            actions: [{ action: "close-modal", label: "取消" }, { action: "confirm-delete", label: "删除任务", danger: true }]
+          });
+          state.deleteTargetId = id;
+          break;
+        case "confirm-delete": {
+          const target = state.deleteTargetId;
+          state.tasks = state.tasks.filter((item) => item.id !== target);
+          state.selectedIds = state.selectedIds.filter((item) => item !== target);
+          state.menuFor = null; closeModal(); render(); showToast("演示任务已移除。", "success");
+          break;
+        }
+        case "open-output":
+          if (extra === "markdown") { state.view = "preview"; renderMarkdown(); $("#previewCard").scrollIntoView({ behavior: "smooth", block: "nearest" }); }
+          if (extra === "assets") openAssetsModal();
+          if (extra === "report") openReportModal();
+          break;
+        case "download-md": downloadMarkdown(); break;
+        case "download-report": downloadReport(); break;
+        case "download-zip": downloadZip(); break;
+        case "open-new-window": openNewWindow(); break;
+        case "open-directory": openDirectory(); break;
+        case "settings":
+          showModal({ title: "工作台设置", subtitle: "R2 交互预览设置面板", content: `<p>当前版本使用浅色桌面工作台主题，蓝色为统一交互强调色。</p><p>PDF 转换引擎、真实输出目录与持久化设置尚未接入；本页面的任务数据仅保存在当前页面内存中。</p>`, actions: [{ action: "close-modal", label: "关闭" }] });
+          break;
+        case "top-more":
+          showModal({ title: "更多", subtitle: "工作台演示", content: `<p>当前版本包含任务筛选、文件选择、Markdown 预览、输出目录模拟视图和 ZIP 演示导出。</p>`, actions: [{ action: "close-modal", label: "知道了" }] });
+          break;
+        case "help":
+          showModal({ title: "帮助与反馈", subtitle: "交互预览说明", content: `<p>点击任务行可切换右侧详情；勾选复选框可多选；拖入 PDF 可创建演示任务；任务右侧的更多菜单可修改演示状态。</p><p>本页面不执行真实 PDF 解析、OCR 或 Markdown 转换。</p>`, actions: [{ action: "close-modal", label: "关闭" }] });
+          break;
+        case "close-modal": closeModal(); break;
+      }
+    }
+    document.addEventListener("click", (event) => {
+      const actionButton = event.target.closest("[data-action]");
+      if (actionButton) {
+        event.stopPropagation();
+        const action = actionButton.dataset.action;
+        const id = actionButton.dataset.id || null;
+        const kind = actionButton.dataset.kind || null;
+        handleAction(action, id, kind);
+        return;
+      }
+      const filterButton = event.target.closest("[data-filter]");
+      if (filterButton) {
+        state.filter = filterButton.dataset.filter;
+        state.menuFor = null;
+        render();
+        return;
+      }
+      const viewButton = event.target.closest("[data-view]");
+      if (viewButton) {
+        state.view = viewButton.dataset.view;
+        renderMarkdown();
+        return;
+      }
+      const navButton = event.target.closest("[data-nav]");
+      if (navButton) {
+        const nav = navButton.dataset.nav;
+        $$(".nav-item").forEach((item) => item.classList.toggle("active", item.dataset.nav === nav));
+        if (nav === "new") $("#uploadZone").scrollIntoView({ behavior: "smooth", block: "nearest" });
+        if (nav === "tasks") $("#taskSection").scrollIntoView({ behavior: "smooth", block: "nearest" });
+        if (nav === "outputs") $("#outputsCard").scrollIntoView({ behavior: "smooth", block: "nearest" });
+        if (nav === "checks") $("#checksCard").scrollIntoView({ behavior: "smooth", block: "nearest" });
+        if (nav === "home") { state.filter = "all"; state.search = ""; $("#globalSearch").value = ""; render(); $("#pageTop").scrollIntoView({ behavior: "smooth", block: "nearest" }); }
+        if (nav === "settings") handleAction("settings");
+        if (nav === "help") handleAction("help");
+        return;
+      }
+      const row = event.target.closest("[data-row-id]");
+      if (row && !event.target.closest("input,button")) {
+        state.selectedTaskId = row.dataset.rowId;
+        state.menuFor = null;
+        render();
+        return;
+      }
+      if (!event.target.closest(".more-menu")) {
+        if (state.menuFor) { state.menuFor = null; renderRows(); }
+      }
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        if (state.modal) closeModal();
+        if (state.menuFor) { state.menuFor = null; renderRows(); }
+      }
+      if ((event.key === "Enter" || event.key === " ") && event.target.matches("[data-row-id]")) {
+        event.preventDefault();
+        state.selectedTaskId = event.target.dataset.rowId;
+        render();
+      }
+    });
+    document.addEventListener("change", (event) => {
+      if (event.target.matches("[data-select-id]")) {
+        const id = event.target.dataset.selectId;
+        if (event.target.checked && !state.selectedIds.includes(id)) state.selectedIds.push(id);
+        if (!event.target.checked) state.selectedIds = state.selectedIds.filter((item) => item !== id);
+        state.selectedTaskId = id;
+        render();
+      }
+      if (event.target.id === "selectAll") {
+        const visible = filteredTasks().map((task) => task.id);
+        if (event.target.checked) state.selectedIds = Array.from(new Set([...state.selectedIds, ...visible]));
+        else state.selectedIds = state.selectedIds.filter((id) => !visible.includes(id));
+        render();
+      }
+    });
+    $("#globalSearch").addEventListener("input", (event) => {
+      state.search = event.target.value;
+      renderRows();
+      renderFilters();
+    });
+    $("#uploadZone").addEventListener("click", (event) => {
+      if (event.target.id !== "fileInput") $("#fileInput").click();
+    });
+    $("#uploadZone").addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") { event.preventDefault(); $("#fileInput").click(); }
+    });
+    $("#fileInput").addEventListener("change", (event) => {
+      void addFiles(event.target.files);
+      event.target.value = "";
+    });
+    ["dragenter", "dragover"].forEach((name) => $("#uploadZone").addEventListener(name, (event) => {
+      event.preventDefault(); $("#uploadZone").classList.add("dragover");
+    }));
+    ["dragleave", "drop"].forEach((name) => $("#uploadZone").addEventListener(name, (event) => {
+      event.preventDefault(); $("#uploadZone").classList.remove("dragover");
+    }));
+    $("#uploadZone").addEventListener("drop", (event) => { void addFiles(event.dataTransfer.files); });
+    $("#modalBackdrop").addEventListener("click", (event) => { if (event.target === $("#modalBackdrop")) closeModal(); });
+
+    window.setInterval(() => {
+      let changed = false;
+      state.tasks.forEach((task) => {
+        if (task.status === "processing" && task.demo) {
+          task.elapsedSeconds += 1;
+          task.progress = Math.min(100, task.progress + 1);
+          if (task.progress >= 100) {
+            task.status = "review";
+            task.updatedAt = "刚刚";
+            showToast(`${task.name} 的模拟进度已结束，状态转为待复核。`, "success");
+          }
+          changed = true;
+        }
+      });
+      if (changed) render();
+    }, 1000);
+
+    render();
+  </script>
+</body>
+</html>

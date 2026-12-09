@@ -1225,8 +1225,8 @@
         pdf=await loading.promise;m.pages=pdf.numPages;
         for(let n=1;n<=pdf.numPages;n++){
           const page=await pdf.getPage(n),content=await page.getTextContent();
-          const text=content.items.filter(function(x){return typeof x.str==="string";}).map(function(x){return x.str;}).join(" ").replace(/\\s+/g," ").trim();
-          const chars=text.replace(/\\s/g,"").length;m.totalChars+=chars;m.textBytes+=new TextEncoder().encode(text).length;
+          const text=content.items.filter(function(x){return typeof x.str==="string";}).map(function(x){return x.str;}).join(" ").replace(/\s+/g," ").trim();
+          const chars=text.replace(/\s/g,"").length;m.totalChars+=chars;m.textBytes+=new TextEncoder().encode(text).length;
           if(chars>=PREFLIGHT_LIMITS.minCharsForTextPage)m.pagesWithText++;
           page.cleanup();if(onProgress)onProgress(n,pdf.numPages);
         }
@@ -1260,7 +1260,7 @@
         id:"preflight-"+Date.now()+"-"+i,name:x.fileName,size:x.fileSize,pages:x.pages===null?"未读取":x.pages,status:"review",progress:100,
         elapsedSeconds:Math.round(x.elapsedMs/1000),createdAt:"刚刚",updatedAt:"刚刚",demo:true,
         preflight:{route:x.route,routeLabel:x.routeLabel,reason:x.reason,coverage:x.coverage,totalChars:x.totalChars,textBytes:x.textBytes,pagesWithText:x.pagesWithText,elapsedMs:x.elapsedMs,skipped:x.skipped},
-        markdown:"# "+x.fileName.replace(/\\.pdf$/i,"")+"\n\n本地 PDF 预检已完成，但尚未执行真实转换。\n\n- 分流建议："+x.routeLabel+"\n- 原因："+x.reason+"\n- 页数："+(x.pages===null?"未读取":x.pages)+"\n- 文字覆盖率："+(x.coverage===null?"未检测":(x.coverage*100).toFixed(1)+"%")+"\n- 提取字符数："+x.totalChars+"\n\n> 当前版本仅演示本地预检和成本分流，不会上传 PDF、扣费或生成真实转换结果。"
+        markdown:"# "+x.fileName.replace(/\.pdf$/i,"")+"\n\n本地 PDF 预检已完成，但尚未执行真实转换。\n\n- 分流建议："+x.routeLabel+"\n- 原因："+x.reason+"\n- 页数："+(x.pages===null?"未读取":x.pages)+"\n- 文字覆盖率："+(x.coverage===null?"未检测":(x.coverage*100).toFixed(1)+"%")+"\n- 提取字符数："+x.totalChars+"\n\n> 当前版本仅演示本地预检和成本分流，不会上传 PDF、扣费或生成真实转换结果。"
       };});
       state.tasks.unshift.apply(state.tasks,added);state.selectedTaskId=added[0].id;state.filter="all";state.search="";$("#globalSearch").value="";
       render();showPreflightResults(results);

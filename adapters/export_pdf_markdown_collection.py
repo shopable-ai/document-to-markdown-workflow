@@ -341,7 +341,10 @@ def build_collection(
     return manifest
 
 
-def _official_book(package: Path) -> tuple[Path, str, dict[str, str]]:
+def _official_book(package: Path, candidate: dict[str, Any]) -> tuple[Path, str, dict[str, str]]:
+    if candidate.get("route") == "mineru":
+        return package / "reader", candidate["index_sha256"], candidate["reader_asset_sha256"]
+
     if hybrid.reader_stage_expected(package):
         if _read_json(package / "reports/validation-result.json").get("validator") != hybrid.VALIDATOR:
             raise ValueError(f"reader projection was not covered by hybrid replay: {package}")
@@ -396,9 +399,15 @@ def _stage_official_collection(ledger: dict[str, Any], source_root: Path | None,
         staging.mkdir()
         for number, (source, row, relative, book) in enumerate(entries, 1):
             package = Path(row["selected_package_root"])
-            origin, index_sha, files = _official_book(package)
+            candidate = next((item for item in row["candidates"] if item["status"] == "strict-accepted"
+                              and item["batch_root"] == row["selected_batch_root"]
+                              and item["package_root"] == str(package)), None)
+            if candidate is None:
+                raise ValueError(f"selected package lacks a fresh strict replay: {source}")
+            origin, index_sha, files = _official_book(package, candidate)
+            origin_relative = origin.relative_to(package)
             for name, digest in {"index.md": index_sha, **files}.items():
-                original = projection._file(origin, name)
+                original = projection._file(package, (origin_relative / name).as_posix())
                 target = staging / book / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 if name == "index.md" or not try_clone_render(original, target):

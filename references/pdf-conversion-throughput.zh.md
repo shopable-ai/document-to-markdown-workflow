@@ -47,3 +47,17 @@
 三组都传入 `--source-list /absolute/ordered-pdfs.txt --output-root /absolute/new-arm`；用 `--help` 核对依赖和参数。语言数据默认沿用正式登记路径，开跑前记录引擎、工具、配置和语言模型指纹。每臂保存标准输出、批次登记和结果、各书独立验收、活动日志 `reports/local-page-activity.jsonl` 与批次计时 `.collection-attempts/timing.jsonl`。Mac 资源样本用 [采样器](../tests/tools/sample_mac_pdf_performance.py)，分别跟踪各实验图进程组，对照开臂前、有效工作中和结束后报告交换、热状态、CPU、RSS、磁盘 I/O 与可用空间。发生暂停或异常时保留原始证据。入口当前只接受新根；暂停后同臂缓存恢复通过轻量测试，跨臂共用已复验起点的真实续跑对照还没有可执行证据。
 
 专家先核各臂严格验收，再按[评分硬门](quality-targets.zh.md)和[审计指南](markdown-quality-audit.zh.md)记录源页或区域、八维分项、未知覆盖、一票否决和复核证据。每个声称达标的页或区域至少 95/100，项目正式目标仍是 97/100。基线也要评分，抽查所得结论只对审过的页或区域有效。
+
+## PDF A2 影子对账
+
+在隔离目录中用获准的单份样本显式启用。选页由现行预检排序、去重并校验范围。日常 PDF 图和后台队列继续使用逐页入口。
+
+~~~bash
+python3 adapters/lan_pdf_to_markdown.py --source /absolute/sample.pdf \
+  --output-root /absolute/isolated-root --pages 2-5,9 \
+  --execute --no-model --a2-shadow
+~~~
+
+每次只从 SHA-256 一致的只读临时源快照预取一段，每段最多 32 个相邻选中页，单页照常逐页。每种模式各有 30 秒时限、8 MiB 标准输出和 16 KiB 标准错误预算。逐页证据保留原文、完整单页 XHTML、源页绑定、路由指标和 pdfplumber 计数。批量投影与相应物理页的独立调用做字节对账。对账相等的原文和 XHTML 可在报告所指的基线证据复查。包内的 `reports/a2-shadow.json` 可查批命令、时间、两路摘要、逐页差异及回退原因。状态 `matched-content` 表示两路内容对账通过。空白页、无可用原生层、任一路重复内容、告警、超时、输出异常或内容失配都会使整段记录为 `fallback`。
+
+来源变化时中止本次尝试并使候选失效，已写出的基线诊断按原来源保留。修复后重新核对来源，在新的隔离输出根启动。每次重新生成候选。撤回时省略 `--a2-shadow`。两种模式都以逐页基线供下游使用，最终包仍须通过独立 A7。分别记录逐页基线、候选预取及分段验证和影子总成本。 [机器契约](../contracts/native-content-model.yaml)

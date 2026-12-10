@@ -5,6 +5,7 @@ import csv
 import json
 from pathlib import Path
 import shutil
+from zipfile import ZipFile
 
 import pytest
 
@@ -297,6 +298,91 @@ def test_official_replays_instead_of_trusting_previously_complete_ledger(officia
     with pytest.raises(ValueError, match="1/2 sources strictly accepted"):
         exporter.build_official_collection(output_root=output, replay_jobs=4)
     assert not (output / "Markdown成品").exists()
+
+
+@pytest.fixture
+def official_mineru_book(official_collection):
+    if shutil.which("pandoc") is None:
+        pytest.skip("MinerU reader references require Pandoc")
+    output, _, _, _, _ = official_collection
+    registry = output / "conversions/_current/directory-registry.json"
+    registrations = json.loads(registry.read_text(encoding="utf-8"))
+    original_sources = Path(registrations[0]["source_list"])
+    source = output.parent / "sources/子目录/MinerU.pdf"
+    _synthetic_text_pdf(source)
+    with original_sources.open("a", encoding="utf-8") as handle:
+        handle.write(f"{source}\n")
+    batch_root = output / "conversions/mineru"
+    _registry(output, [*registrations, {"run_root": str(batch_root)}])
+    package = _manifest(batch_root, [source], route="mineru")[source]
+    reader = package / "reader"
+    name = "images/subdir/chapter figure.png"
+    asset = reader / name
+    asset.parent.mkdir(parents=True)
+    asset.write_bytes(b"MinerU image")
+    index = reader / "index.md"
+    index.write_text("# MinerU\n\n![Figure][ref]\n\n[ref]: images/subdir/chapter%20figure.png\n", encoding="utf-8")
+    archive = package / "evidence/raw.zip"
+    archive.parent.mkdir()
+    with ZipFile(archive, "w") as raw:
+        raw.write(index, "markdown.md")
+        raw.write(asset, name)
+        raw.writestr("images/unreferenced.png", b"archive only")
+        raw.writestr("middle_json.json", json.dumps({
+            "schema": "docvortex.middle", "schema_version": "2.0", "is_full_document": True,
+            "metadata": {"file_suffix": "pdf", "producer": {"name": "mineru", "version": "4.3.0"},
+                         "document": {"page_count": 1, "page_count_kind": "physical"}},
+            "pages": [{"page_idx": 0, "blocks": [
+                {"type": "text", "index": 0, "bbox": [0.1, 0.1, 0.7, 0.2], "content": "A figure"},
+            ]}],
+        }))
+    _json(archive.parent / "publication.json", {
+        "status": "published", "converter_exit_code": 0, "pages": "all",
+        "archive": str(archive), "archive_sha256": exporter._sha256(archive), "markdown": str(index),
+        "source_pdf": str(source), "source_pdf_sha256": exporter._sha256(source),
+        "images": [name], "image_count": 1, "archive_only_image_count": 1, "reviewed_supplements": [],
+    })
+    completion = exporter.consolidation.batch._inspect_mineru_completion(
+        package, source_path=str(source), source_sha256=exporter._sha256(source), requested_pages="all", write_report=True,
+    )
+    assert completion["accepted"], completion
+    return output, index, asset
+
+
+def test_official_exports_only_referenced_mineru_reader_files(official_mineru_book, capsys):
+    output, index, asset = official_mineru_book
+    assert exporter.main(["--output-root", str(output)]) == 0
+    manifest = json.loads(capsys.readouterr().out)
+    row = next(item for item in manifest["items"] if item["source_markdown"] == str(index))
+    book = output / "Markdown成品/子目录/MinerU"
+    name = "images/subdir/chapter figure.png"
+    assert manifest["published_count"] == 3
+    assert row["delivery_asset_sha256"] == {name: exporter._sha256(asset)}
+    assert {path.relative_to(book).as_posix() for path in book.rglob("*") if path.is_file()} == {"index.md", name}
+    assert (book / "index.md").read_bytes() == index.read_bytes()
+    assert (book / name).read_bytes() == asset.read_bytes()
+
+
+@pytest.mark.parametrize("when", ["before-replay", "after-replay"])
+def test_official_rejects_changed_mineru_asset(official_mineru_book, monkeypatch, when):
+    output, _, asset = official_mineru_book
+    if when == "before-replay":
+        assert exporter.consolidation.consolidate(output)["status"] == "complete"
+        asset.write_bytes(b"changed after the previous ledger")
+        reason = "2/3 sources strictly accepted"
+    else:
+        stage = exporter._stage_official_collection
+
+        def mutate_then_stage(ledger, source_root, delivery):
+            asset.write_bytes(b"changed after the fresh replay")
+            return stage(ledger, source_root, delivery)
+
+        monkeypatch.setattr(exporter, "_stage_official_collection", mutate_then_stage)
+        reason = "invalid or changed export file"
+    with pytest.raises(ValueError, match=reason):
+        exporter.build_official_collection(output_root=output)
+    assert not (output / "Markdown成品").exists()
+    assert not list(output.glob(".pdf-collection-*"))
 
 
 @pytest.mark.parametrize("interrupt", [True, False])

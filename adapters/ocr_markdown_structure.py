@@ -217,7 +217,7 @@ def _block(kind: str, markdown: str, rows: list[list[Candidate]], **extra: Any) 
     }
 
 
-def reconstruct(payload: dict[str, Any], *, page: int) -> dict[str, Any]:
+def reconstruct(payload: dict[str, Any], *, page: int | None) -> dict[str, Any]:
     candidates = parse_candidates(payload)
     rows = group_rows(candidates)
     median_height = statistics.median(item.height for item in candidates)

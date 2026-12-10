@@ -32,13 +32,17 @@ def _registry(root, records):
     return path
 
 
-def _manifest(root, sources, *, pages="all"):
+def _manifest(root, sources, *, pages="all", route=None):
     packages = {source: root / "runs" / f"registered-{source.stem}" for source in sources}
     path = root / "manifest.json"
+    inputs = [{"source_path": str(source), "source_sha256": None} for source in sources]
+    if route is not None:
+        for item in inputs:
+            item["route"] = route
     _json(path, {
         "mode": "lan-pdf-route-aware-batch",
         "config": {"pages": pages},
-        "inputs": [{"source_path": str(source), "source_sha256": None} for source in sources],
+        "inputs": inputs,
         "run_roots": {
             str(source): {"path": str(package), "source_sha256": batch.sha256(source)}
             for source, package in packages.items()
@@ -146,6 +150,47 @@ def test_ignores_result_redirect_and_verifies_real_native_page_count(tmp_path):
     assert verdict["sources"][str(redirected)]["status"] == "pending"
     assert verdict["sources"][str(redirected)]["candidates"][0]["package_root"] == str(packages[redirected])
     assert verdict["sources"][str(wrong_count)]["candidates"][0]["reason"] == "package page count differs from the original PDF"
+
+
+@pytest.mark.skipif(shutil.which("pdfinfo") is None, reason="strict replay requires pdfinfo")
+@pytest.mark.parametrize(("pages", "total_pages", "index_matches", "reason"), [
+    ("all", 1, True, None),
+    ("1", 1, True, "manifest did not request all pages"),
+    ("all", 2, True, "package page count differs from the original PDF"),
+    ("all", 1, False, "SHA-256 mismatch"),
+])
+def test_mineru_replay_is_bound_to_manifest_and_reader(tmp_path, monkeypatch, pages, total_pages, index_matches, reason):
+    root, source_list, [source] = _collection(tmp_path, "book")
+    batch_root = root / "conversions/mineru"
+    _registry(root, [{"run_root": str(batch_root), "source_list": str(source_list)}])
+    package = _manifest(batch_root, [source], pages=pages, route="mineru")[source]
+    index = package / "reader/index.md"
+    index.parent.mkdir(parents=True)
+    index.write_text("# Book\n", encoding="utf-8")
+    _json(package / "evidence/publication.json", {"images": []})
+    _json(package / batch.FINAL_VALIDATION_REPORT, {"status": "passed"})
+    # An old result row cannot redirect the replay or select the route.
+    _json(batch_root / "results.json", {"items": [_result(source, batch_root / "unregistered", "passed")]})
+
+    def replay(run_root, *, source_path, source_sha256, requested_pages):
+        assert (run_root, source_path, source_sha256, requested_pages) == (
+            package, str(source), batch.sha256(source), pages,
+        )
+        return {"accepted": True, "status": "passed", "full_pdf_coverage": True, "total_pages": total_pages,
+                "index_path": index, "index_sha256": batch.sha256(index) if index_matches else "0" * 64}
+
+    monkeypatch.setattr(batch, "_inspect_mineru_completion", replay)
+    verdict = consolidation.consolidate(root)
+    row = verdict["sources"][str(source)]
+    candidate, = row["candidates"]
+    assert candidate["route"] == "mineru" and candidate["recorded_status"] is None
+    if reason is None:
+        assert row["status"] == "strict-accepted" and row["selected_package_root"] == str(package)
+        assert candidate["index_markdown"] == str(index) and candidate["index_sha256"] == batch.sha256(index)
+        assert candidate["reader_asset_sha256"] == {}
+    else:
+        assert row["status"] == "needs-review" and row["selected_package_root"] is None
+        assert reason in candidate["reason"]
 
 
 @pytest.mark.parametrize("problem", ["ambiguous-list", "duplicate-source", "source-changed", "escape", "missing-bind"])

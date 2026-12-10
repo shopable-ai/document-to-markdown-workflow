@@ -48,8 +48,10 @@ except ImportError:  # pragma: no cover - package-style imports in tests/tools
 
 try:
     import pdf_resource_slots as resource_slots
+    from pdf_single_book_progress import Progress
 except ImportError:  # pragma: no cover - package-style imports in tests/tools
     from . import pdf_resource_slots as resource_slots
+    from .pdf_single_book_progress import Progress
 
 try:
     import pdf_disk_guard as disk_guard
@@ -2576,13 +2578,20 @@ def run_page_hybrid_graph(
         raise ValueError(f"run root must be new or explicitly resumed: {run_root}")
     run_root.mkdir(parents=True, exist_ok=True)
     started = time.time()
+    progress = Progress(source, run_root, facts["sha256"], selected, facts["total_pages"])
     wait_record = run_root / resource_slots.HYBRID_LOCAL_WAIT_RECORD
     active_wait: tuple[str, float] | None = None
+    phase_before_wait = "planning"
     wait_counts: dict[str, int] = {}
     wait_seconds: dict[str, float] = {}
 
     def report_slot(stage: str | None) -> None:
-        nonlocal active_wait
+        nonlocal active_wait, phase_before_wait
+        if stage is not None and active_wait is None:
+            phase_before_wait = progress.phase
+            progress.stage("waiting-local-pdf-slot")
+        elif stage is None and active_wait is not None:
+            progress.stage(phase_before_wait)
         if stage is not None or active_wait is not None:
             now = time.monotonic()
             if active_wait is not None:
@@ -2614,6 +2623,7 @@ def run_page_hybrid_graph(
             )
             replay = hybrid_batch.replay_committed_hybrid(
                 run_root, source, facts["sha256"], selected, replay_jobs=local_ocr_jobs,
+                live_progress=progress,
             ) if resume else None
             if replay is not None:
                 _code, result = replay
@@ -2632,6 +2642,7 @@ def run_page_hybrid_graph(
                     local_ocr_jobs=local_ocr_jobs,
                     hybrid_slot_progress=report_slot,
                     precompile_apple_vision=True,
+                    live_progress=progress,
                 )
         finally:
             report_slot(None)

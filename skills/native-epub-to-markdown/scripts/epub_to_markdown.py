@@ -15,6 +15,12 @@ from typing import Iterable
 from zipfile import BadZipFile, ZipFile
 import xml.etree.ElementTree as ET
 
+REPO_ROOT = Path(__file__).resolve().parents[3]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from adapters.ebook_inline_icon_normalizer import normalize_markdown_in_package
+
 
 CONTAINER_NS = {"c": "urn:oasis:names:tc:opendocument:xmlns:container"}
 OPF_NS = {
@@ -483,7 +489,20 @@ def convert_epub(source: Path, output_root: Path, overwrite: bool) -> dict[str, 
         assets = copy_assets(epub, context)
 
     markdown = "\n\n".join(compact_blocks(all_blocks)).strip() + "\n"
-    (output_root / "index.md").write_text(markdown, encoding="utf-8")
+    index_path = output_root / "index.md"
+    index_path.write_text(markdown, encoding="utf-8")
+    icon_report = normalize_markdown_in_package(index_path, output_root)
+    removed_assets = {
+        Path(item["asset"]).name
+        for item in icon_report.get("normalized_assets", [])
+        if item.get("asset_removed")
+    }
+    if removed_assets:
+        assets = [item for item in assets if item["asset_name"] not in removed_assets]
+    write_json(
+        output_root / "evidence" / "inline-icon-normalization.json",
+        icon_report,
+    )
     write_json(
         output_root / "evidence" / "source-summary.json",
         {
@@ -495,6 +514,7 @@ def convert_epub(source: Path, output_root: Path, overwrite: bool) -> dict[str, 
             "spine_document_count": len(spine),
             "toc_entry_count": len(toc),
             "asset_count": len(assets),
+            "normalized_inline_icon_count": icon_report.get("normalized_asset_count", 0),
         },
     )
     write_json(
@@ -521,6 +541,12 @@ def convert_epub(source: Path, output_root: Path, overwrite: bool) -> dict[str, 
             "asset_count": len(assets),
             "spine_document_count": len(spine),
             "toc_entry_count": len(toc),
+            "inline_icon_normalization": {
+                "normalized_asset_count": icon_report.get("normalized_asset_count", 0),
+                "converted_occurrence_count": icon_report.get("converted_occurrence_count", 0),
+                "removed_asset_count": icon_report.get("removed_asset_count", 0),
+                "review_candidate_count": icon_report.get("review_candidate_count", 0),
+            },
         },
     )
     return {

@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>电子书转 Markdown · 交互预览</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="preview.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">跳到主要内容</a>
+  <aside class="sidebar">
+    <a class="brand" href="#convert"><span class="brand-mark" aria-hidden="true">M↓</span><span>电子书转 Markdown</span></a>
+    <nav aria-label="工作台">
+      <a href="#convert">单本转换</a>
+      <a href="#queue">批量与队列 <small>扩展</small></a>
+      <a href="#results">结果</a>
+      <a href="#formats">格式与资源 <small>扩展</small></a>
+    </nav>
+    <a class="sidebar-link" href="../产品与交互设计.md">产品与交互设计</a>
+  </aside>
+  <div class="workspace">
+    <header class="topbar">
+      <span><strong class="preview-label">交互预览</strong> <span>所有转换、路径和状态均为模拟，刷新后重置。</span></span>
+      <a href="交互验证与评分.md">验收与评分</a>
+    </header>
+    <main id="main" tabindex="-1">
+      <section id="convert" aria-labelledby="convert-title">
+        <header class="view-heading"><h1 id="convert-title" tabindex="-1">单本转换</h1><p>选择一本 PDF，转换整本，并查看独立验收结果。</p></header>
+        <div class="convert-layout">
+          <div class="surface" id="single-panel"></div>
+          <aside class="surface scenario" aria-labelledby="scenario-title">
+            <h2 id="scenario-title">情景演练</h2>
+            <label for="scenario">模拟结果或异常</label>
+            <select id="scenario" aria-describedby="scenario-description">
+              <option value="pass">通过</option>
+              <option value="review">需复核 · 第 7 页</option>
+              <option value="semantic">文件校验通过 · 内容需复核</option>
+              <option value="failure">失败 · 无法写入</option>
+              <option value="cancel">停止后继续</option>
+              <option value="offline">连接断开后恢复</option>
+              <option value="unknown">验收状态未知</option>
+              <option value="waiting">等待转换资源</option>
+            </select>
+            <p class="muted" id="scenario-description"></p>
+            <details><summary>如何使用预览</summary><p>用样书可以直接演练。选择本机 PDF 只读取文件名和大小。任务中的“下一条模拟快照”用于检查状态切换。</p></details>
+          </aside>
+        </div>
+        <input id="single-file" type="file" accept=".pdf,application/pdf" hidden>
+      </section>
+      <section id="queue" aria-labelledby="queue-title" hidden>
+        <header class="view-heading"><span class="phase-label">第二期候选</span><h1 id="queue-title" tabindex="-1">批量与队列</h1><p>一起提交多本 PDF，逐本核对结果，再导出整批 Markdown。</p></header>
+        <div id="batch-content"></div>
+        <input id="batch-files" type="file" accept=".pdf,application/pdf" multiple hidden>
+      </section>
+      <section id="results" aria-labelledby="results-title" hidden>
+        <header class="view-heading"><h1 id="results-title" tabindex="-1">结果</h1><p>打开验收通过的 Markdown，或查看需要复核的内容。</p></header>
+        <div id="result-content"></div>
+      </section>
+      <section id="formats" aria-labelledby="formats-title" hidden>
+        <header class="view-heading"><span class="phase-label">扩展范围</span><h1 id="formats-title" tabindex="-1">格式与资源</h1><p>查看每种来源的处理方式，以及计划中的资源管理。</p></header>
+        <div class="surface format-list">
+          <details><summary>PDF <span class="pill neutral">第一期 · 单本</span></summary><p>默认逐页智能识别。可可靠提取文字时直接读取，必要时才使用文字识别或已获准的视觉处理。多份 PDF 的队列在第二期演练。</p><a href="#convert">打开单本转换</a></details>
+          <details><summary>DOCX <span class="pill neutral">第三期候选</span></summary><p>整份文档转换，使用本机 Pandoc。仅含图片的文档保留原图并标记需复核。打开此格式入口前需要确认范围，并具备本机依赖和独立验收。</p></details>
+          <details><summary>PPTX <span class="pill neutral">第三期候选</span></summary><p>默认可产生 Markdown 和实际引用资产。当前默认路线未运行独立验收，界面应保留需复核状态。与 PDF 的候选关系由使用者明确提供。</p></details>
+          <details><summary>EPUB 与独立图片 <span class="pill neutral">范围待定</span></summary><p>分别确定支持范围、来源授权和独立验收规则后，再提供导入入口。</p></details>
+          <details><summary>磁盘与缓存 <span class="pill neutral">后续候选</span></summary><p>先展示空间和可再生缓存的核对结果。原件、正文引用图片与验收证据需要保留；回收方案需经过依赖、锁、授权和可再生性核对。</p></details>
+        </div>
+      </section>
+    </main>
+  </div>
+  <div id="announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+  <dialog id="dialog" aria-labelledby="dialog-title">
+    <div class="dialog-head"><h2 id="dialog-title"></h2><form method="dialog"><button type="submit" aria-label="关闭弹窗">关闭</button></form></div>
+    <div id="dialog-body"></div>
+  </dialog>
+</body>
+</html>

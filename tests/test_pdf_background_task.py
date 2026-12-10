@@ -171,6 +171,31 @@ def _collection_args(tmp_path: Path, *extras: str):
     return args, inputs
 
 
+def test_mineru_accepts_one_source_and_uses_a_separate_default_root_for_each_selection(tmp_path, monkeypatch):
+    monkeypatch.setattr(background, "ROOT", tmp_path)
+    monkeypatch.setattr(background, "resolve_mineru_kit", lambda explicit: "/local/bin/mineru-kit")
+    monkeypatch.setattr(background, "_spawn_worker", lambda _task, _root, state, **kwargs: {**state, "pid": 1234})
+    starts = []
+    for name in ("第一本.pdf", "第二本.pdf"):
+        source = tmp_path / name
+        source.write_bytes(b"%PDF-1.7\n")
+        args = background.build_parser().parse_args([
+            "start", "--task-type", "pdf-collection", "--route", "mineru", "--source", str(source),
+            "--state-root", str(tmp_path / "state"),
+        ])
+        started = background._start_collection(args)
+        starts.append(started)
+        task_root = Path(started["task_root"])
+        state = json.loads((task_root / "progress-current.json").read_text(encoding="utf-8"))
+        assert started["expected_sources"] == 1 and started["route"] == "mineru"
+        assert Path(started["run_root"]).relative_to(tmp_path / "runs").parts[-2:] == ("conversions", "mineru")
+        assert state["command"] == state["resume_command"]
+        assert state["command"][state["command"].index("--route") + 1] == "mineru"
+        assert state["command"][-2:] == ["--mineru-kit", "/local/bin/mineru-kit"]
+        assert (task_root / "source-list.txt").read_text(encoding="utf-8").splitlines() == [str(source)]
+    assert starts[0]["run_root"] != starts[1]["run_root"]
+
+
 def test_collection_wraps_one_serial_queue_and_resumes_with_a_frozen_input_list(tmp_path, monkeypatch):
     args, inputs = _collection_args(tmp_path)
     adapter = tmp_path / "fixture_collection.py"

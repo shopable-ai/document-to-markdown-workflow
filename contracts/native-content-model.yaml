@@ -1,6 +1,6 @@
 contract: native-content-model
 id: native-content-model
-version: 0.1.0
+version: 0.2.0
 human_reference: contracts/CONTRACTS.md#contract-native-content-model
 lifecycle_status: active
 description: A2 原生结构提取的跨格式最小模型。
@@ -18,3 +18,23 @@ invariants:
   - 坐标必须保留原始单位或坐标系；无坐标不能宣称完整结构
   - XML/布局解析失败不得回退为 OCR 成功；必须保留 diagnostics 和失败代码
   - PDF 阅读顺序不确定时必须保留 reading_order 状态和原始 bbox
+
+isolated_pdf_a2_shadow:
+  enabled_by_default: false
+  entrypoint: adapters/lan_pdf_to_markdown.py --execute --no-model --a2-shadow
+  scope: standalone-A2-experiment
+  input_binding: validated-A1-SHA256-and-physical-page-selection
+  segment: adjacent-selected-pages; skip-singletons; one-in-flight
+  max_pages: 32
+  timeout_seconds_per_command: 30
+  stdout_bytes_per_command: 8388608
+  stderr_bytes_per_command: 16384
+  snapshot_min_free_reserve_bytes: 67108864
+  comparison: exact-layout-and-full-page-XHTML-against-independent-per-page-Poppler
+  insufficient_identity: empty-or-repeated-mode-content-within-selected-pages
+  failure: discard-the-whole-segment; retain-baseline-and-page-diagnostics
+  source_change: abort; invalidate-candidate-comparison; no-resume-cache
+  downstream: existing-per-page-baseline-only
+  report: reports/a2-shadow.json
+  report_statuses: [completed, aborted]
+  segment_verdicts: [matched-content, fallback]

@@ -269,6 +269,7 @@ def execute_pure_native(
     write_source_markdown_alias: bool = True,
     _source_receipt: tuple[str, tuple[int, int, int, int, int]] | None = None,
     _parent_page_count: int | None = None,
+    a2_shadow: bool = False,
 ) -> dict:
     """Write source-native Markdown without rendering, OCR, or model calls."""
     source = source.expanduser().resolve()
@@ -284,7 +285,7 @@ def execute_pure_native(
         raise ValueError(f"source changed before native extraction: {source}")
     total_pages = _pdf_page_count(source) if _parent_page_count is None else _parent_page_count
     pages = parse_pages(pages_selector) or list(range(1, total_pages + 1))
-    if any(not 1 <= page <= total_pages for page in pages):
+    if not pages or any(not 1 <= page <= total_pages for page in pages):
         raise ValueError(f"selected pages are outside source range: {pages}")
     package = output_root / (f"page-{pages[0]:03d}" if len(pages) == 1 else f"pages-{pages[0]:03d}-{pages[-1]:03d}")
     if package.exists():
@@ -300,61 +301,86 @@ def execute_pure_native(
         import pdfplumber as pdfplumber_module
     except Exception:
         pdfplumber_module = None
-    plumber_pdf = pdfplumber_module.open(source, pages=pages) if pdfplumber_module else None
-    try:
-        # pdfplumber's default materializes Page objects for the entire book.
-        # These checks only use page-local geometry and annotations.
-        plumber_pages = {item.page_number: item for item in plumber_pdf.pages} if plumber_pdf is not None else {}
-        for page in pages:
-            raw = run_command(
-                [tool_path("pdftotext") or "pdftotext", "-layout", "-f", str(page), "-l", str(page), str(source), "-"],
-                timeout=120,
-                output_limit=0,
-            )
-            if raw.get("status") != "complete":
-                raise ValueError(f"native text extraction failed on page {page}: {raw}")
-            blocks, layout = _pdf_bbox_text(source, page)
-            text = raw.get("stdout", "")
-            lines = text.splitlines()
-            line_ids = [f"p{page}-native-l{index:04d}" for index, value in enumerate(lines, 1) if value.strip()]
-            plumber_page = plumber_pages[page] if plumber_pdf is not None else None
-            page_table_count = len(plumber_page.find_tables()) if plumber_page is not None else {"status": "unavailable"}
-            # find_tables already parsed these page objects. Reuse the cached
-            # object lists without rendering or scanning any other page.
-            vector_objects = {"version": "pdfplumber-vector-v1", "status": "unavailable"}
-            if plumber_page is not None:
-                objects = {"line": plumber_page.lines, "rect": plumber_page.rects, "curve": plumber_page.curves}
-                vector_objects.update(status="complete", counts={kind: len(items) for kind, items in objects.items()})
-            page_record = {
-                "page": page,
-                "status": "passed" if text.strip() and blocks else "needs-review",
-                "text": text,
-                "line_count": len(lines),
-                "nonempty_line_ids": line_ids,
-                "layout": layout,
-                "bbox_metrics": page_router.bbox_layout_metrics(
-                    blocks, (layout or {}).get("page_size")
-                ),
-                "source_sha256": fingerprint,
-                "model_calls": [],
-                "visual_model": "not-run",
-                "rendering": "not-run",
-                "table_count_pdfplumber_find_tables": page_table_count,
-                "pdf_vector_objects": vector_objects,
-            }
-            if plumber_page is not None:
-                page_record[page_router.PAGE_ANNOTATION_SIGNAL] = page_router.page_annotation_evidence(plumber_page.page_obj.annots)
-            write_json(evidence_dir / f"page-{page:03d}.json", page_record)
-            page_records.append(page_record)
-            markdown_parts.extend([f"## 第 {page} 页", "", text.rstrip(), ""])
-    finally:
-        if plumber_pdf:
-            plumber_pdf.close()
-    if task_guard.source_stat_signature(source) != stamp:
-        raise ValueError(f"source changed during native extraction: {source}")
-    markdown = "\n".join(markdown_parts).rstrip() + "\n"
-    canonical_markdown = package / "index.md"
-    canonical_markdown.write_text(markdown, encoding="utf-8")
+    shadow = None
+    if a2_shadow:
+        try:
+            from pdf_a2_shadow import ShadowComparison, digest
+        except ImportError:  # package-style imports
+            from .pdf_a2_shadow import ShadowComparison, digest
+        shadow = ShadowComparison(source, fingerprint, stamp, pages, total_pages, tool_path("pdftotext"),
+                                  package / "reports" / "a2-shadow.json")
+    with shadow if shadow else nullcontext():
+        if shadow:
+            shadow.check_source()
+        plumber_pdf = pdfplumber_module.open(source, pages=pages) if pdfplumber_module else None
+        try:
+            # pdfplumber's default materializes Page objects for the entire book.
+            # These checks only use page-local geometry and annotations.
+            plumber_pages = {item.page_number: item for item in plumber_pdf.pages} if plumber_pdf is not None else {}
+            for page in pages:
+                if shadow:
+                    shadow.before_page(page)
+                raw = run_command(
+                    [tool_path("pdftotext") or "pdftotext", "-layout", "-f", str(page), "-l", str(page), str(source), "-"],
+                    timeout=120,
+                    output_limit=0,
+                )
+                if raw.get("status") != "complete":
+                    if shadow:
+                        shadow.check_source()
+                        shadow.baseline_failed(page, raw)
+                    raise ValueError(f"native text extraction failed on page {page}: {raw}")
+                blocks, layout = _pdf_bbox_text(source, page)
+                text = raw.get("stdout", "")
+                lines = text.splitlines()
+                line_ids = [f"p{page}-native-l{index:04d}" for index, value in enumerate(lines, 1) if value.strip()]
+                plumber_page = plumber_pages[page] if plumber_pdf is not None else None
+                page_table_count = len(plumber_page.find_tables()) if plumber_page is not None else {"status": "unavailable"}
+                # find_tables already parsed these page objects. Reuse the cached
+                # object lists without rendering or scanning any other page.
+                vector_objects = {"version": "pdfplumber-vector-v1", "status": "unavailable"}
+                if plumber_page is not None:
+                    objects = {"line": plumber_page.lines, "rect": plumber_page.rects, "curve": plumber_page.curves}
+                    vector_objects.update(status="complete", counts={kind: len(items) for kind, items in objects.items()})
+                page_record = {
+                    "page": page,
+                    "status": "passed" if text.strip() and blocks else "needs-review",
+                    "text": text,
+                    "line_count": len(lines),
+                    "nonempty_line_ids": line_ids,
+                    "layout": layout,
+                    "bbox_metrics": page_router.bbox_layout_metrics(
+                        blocks, (layout or {}).get("page_size")
+                    ),
+                    "source_sha256": fingerprint,
+                    "model_calls": [],
+                    "visual_model": "not-run",
+                    "rendering": "not-run",
+                    "table_count_pdfplumber_find_tables": page_table_count,
+                    "pdf_vector_objects": vector_objects,
+                }
+                if plumber_page is not None:
+                    page_record[page_router.PAGE_ANNOTATION_SIGNAL] = page_router.page_annotation_evidence(plumber_page.page_obj.annots)
+                evidence_path = evidence_dir / f"page-{page:03d}.json"
+                if shadow:
+                    shadow.check_source()
+                write_json(evidence_path, page_record)
+                if shadow:
+                    shadow.observe(page, raw, page_record, evidence_path)
+                page_records.append(page_record)
+                markdown_parts.extend([f"## 第 {page} 页", "", text.rstrip(), ""])
+        finally:
+            if plumber_pdf:
+                plumber_pdf.close()
+        if shadow:
+            shadow.check_source()
+        elif task_guard.source_stat_signature(source) != stamp:
+            raise ValueError(f"source changed during native extraction: {source}")
+        markdown = "\n".join(markdown_parts).rstrip() + "\n"
+        canonical_markdown = package / "index.md"
+        canonical_markdown.write_text(markdown, encoding="utf-8")
+        if shadow:
+            shadow.markdown_sha256 = digest(markdown)
     source_named_markdown = (
         _write_source_named_markdown(package, source, canonical_markdown)
         if write_source_markdown_alias
@@ -382,6 +408,8 @@ def execute_pure_native(
         "source_named_markdown": str(source_named_markdown) if source_named_markdown else None,
         "evidence": str(evidence_dir),
     }
+    if shadow:
+        result["a2_shadow_report"] = str(shadow.report_path)
     write_json(package / "summary.json", result)
     write_json(package / "progress.json", {
         "format_version": FORMAT_VERSION,
@@ -1750,6 +1778,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--execute", action="store_true")
     parser.add_argument("--no-model", action="store_true", help="pure PDF-native extraction; never render or call a model")
     parser.add_argument("--parent-pdf-preflight", help=argparse.SUPPRESS)
+    parser.add_argument("--a2-shadow", action="store_true",
+                        help="isolated A2 comparison; requires --execute --no-model")
     parser.add_argument(
         "--no-source-markdown-alias",
         action="store_true",
@@ -1765,6 +1795,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--plan-only and --execute are mutually exclusive")
     if args.parent_pdf_preflight is not None and (not args.no_model or not args.execute):
         parser.error("parent PDF preflight requires native execution")
+    if args.a2_shadow and (not args.no_model or not args.execute or args.parent_pdf_preflight is not None):
+        parser.error("--a2-shadow requires standalone --execute --no-model")
     mode = "execute" if args.execute else "plan-only"
     try:
         if args.no_model:
@@ -1796,6 +1828,7 @@ def main(argv: list[str] | None = None) -> int:
                         write_source_markdown_alias=not args.no_source_markdown_alias,
                         _source_receipt=(fingerprint, stamp),
                         _parent_page_count=page_count,
+                        a2_shadow=args.a2_shadow,
                     )
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0 if result["status"] == "passed" else 1

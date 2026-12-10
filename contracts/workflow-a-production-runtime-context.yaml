@@ -1,6 +1,6 @@
 contract: workflow-a-production-runtime-context
 id: workflow-a-production-runtime-context
-version: 1.7.0
+version: 1.9.0
 human_reference: contracts/CONTRACTS.md#contract-workflow-a-production-runtime-context
 lifecycle_status: active
 status: active
@@ -8,6 +8,7 @@ description: Workflow A 的精简生产运行投影；让执行器调用稳定�
 
 applies_when:
   trigger: 文档转 Markdown
+  ebook_trigger: 转换电子书格式
   mode: production-execution
   excludes: [workflow-design, code-change, root-cause-debugging]
 
@@ -17,6 +18,7 @@ default_context:
     - 本契约
   load_when_needed:
     - workflow-registry.yaml 中 document-to-markdown-assets 的 execution_entrypoint、pdf_collection_entrypoint、default_pages、production_runtime_contract
+    - 电子书需核对入口时，读取同一注册表条目的 ebook_conversion
     - contracts/workflow-a-source-runner.yaml
     - contracts/workflow-a-output-layout.yaml
     - 当前运行的 progress-current.json
@@ -42,6 +44,52 @@ default_context:
 
 execution:
   entrypoint: python3 adapters/workflow_a_source_runner.py --source <non-pdf-file> --output-root <dir> --pages <selector> --execute
+  ebook_conversion:
+    trigger: 转换电子书格式
+    route_selection: resume-registered-route-by-original-id; otherwise-honor-explicit-route; otherwise-default-by-media-type
+    pdf:
+      default_route: mineru
+      task_type: pdf-collection
+      entrypoint: python3 adapters/pdf_background_task.py start --task-type pdf-collection --route mineru --source-list <list> [--output-root <root>] --pages all
+      single_source_entrypoint: python3 adapters/pdf_background_task.py start --task-type pdf-collection --route mineru --source <pdf> [--output-root <root>] --pages all
+      parameter_discovery: python3 adapters/pdf_background_task.py start --help
+      source_list: UTF-8; one absolute PDF path per line; deduplicate before dispatch
+      pages: all
+      default_output_root: runs/ebook-<digest>
+      output_root_digest_inputs: [normalized-source-selection, pages]
+      batch_root: <output-root>/conversions/mineru
+      new_collection_registry: auto-register-standard-root-when-no-prior-collection-is-registered
+      package: one-independent-package-and-writer-per-source
+      runtime:
+        version: '4.3.0'
+        executable_resolution: [--mineru-kit, WORKFLOW_MINERU_KIT, PATH, unique-workspace-environment]
+        version_check: verify-local-installation-before-dispatch
+        dependencies: [pandoc, pdfinfo, pdftotext, pdftoppm]
+        parse_profile: {tier: flash, ocr_mode: auto, offline: true}
+        tier_override: {flag: '--mineru-tier', choices: [flash, basic], retained_on_resume: true}
+        preview_book_retry: {finding: suspicious-empty-page, tier: basic, ocr_mode: auto, offline: true}
+        model_failure: report-missing-models-or-parse-failure-without-switching-routes
+        scan_ocr: may-require-verified-local-models; quality-requires-separate-evidence
+      scheduling:
+        active_books_per_queue: 1
+        book_jobs_override: --mineru-book-jobs <1..4>
+        override_scope: managed-mineru-start; retained-on-resume; capped-by-ready-sources
+        machine_local_lock: shared-across-managed-mineru-queues
+        parallel_lease: one-exclusive-local-pdf-lease-for-the-parallel-queue
+      interrupted_stage_cleanup:
+        trigger: managed-resume-with-verified-batch-and-attempt-ownership
+        requires: collection-lock-and-confirmed-absence-of-residual-conversion-writers
+        order: before-book-disk-precheck
+        retain: [unverified-stages, stages-with-existing-package, registered-packages, logs-and-reports]
+      acceptance:
+        passed_requires: independent-validator-passed
+        checks: [registered-source-and-sha256, raw-zip-integrity, whole-pdf-page-coverage, reader-markdown-and-referenced-assets]
+        empty_middle_page: omitted-or-empty-block-list-requires-source-text-and-raster-check; visible-content-or-extractable-text-needs-review
+        retained_evidence: [raw-zip, reports]
+      legacy_routes: explicit-selection-or-resume-existing-id; never-automatic-fallback
+    epub:
+      default_mode: native-epub
+      skill: native-epub-to-markdown
   media_routes:
     pdf:
       entrypoint: python3 adapters/lan_pdf_markdown_graph.py --source <pdf> --run-root <exact-run-root> --pages <selector>
@@ -219,6 +267,6 @@ invariants:
   - 正常生产运行只传递当前输入、当前状态摘要和最终验收摘要，不传递源码正文或全量事件流。
   - 读取被排除文件必须由明确触发条件支持；不得以熟悉实现为由预读 Python 源码。
   - 超过 30 秒的任务默认后台静默运行；启动、异常、用户查询、完成和取消之外不得产生对话消息。
-  - PDF 默认进入 page-hybrid；纯文字页不调用视觉模型，只有显式批准才允许 --visual-only 全书路线。
-  - PDF 页面失败必须继续后续页面并进入最终 page-completion 覆盖报告；不得把未完成页面藏在总状态中。
-  - 同一来源已有 run root 时优先按来源哈希和页面路线记录复用，不创建替代运行目录掩盖已有完成页。
+  - 文档转 Markdown 的单份 PDF 默认进入 page-hybrid；纯文字页不调用视觉模型，只有显式批准才允许 --visual-only 全书路线。
+  - 逐页混合路线的页面失败必须继续后续页面并进入最终 page-completion 覆盖报告；不得把未完成页面藏在总状态中。
+  - 逐页路线已有 run root 时优先按来源哈希和页面路线记录复用，不创建替代运行目录掩盖已有完成页。

@@ -1,0 +1,62 @@
+id: ebook-image-text-restoration
+version: 1.2.0
+lifecycle_status: active-optional
+human_reference: contracts/CONTRACTS.md#contract-ebook-image-text-restoration
+entrypoint: python3 adapters/restore_ebook_image_text.py
+scope: standalone-reader-markdown
+inventory:
+  command: inventory
+  ocr: false
+  order: [size_bytes-ascending, relative-path-ascending]
+  fields: [markdown, markdown_sha256, only, unscanned_references, size_order, images]
+  asset_fields: [size_bytes, occurrences]
+scan:
+  ocr: Apple Vision
+  duplicate_ocr_key: asset-sha256
+  max_workers: 4
+  counts: [heading-candidate, text-candidate, visual-or-sparse-review, unresolved]
+  context: [source-toc-optional, nearby-markdown-headings, possible-numbered-h2-gaps, ocr-text-and-geometry]
+  sparse_portrait_retry: lower-right-inset-autocontrast
+  priority_authorizes_writes: false
+  review_order: [heading-candidate, text-candidate, unresolved, visual-or-sparse-review]
+  within_priority: [size_bytes-ascending, relative-path-ascending]
+  report_version: 1
+  required: [markdown, markdown_sha256, images, unscanned_references, counts, unique_images_processed, scan_seconds, markdown_heading_count, possible_chapter_gaps, expected_headings_missing_exact_match, size_order, review_order]
+  asset_size_field: size_bytes
+draft:
+  command: draft
+  input: bound-scan-report-with-saved-ocr
+  layout: deterministic-ocr-markdown-structure
+  model_calls: false
+  status: needs-review
+  required: [version, markdown_sha256, status, edits, held]
+  edit_fields: [ocr_blocks, warnings, nearby_headings]
+  heading_level: explicit-review-required
+  mixed_blocks: keep-candidates-for-review
+  authorizes_writes: false
+review:
+  required: [markdown_sha256, edits]
+  edit_required: [asset, line, sha256, kind, visual_review, reviewer]
+  approved_visual_review: all-text-verified
+  kind_fields:
+    heading: [title, level]
+    text: [paragraphs]
+    duplicate-heading: [title, title_equivalent, existing_heading_line, existing_heading_source]
+  heading_levels: [2, 3, 4, 5, 6]
+  standalone_top_level_image_required: true
+apply:
+  default: preview-diff
+  requires_explicit_write: true
+  guards: [markdown-hash, source-span-and-actual-target, image-hash, checked-replacement, unchanged-unrelated-markdown-structure]
+  quarantine:
+    requires_explicit_option: true
+    scope: reader-assets-within-book-only
+    timing: after-markdown-write
+    in-use-or-unverified: retain-file
+  backup_dir: .ebook-image-text-backup
+  report_files: [intent.json, applied.json]
+acceptance:
+  sample_is_a_bounded_claim: true
+  scoring_contract: contracts/acceptance-scorecard.yaml
+  minimum_expert_score: 95
+  all_hard_gates_required: true

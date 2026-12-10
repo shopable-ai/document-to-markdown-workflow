@@ -1,0 +1,72 @@
+id: ebook-inline-icon-normalization
+version: 1.0.0
+lifecycle_status: active
+human_reference: contracts/CONTRACTS.md#contract-ebook-inline-icon-normalization
+entrypoint: python3 adapters/ebook_inline_icon_normalizer.py
+scope: converter-native-tier-a-and-standalone-reader-copy-review
+shared_integrations:
+  - preview/ebook_converter.py
+  - skills/native-epub-to-markdown/scripts/epub_to_markdown.py
+classification_tiers:
+  tier_a_auto_bullet_list:
+    decision: auto-bullet-list
+    fail_closed: true
+    all_gates_required:
+      - id: pixel_tiny
+        rule: "1 <= width <= 28 and 1 <= height <= 28 and width * height <= 784 and max(w/h, h/w) <= 2.5"
+      - id: high_frequency
+        rule: "total_occurrences >= 5 or (total_occurrences >= 3 and clustered_leading_occurrences == total_occurrences)"
+      - id: strict_leading_position
+        rule: "leading_ratio >= 0.98 and mid_text == 0 and standalone == 0 and table == 0 and heading == 0"
+      - id: list_clustering
+        rule: "max_cluster_size >= 2 and cluster_ratio >= 0.50"
+      - id: no_semantic_exclusion
+        rule: "filename stem and alt text contain no math, figure, table, cover, logo, or semantic admonition tokens"
+    converter_action:
+      markdown: convert-leading-icon-paragraphs-to-unordered-bullet-list
+      asset: remove-from-reader-assets-only-when-remaining-references-equal-zero
+      evidence: evidence/inline-icon-normalization.json
+      validation_status_impact: none-remains-passed-when-checks-pass
+  tier_b_review_candidate:
+    decision: review-candidate
+    auto_delete_forbidden: true
+    validation_status_impact: non-blocking-diagnostic-only
+    subtypes:
+      - repeated-semantic-callout-icon-candidate
+      - repeated-small-leading-icon-candidate
+      - low-frequency-tiny-leading-icon-candidate
+      - repeated-standalone-decorative-image-candidate
+    manual_apply_requires: explicit-visual-review-and-approve-asset-flag
+  tier_c_preserve:
+    decision: preserve
+    action: untouched
+    examples:
+      - mid-sentence-inline-equation-or-symbol-images
+      - normal-figures-diagrams-tables-covers
+standalone_cli:
+  commands: [scan, apply]
+  default_mode: read-only-preview
+  apply_requires: --write
+  hash_lock: optional --report verifies markdown_sha256 and per-asset sha256 before mutation
+  backup:
+    required_before_write: true
+    overwrite_existing_backup_forbidden: true
+    records: [intent.json, applied.json]
+  quarantine:
+    requires_explicit_option: --quarantine-assets
+    scope: zero-remaining-references-across-all-markdown-in-book-directory
+    action: reversible-move-into-backup-dir
+  integrity_guards:
+    - non-target-image-reference-sequence-unchanged
+    - code-fences-inline-code-and-frontmatter-protected
+    - post-write-sha256-reverified
+invariants:
+  - never-auto-delete-images-without-pixel-and-structural-evidence
+  - never-auto-delete-mid-sentence-inline-math-or-semantic-admonition-icons
+  - never-silently-drop-or-rewrite-body-prose
+  - converter-and-standalone-cli-share-one-classification-module
+  - tier-b-review-candidates-are-reported-separately-from-blocking-defects
+acceptance:
+  scoring_contract: contracts/acceptance-scorecard.yaml
+  minimum_expert_score: 95
+  all_hard_gates_required: true

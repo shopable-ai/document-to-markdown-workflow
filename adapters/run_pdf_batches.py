@@ -36,9 +36,11 @@ import yaml
 try:
     import pdf_disk_guard as disk_guard
     from pdf_render_clone import try_clone_render
+    from pdf_single_book_progress import Progress
 except ImportError:  # pragma: no cover - package-style imports in tests/tools
     from . import pdf_disk_guard as disk_guard
     from .pdf_render_clone import try_clone_render
+    from .pdf_single_book_progress import Progress
 
 try:
     from output_naming import (
@@ -1374,13 +1376,18 @@ def _finalize_hybrid_reader(
     root: Path, source: Path, selected: list[int], *, previously_verified: bool = False,
     replay_jobs: int = 1,
     slot_progress: Callable[[str | None], None] | None = None,
+    live_progress: Progress | None = None,
 ) -> dict[str, Any]:
     """Publish the internal copy once; never regenerate committed reader evidence."""
     validation_path = root / hybrid_validator.READER_VALIDATION
     if previously_verified or hybrid_validator.path_present(validation_path):
+        if live_progress:
+            live_progress.stage("independent_acceptance")
         with resource_slots.managed_work("independent-validation", optional=True):
             return hybrid_validator.validate_reader_stage(root, source, selected, replay_jobs=replay_jobs)
 
+    if live_progress:
+        live_progress.stage("reader_visual_projection")
     disk_guard.check(root, phase="reader-finalization")
     try:
         hybrid_validator.check_reader_paths(root)
@@ -1412,6 +1419,8 @@ def _finalize_hybrid_reader(
             if pending_audit is not None:
                 _write_json_atomic(pending_audit, new_audit)
             audit, audit_sha = hybrid_validator.read_reader_audit(pending_audit or audit_path)
+            if live_progress:
+                live_progress.stage("independent_acceptance")
             with resource_slots.managed_work("independent-validation", optional=True):
                 audit_check = audit_worker.validate_audit(root, source, audit, selected_pages=selected, replay_jobs=replay_jobs)
             if audit_check.get("status") != "passed":
@@ -1420,12 +1429,16 @@ def _finalize_hybrid_reader(
                 pending_audit.replace(audit_path)
 
             if not destination.is_dir():
+                if live_progress:
+                    live_progress.stage("assembling")
                 with resource_slots.managed_work("reader-projection", optional=True):
                     staged_destination = staging / destination.name
                     exported = export_worker.export_reader(root, audit, staged_destination)
                     if isinstance(exported, dict) and exported.get("status") != "passed":
                         return {"status": "failed", "bytes_verified": False, "reader_export": exported}
                     staged_destination.rename(destination)
+            if live_progress:
+                live_progress.stage("independent_acceptance")
             with resource_slots.managed_work("independent-validation", optional=True):
                 reader_check = export_worker.validate_reader(root, audit, destination)
             if reader_check.get("status") != "passed":
@@ -1509,6 +1522,7 @@ def _resume_accepted_hybrid(
     root: Path, run_id: str, source: Path, source_hash: str, selected: list[int],
     *, write_book_markdown: bool = True, replay_jobs: int = 1,
     slot_progress: Callable[[str | None], None] | None = None,
+    live_progress: Progress | None = None,
 ) -> tuple[int, dict[str, Any]] | None:
     acceptance = _read_json(root / "acceptance.json") or {}
     expected = hybrid_validator.reader_stage_expected(root)
@@ -1523,16 +1537,21 @@ def _resume_accepted_hybrid(
             or not isinstance(progress.get("stages"), list) or not evidence):
         return _page_batch_result(root, run_id, {**summary, "status": "failed",
             "error": "accepted hybrid checkpoint is incomplete or does not match the source and pages"})
+    if live_progress:
+        live_progress.stage("independent_acceptance")
     with resource_slots.managed_work("independent-validation", optional=True):
         engineering = hybrid_validator.validate_engineering_package(root, source)
     if engineering["status"] != "passed":
         return _page_batch_result(root, run_id, {**summary, "status": "failed",
             "engineering_status": "failed", "engineering_validation": engineering})
     resource_slots.managed_note("book-reuse", reused_pages=selected, reuse_kind="engineering-checkpoint")
+    if live_progress:
+        live_progress.reverified()
     if expected:
         previously_verified = hybrid_validator.reader_stage_committed(summary, progress, evidence)
         reader = _finalize_hybrid_reader(root, source, selected, previously_verified=previously_verified,
-                                         replay_jobs=replay_jobs, slot_progress=slot_progress)
+                                         replay_jobs=replay_jobs, slot_progress=slot_progress,
+                                         live_progress=live_progress)
         if reader["status"] == "passed" and write_book_markdown:
             _record_book_copy(summary, root / "index.md", source)
         _record_hybrid_reader_state(root, summary, progress, evidence, reader)
@@ -1545,6 +1564,7 @@ def _resume_accepted_hybrid(
 
 def replay_committed_hybrid(
     root: Path, source: Path, source_hash: str, selected: list[int], *, replay_jobs: int = 1,
+    live_progress: Progress | None = None,
 ) -> tuple[int, dict[str, Any]] | None:
     """Recheck a committed reader without running conversion or collecting OCR.
 
@@ -1554,7 +1574,8 @@ def replay_committed_hybrid(
     """
     if not hybrid_validator.path_present(root / hybrid_validator.READER_VALIDATION):
         return None
-    return _resume_accepted_hybrid(root, root.name, source, source_hash, selected, replay_jobs=replay_jobs)
+    return _resume_accepted_hybrid(root, root.name, source, source_hash, selected, replay_jobs=replay_jobs,
+                                   live_progress=live_progress)
 
 
 def bind_experimental_package(
@@ -1603,6 +1624,7 @@ def run_page_batches(
     local_ocr_jobs: int = 1,
     hybrid_slot_progress: Callable[[str | None], None] | None = None,
     precompile_apple_vision: bool = False,
+    live_progress: Progress | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Run one long document through smoke + bounded page batches.
 
@@ -1636,6 +1658,8 @@ def run_page_batches(
         raise ValueError("smoke pages must be within selected pages")
     started = time.monotonic()
     source_hash = sha256(source)
+    if live_progress and (source_hash != live_progress.fingerprint or set(selected) != live_progress.selected):
+        raise ValueError("PDF changed between hybrid graph and page-batch preflight")
     parent_pdf_preflight = None
     if source_stamp is not None:
         if task_guard.source_stat_signature(source) != source_stamp:
@@ -1651,7 +1675,7 @@ def run_page_batches(
         if hybrid:
             resumed = _resume_accepted_hybrid(
                 batch_root, run_id, source, source_hash, selected, write_book_markdown=write_book_markdown,
-                replay_jobs=local_ocr_jobs, slot_progress=hybrid_slot_progress,
+                replay_jobs=local_ocr_jobs, slot_progress=hybrid_slot_progress, live_progress=live_progress,
             )
             if resumed is not None:
                 return resumed
@@ -2190,6 +2214,10 @@ def run_page_batches(
                 resource_slots.managed_note("experimental-render-budget-unavailable", page)
 
         def process_hybrid_page(page: int) -> dict[str, Any]:
+            with live_progress.processing(page) if live_progress else nullcontext():
+                return prepare_and_finish_hybrid_page(page)
+
+        def prepare_and_finish_hybrid_page(page: int) -> dict[str, Any]:
             nonlocal pending
             if pending is not None:
                 assert lookahead is not None
@@ -2246,6 +2274,8 @@ def run_page_batches(
                         pass
                 result.update(format_version=HYBRID_FORMAT_VERSION, source_sha256=source_hash, route="unresolved")
             _write_json_atomic(route_path, result)
+            if live_progress:
+                live_progress.committed(page, passed=result.get("status") == "passed")
             if result.get("status") == "passed":
                 resource_slots.managed_note(
                     "page-reused" if result.get("resume_reused") is True else "page-committed",
@@ -2263,6 +2293,8 @@ def run_page_batches(
             if experiment == "C":
                 lookahead = stack.enter_context(RenderLookahead(max_pixel_bytes=pixel_limit, max_disk_bytes=disk_limit,
                                                                reserve=reserve_lookahead))
+            if live_progress:
+                live_progress.stage("page-processing")
             page_route_results = _run_hybrid_page_windows(
                 selected, process_hybrid_page, jobs=local_ocr_jobs, commit=commit_hybrid_page,
                 slot_progress=hybrid_slot_progress, cached_window=cached_window,
@@ -2345,6 +2377,8 @@ def run_page_batches(
             if result.get("status") != "passed" and not unit.is_file():
                 _write_text_atomic(unit, _incomplete_page_unit(page))
 
+    if live_progress:
+        live_progress.stage("assembling")
     with resource_slots.managed_work("book-assembly", optional=True):
         line_ids = []
         table_counts = []
@@ -2561,6 +2595,8 @@ def run_page_batches(
     independent_validation = None
     if hybrid:
         with resource_slots.managed_work("independent-validation", optional=True):
+            if live_progress:
+                live_progress.stage("independent_acceptance")
             independent_validation = hybrid_validator.validate_engineering_package(batch_root, source)
         _write_json_atomic(reports_root / "validation-result.json", independent_validation)
     route_counts = {
@@ -2777,7 +2813,7 @@ def run_page_batches(
         _record_hybrid_reader_state(batch_root, summary, progress, evidence, {"status": "running"})
         _write_json_atomic(batch_root / "acceptance.json", acceptance)
         reader = _finalize_hybrid_reader(batch_root, source, selected, replay_jobs=local_ocr_jobs,
-                                         slot_progress=hybrid_slot_progress)
+                                         slot_progress=hybrid_slot_progress, live_progress=live_progress)
         if reader["status"] == "passed" and write_book_markdown:
             _record_book_copy(summary, final_index, source)
         _record_hybrid_reader_state(batch_root, summary, progress, evidence, reader)

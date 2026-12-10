@@ -4,9 +4,31 @@
 转换逻辑，只负责让长任务脱离当前 Codex 对话，并提供一次性 `start/status/cancel/resume`
 命令。后台 worker 的 stdout、stderr 和生命周期进度全部落盘，不会依赖当前对话持续存在。
 
+## 启动电子书 PDF 整本队列
+
+`转换电子书格式` 默认走本机 MinerU。多本 PDF 用 UTF-8 清单，每行一个绝对路径，启动时去重。
+
+```bash
+python3 adapters/pdf_background_task.py start \
+  --task-type pdf-collection --route mineru \
+  --source-list "/absolute/path/pdfs.txt" --pages all
+```
+
+单本沿用同一命令，用 `--source "/absolute/path/book.pdf"` 替换 `--source-list` 及其参数。只处理整本。可加 `--output-root "/absolute/path/output-root"` 指定输出根。省略时，规范化的来源选择和页码决定项目内的 `runs/ebook-<digest>/`，同一选择重用同一根，不同来源选择各有输出根。标准批次根为 `<output-root>/conversions/mineru`，一来源一包，每包一个写入者。
+
+本项目依次查找 `--mineru-kit`、`WORKFLOW_MINERU_KIT`、PATH 中的 `mineru-kit`，或工作区中唯一匹配的环境。启动前核验本机版本为 4.3.0，并检查 `pandoc` 和 `pdfinfo`。找不到或有多个工作区候选时可显式给出可执行文件路径。
+
+默认以 `--tier flash --ocr-mode auto` 离线解析。可在启动 MinerU 队列时用 `--mineru-tier basic` 选择 Basic 档位，原 ID 续跑沿用启动设置。已有正式包要重新解析时使用新的输出根。预览页报告疑似缺页时，单本「重转」会以 Basic + Auto 重跑同一 PDF，并保留前次报告。本机模型缺失或解析失败时，查看任务状态和 `run.log`。扫描/OCR 识别质量以单独实测为准。
+
+命令行默认每队列一本。托管队列可在启动时设置 `--mineru-book-jobs <1..4>`，以实际待转换的 PDF 为上限，完成一本后补位。并发队列共用一个独占本机 PDF 租约，避免同机其他队列叠加转换负载。`status` 的 `concurrency.file_limit` 是批次上限，`active_file_count` 来自当前已登记且仍存活的转换进程。`cancel` 作用于整个进程组，原 ID 的 `resume` 沿用启动时设置并复验已完成的书。
+
+独立验收逐书复核登记来源及 SHA-256、原始 ZIP、整本页覆盖、读者 Markdown 和被引用资产。保留每本的原始 ZIP 和报告。等待、缺依赖或转换失败时不自动改走旧路线。
+
+解析工作目录在正常完成或常规错误退出时释放。硬中断后，原 ID 续跑在持有集合锁且确认旧写入者已退出时，核对来源指纹、包路径和上次已登记的尝试，再在开书磁盘预检前回收对应的废弃解析目录。`run.log` 的 `MINERU_STAGE_CLEANUP` 记录实际回收和跳过情况。无法绑定归属、含非普通项目或正式包已存在的暂存留给人工排查，正式包和批次日志供复验或诊断。
+
 ## 启动多 PDF 队列
 
-两份及以上 PDF（含混合输入中的 PDF 子集）使用正式 `pdf-collection` 队列。`--source-list` 指向
+`文档转 Markdown` 中，两份及以上 PDF（含混合输入中的 PDF 子集）使用正式逐页 `pdf-collection` 队列。`--source-list` 指向
 UTF-8 清单，每行一个绝对 PDF 路径。其余输入仍走原单来源入口，不自动配对；队列一来源一包，每包只有一个写入者。
 
 ```bash
@@ -95,7 +117,7 @@ python3 adapters/pdf_background_task.py resume <run_id>
 ```
 
 - `status` 读取当前 `progress-current.json` 和对应的当前来源证据，不读取或复述 `progress.jsonl` 历史。
-- `pdf-collection` 返回 `batch_summary`（文件级计数）、`strict_accepted_count`（当前批次严格验收来源数）和 `halt_reason`（停队原因）。托管任务写出本次快照后，`concurrency` 包含：
+- 以下逐页调度与 OCR 观测字段适用于 `hybrid` 和 `native-only` 队列。它们返回 `batch_summary`（文件级计数）、`strict_accepted_count`（当前批次严格验收来源数）和 `halt_reason`（停队原因）。托管任务写出本次快照后，`concurrency` 包含：
   - `mode`：`single-book-pages`（剩一本）、`multi-book`（剩多本）或 `none`（无待转换来源）。`file_limit`、`pages_per_file_limit`、`local_page_limit` 分别是本次书位上限、每书页流水线和全机本机页租约上限。提早进入多书模式时，`remaining_at_start` 暂为 `null`；检查完成后写入本轮确需转换的来源数（含已开工的来源）。
   - `active_file_count`、`active_local_page_count` 分别统计已实际开始工作的不同来源和本机来源页。`active_sources` 列出这些活动来源的绝对路径，`waiting_sources` 只列出正在等资源且没有已开始工作的来源。仅被调度的来源不计入两者。
   - 状态只读取当前快照所登记的包、当前调用和存活进程组中的记录。兼容字段 `active_source` 取其中一个实际活动来源；没有则为 `null`。终态的活动数为零、两类来源列表为空；续跑前一次的记录不会出现在新快照中。`machine_resource_policy` 在续跑时刷新。
@@ -110,7 +132,7 @@ python3 adapters/pdf_background_task.py resume <run_id>
   混合转换正常返回后，可在批次 `results.json` 中对应书目的 `child_result.local_pdf_slot_wait_totals` 查看各阶段的等待次数与累计秒数。计时止于拿到槽，不含随后渲染、OCR 或写盘，亦不作为验收依据。
   续跑可能直接进入读者 OCR。读者审计每次检查最多 32 个连续来源页，把纯文字页、已有缓存的页和按路由确定不需要新 OCR 的有图页放在槽外，只读逐页核验。其余候选按页序分组，每次取槽最多 16 个候选，同时最多处理 4 页；读者审计报告仍按来源页序。新完成页仍单独落盘；即使书级检查点还未更新，本次调度后提交并匹配原来源的第二路 OCR 缓存也会显示为最新页。
   首次提交读者验收时，若仅剩最多 16 个未证实的无图原生页，可在一个本机槽窗口内为全部候选检查原 PDF 的对象、批注和文字，再核对 220 DPI 渲染是否全白。只有全部独立重放通过时才追加空白页证明；原审计、读者验收回执、页单元和路由保留。任何一页不能证实则保持待复核。已提交的历史读者回执在续跑时仍只读复验。
-- 原生、混合和视觉 graph 路线可同步底层逐页 current 快照；`workflow-a` 当前执行器没有独立逐页
+- 托管单来源混合 PDF 使用[单来源混合 PDF 进度](#单来源混合-pdf-进度)。原生和视觉 graph 路线可同步底层逐页 current 快照；`workflow-a` 当前执行器没有独立逐页
   current 文件，因此运行中只报告外层生命周期，终止时再从已经写入 `run.log` 的最终 runner
   JSON 提取实际处理页数，不伪造实时逐页进度。
 - `cancel` 先校验 PID、进程组和本次 worker identity，再终止整个进程组；不会向旧 PID
@@ -163,6 +185,20 @@ WORKFLOW_APPLE_VISION_FAST_PNG=1 python3 adapters/pdf_background_task.py resume 
 这个环境开关只作用于本次新启动的 worker 及其子进程；之后再续跑需显式提供。它只改变新
 Apple Vision 页面图的无损 PNG 编码，不改 Poppler RGB 像素、DPI、OCR 或验收。已存在的
 图和其他锁定证据不重编码。每个 worker 根据页图头核对原始 RGB 帧长度，最多缓冲 96 MiB；超出缓冲或时间预算时使用旧渲染路径。
+
+## 单来源混合 PDF 进度
+
+正式 `hybrid-pdf` 的 `status` 在 `hybrid_progress` 返回当前尝试的观察。后台工作进程把最新观察原子更新在任务状态目录的 `hybrid-progress.json`。`run_id`、`source`、`source_sha256`、`run_root` 和 `attempt` 绑定记录。`attempt` 取正式启动或续跑时间，续跑沿用同一任务与包。网页同时核对预检时的指纹和整本页数。
+
+| 字段 | 含义 |
+| --- | --- |
+| `phase` | 正在读取和准备、等待本机槽、处理页面、组装、核对读者层或独立验收。无可核对事件时为 `null`。 |
+| `active_pages` | 当前实际进入页管线的页码。并行时列出全部活动页。等待、观察陈旧及终止时为空。 |
+| `completed_pages`、`failed_pages` | 页单元和路线记录写入后，按通过或非通过对页去重计数。需在本次重验后才计入复用页。启动或暂无计量时为 `null`。 |
+| `total_pages` | 本次选页范围页数。单本网页仅启动整本。 |
+| `updated_at`、`freshness` | 最后一次工作事件及由它计算的新鲜度。分别为等待首个检查点、近期、陈旧及任务停止。五分钟无新事件时标为陈旧；后台生命周期另行核验。 |
+
+100% 表示页处理已达选页范围。组装及独立验收仍可继续。网页在正式终态校验工程报告、读者层字节及语义结论，然后决定是否开放 Markdown。历史完结任务可继续读取原包的正式终态和报告。
 
 ## 按需查询计时
 

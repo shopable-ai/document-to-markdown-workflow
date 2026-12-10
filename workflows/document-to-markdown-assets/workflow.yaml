@@ -1,5 +1,5 @@
 id: document-to-markdown-assets
-version: 0.10.0
+version: 0.11.0
 human_reference: contracts/CONTRACTS.md#workflow-document-to-markdown-assets
 lifecycle_status: active
 title: 文档资产化与 Markdown 转换
@@ -120,7 +120,14 @@ visual_asset_classification_contract: ../../contracts/visual-asset-classificatio
 visual_reconstruction_profile_reference: ../../references/visual-reconstruction-profile.zh.md
 visual_reconstruction_profile_contract: ../../contracts/visual-reconstruction-profile.yaml
 execution_policy:
-  principle: 原生结构提取始终先行；PDF 逐页决定 native-only、native-plus-visual 或 visual-only，纯文字页不调用视觉模型；长文档先做小范围门禁并支持同源页面复用，单页失败登记后继续，最终按全页覆盖统一验收。
+  ebook_conversion:
+    trigger: 转换电子书格式
+    runtime_contract: ../../contracts/workflow-a-production-runtime-context.yaml
+    pdf: managed-mineru-whole-book-collection; one-package-per-source; independent-source-zip-page-and-reader-acceptance
+    epub: native-epub-to-markdown
+    prior_registration: resume-original-id-and-route
+    fallback_to_legacy_pdf: explicit-selection-only
+  principle: 逐页路线先提取原生结构；PDF 逐页决定 native-only、native-plus-visual 或 visual-only，纯文字页不调用视觉模型；长文档先做小范围门禁并支持同源页面复用，单页失败登记后继续，最终按全页覆盖统一验收。
   input_policy: native-pdf-text-and-layout-json-first
   pdf_page_routing:
     controller: ../../adapters/lan_pdf_markdown_graph.py
@@ -627,6 +634,10 @@ entrypoint:
   page_vision_resume: python3 adapters/mac96_pdf_vision_resume.py --source <pdf> --package <package> --pages <selector> --noise-profile <profile.yaml>
   execute_pending: python3 adapters/workflow_a_dispatcher.py --workflow document-to-markdown-assets --source <absolute-file> --candidate-comparison <comparison-json> --output-root <absolute-directory> --pages <explicit-pages>
   pdf_collection: python3 adapters/pdf_background_task.py start --task-type pdf-collection --source-list <list> --output-root <root> --route <hybrid|native-only> --pages all
+  ebook_conversion:
+    pdf_collection: python3 adapters/pdf_background_task.py start --task-type pdf-collection --route mineru --source-list <list> [--output-root <root>] --pages all
+    single_pdf: python3 adapters/pdf_background_task.py start --task-type pdf-collection --route mineru --source <pdf> [--output-root <root>] --pages all
+    epub_skill: ../../skills/native-epub-to-markdown/SKILL.md
   batch: python3 adapters/workflow_a_batch.py --source <absolute-file-1> --source <absolute-file-2> --output-root <absolute-directory> --pages all
   batch_status: blocked-until-generic-execute-promotion
   page_batch: python3 adapters/workflow_a_batch.py --source <long-pdf> --output-root <absolute-directory> --pages all --batch-size 8

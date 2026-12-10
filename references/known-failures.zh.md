@@ -138,6 +138,24 @@ Requirement → Chain → Spec → Task → Workflow → Skill/Tool → Run → 
 - **期望处理**：在执行前用 production-capability registry 对照当前 runner；未实现格式直接 `failed`，而不是静默走图片/OCR 或生成空 package。新增格式必须补齐原生提取、渲染、资产、验收器和真实夹具后再扩大声明范围。
 - **状态**：`spec-known`；preflight 已能在 A1 前阻断，DOCX 生产实现仍未完成。
 
+## K-014 电子书项目符号微图与高频提示图标过度引用污染读者层排版
+
+- **症状**：部分商业出版社 EPUB/HTML（如 Pearson/Cisco Press 使用 `<p class="sq"><img src="graphics/sq.jpg" width="8" height="8" alt="Images"/> ...`、Wiley For Dummies 使用 `<p class="Intro-Text"><img alt="Bullet" src="images/check.png"/> ...`）以极小位图图标替代语义 `<ul><li>` 列表标记，或大量复用提示/警示徽章图标（如 `tip.png`、`warning.png`、`remember.png`）。转换器若原样输出所有 `<img>`，会在 `index.md` 中产生数十至近千条冗余图片链接，严重破坏阅读排版并抬高下游 LLM 上下文噪音。
+- **影响**：无序列表退化为带图片前缀的散乱段落；渲染器中每条列表项前显示突兀小图；下游整理提示词若缺乏“盲判与防误杀”边界，既可能因“不得删图”而留下大量垃圾引用，也可能因“按小尺寸一刀切删图”误删行内公式微图（如 `Equation7-9.jpg` 11×32、`Image-1.jpg` 25×20）或承载语义的提示徽章。
+- **证据类别**：`observed`
+- **最早检测点**：`A2`（EPUB/HTML/MOBI 原生转换与 Pandoc AST 规范化阶段）及独立读者副本扫描（`adapters/ebook_inline_icon_normalizer.py scan`）
+- **执行前可判定性**：`partial`（像素尺寸与结构复用模式须在解包并解析全文 AST/Markdown 后方可确定）
+- **阻断级别**：`P1`（不静默破坏正文或误删公式/插图；Tier A 高置信项目符号微图应在转换时自动归一化，Tier B 候选以非阻塞方式留存复核）
+- **对应机器规则**：`none`（电子书转换器与独立读者副本采用 `contracts/ebook-inline-icon-normalization.yaml` 约束，不修改 PDF A1 preflight 契约）
+- **验证入口**：`python3 adapters/ebook_inline_icon_normalizer.py scan "<markdown>"`、`python3 -m pytest -q tests/test_ebook_inline_icon_normalizer.py preview/tests/test_ebook_formats.py tests/test_native_epub_to_markdown.py`
+- **保留证据**：
+  - 真实观测样本 1（Pearson/Cisco Press EPUB）：`Agentic AI for Cybersecurity` 源 EPUB SHA-256 `1da41fad95d20f59dc19e280381202903efcc2d532595ab2c1853075bf7fe6b5`，原导出 `index.md` SHA-256 `a0085fd652474f02ee3c29f2d005e59d0194c8c1bda2cb89e9aa392840314838`，`assets/sq.jpg`（8×8 JPEG，SHA-256 `309ae284180da3405b7a4fc60d0223e4e0733456ed813a896d2c6ea3a1796524`）在行首成组重复引用 **946 次**。
+  - 真实观测样本 2（Wiley For Dummies EPUB）：`Agentic AI For Dummies` 中 `assets/check.png`（15×11 PNG，SHA-256 `00cf7bcdf22a4e33ba7f8143c4c1506a05ccf286f771d06446616d84b96b5c85`）在行首成组重复引用 **72 次**；同书另含 4 类提示徽章（`remember.png` 60×78 87 次、`tip.png` 60×78 42 次、`technicalstuff.png` 60×89 20 次、`warning.png` 60×78 17 次），须与项目符号区分。
+  - 真实防误杀反例（Packt/技术教材 EPUB）：`Ultimate Multimodal Transformer Models` 中 `Equation7-9.jpg`（11×32，句中 1 次）、`Image-1.jpg`（25×20，句中 1 次）为行内公式/符号图，绝不可仅凭小尺寸删除。
+- **不能前移原因**：转换前无法只凭文件名或扩展名判断图片是项目符号、提示徽章还是行内公式；必须结合真实像素尺寸、全文出现频次、行首位置一致性、连续成组聚类比例及语义负向排除五重信号联合判定。
+- **期望处理**：在转换器（`preview/ebook_converter.py` 与 `skills/native-epub-to-markdown/scripts/epub_to_markdown.py`）内通过共享模块 `adapters/ebook_inline_icon_normalizer.py` 对通过全部 5 项硬门的 Tier A 项目符号微图自动转为 Markdown 无序列表并清理零引用图标、落盘 `evidence/inline-icon-normalization.json`；对 Tier B 提示徽章与低频微图原样保留并记录为非阻塞 `review_candidates`，交由 `$normalize-ebook-inline-icons` 对图复核后显式处理；在纯文本大模型提示词（`prompts/ebook-md-电子书统一规范-R3.1.md`）中补充“看不到原图时的盲判与防误杀边界”。
+- **状态**：`observed`；已完成转换器内嵌、独立 CLI/Skill、契约与回归测试建设，待跨更多真实出版社样本持续观察。
+
 ## 使用规则
 
 1. 新发现的错误先登记在这里，并注明它是规格风险、夹具边界还是当前 Run 的实际观察。

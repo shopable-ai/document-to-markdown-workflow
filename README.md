@@ -4,19 +4,26 @@
 
 项目在 Markdown 交付处结束，不负责知识库、问答、内容整理、图片生成或视觉重绘。
 
+想体验应用如何操作？打开[电子书转 Markdown 交互预览](workbench/product-preview/index.html)，从「使用样书」开始。预览使用模拟状态。[产品与交互设计](workbench/产品与交互设计.md)记录第一期范围、后续扩展和验收计划。
+
+需要在浏览器里转换本机 PDF？从项目根目录运行 `python3 preview/server.py`，打开终端显示的本机地址。可批量提交整本 PDF，并下载独立验收通过的读者 ZIP。[运行说明与 UI 验收](preview/转换目标与UI验收.md)
+
+要了解多格式电子书工作台 ebook-md（MD/EPUB/TXT/DOCX/HTML）的现有工程审计、统一架构和阶段状态，见[ebook-md R2 产品方案](产品方案/Markdown电子书规范化修复工作流.md)与[机器任务合同](contracts/ebook-md-workbench.yaml)。PDF 仍走独立的 PDF Workflow。
+
+已有电子书 Markdown？直接打开手工修复提示词：[简版](prompts/ebook-md-电子书格式内容修复-简版.md) · [完整版](prompts/ebook-md-电子书格式内容修复-完整版.md)（[使用说明](prompts/README.md)）。
+
+章节标题或正文只有图片？用[恢复电子书图片里的章节和正文](skills/restore-ebook-image-text/SKILL.md)筛选图片、对图复核、写回 Markdown，再隔离无引用的图片。
+
+只想清理读者副本里的失效图片链接？用 [清理 Markdown 图片链接 Skill](skills/clean-markdown-image-links/SKILL.md)，也可阅读[任务书](references/Markdown图片链接清洗任务书.md)和[验收规范](references/Markdown图片链接清洗验收规范.md)。默认只预览。
+
+已有提取后的扫描插图？用[扫描插图网页交付](skills/scan-illustrations/SKILL.md)准备分批附件，让 EGO 中的网页处理原图，由本地验收交付件。
+
 ## 下游战略探索（不属于当前转换项目范围）
 
 未来可以研究把 Markdown 结果包作为输入，发展独立的 AI 知识资产平台。但这属于下游产品方向探索，不改变当前项目在 Markdown 交付处结束的业务边界，也不构成已经批准的需求或架构基线。
 
 - [AI 知识资产平台总体架构](研究/知识资产平台/AI知识资产平台总体架构.md)：记录平台分层、知识资产与能力资产边界、应用方向和总体治理原则。
 - [知识资产完整生命周期](研究/知识资产平台/知识资产完整生命周期.md)：记录从来源登记、内容标准化、知识提取、归一、编译、检索、能力工程，到应用反馈、更新和撤回的完整过程。
-
-
-要了解多格式电子书工作台 ebook-md（MD/EPUB/TXT/DOCX/HTML）的现有工程审计、统一架构和阶段状态，见[ebook-md R2 产品方案](产品方案/Markdown电子书规范化修复工作流.md)与[机器任务合同](contracts/ebook-md-workbench.yaml)。PDF 仍走独立的 PDF Workflow。
-
-已有电子书 Markdown？直接打开手工修复提示词：[简版](prompts/ebook-md-电子书格式内容修复-简版.md) · [完整版](prompts/ebook-md-电子书格式内容修复-完整版.md)（[使用说明](prompts/README.md)）。
-
-只想清理读者副本里的失效图片链接？用 [清理 Markdown 图片链接 Skill](skills/clean-markdown-image-links/SKILL.md)，也可阅读[任务书](references/Markdown图片链接清洗任务书.md)和[验收规范](references/Markdown图片链接清洗验收规范.md)。默认只预览。
 
 ## 先看这四个文件
 
@@ -28,6 +35,7 @@
 如果要检查这些要求从哪里来，再读[需求发现说明](项目需求/需求发现/说明.md)。如果要了解当前允许推进到哪里，再读[项目治理说明](项目治理/说明.md)。
 
 要查 PDF 转换的计时、瓶颈与候选实验，见 [PDF 转换吞吐与验收方法](references/pdf-conversion-throughput.zh.md)。
+有可靠文字层的单本 PDF 可优先手工试用 MinerU，适用范围和《解决复杂问题的思维》的实测证据见 [MinerU 实测与试用建议](references/mineru-实测与试用建议.md)。
 
 要从零比较现成 PDF 转 Markdown 软件、开源转换引擎与完整产品架构，见 [开源 PDF 转 Markdown 方案与项目选型](references/开源PDF转Markdown方案与项目选型.md)。该文档是外部技术研究，不是当前项目的架构批准或实现状态。
 

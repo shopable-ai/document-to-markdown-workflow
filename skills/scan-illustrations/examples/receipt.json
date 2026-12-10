@@ -1,0 +1,8 @@
+{
+  "batch_id": "b-0123456789abcdef",
+  "seen_ids": ["img-0000000000000001", "img-0000000000000002"],
+  "items": [
+    {"id": "img-0000000000000001", "kind": "diagram", "status": "ready", "evidence": "", "files": [{"type": "markdown", "path": "files/img-0000000000000001.md"}]},
+    {"id": "img-0000000000000002", "kind": "text", "status": "needs-review", "evidence": "表格右下单元格末字重影，只能确认左部。", "files": []}
+  ]
+}

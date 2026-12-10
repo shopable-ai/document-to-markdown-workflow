@@ -31,13 +31,27 @@
 - 需要直接生成新的 PPTX/PDF；
 - 想在一次调用中自动串接到 GPT-image-2。
 
-日常触发只需说明来源和输出位置：
+日常请求可用下面的写法。
 
+> 转换电子书格式：来源 `<SOURCE>`。
+>
 > 文档转 Markdown：来源 `<SOURCE>`；输出到 `<OUTPUT_ROOT>`；页码全部。
 
 内部入口、阶段和输出格式由注册表、Workflow 和 contracts 自动解析，不需要在提示词中重复填写。
 
 ## 本轮执行边界
+
+### 电子书默认路线
+
+**转换电子书格式**按类型分流。PDF 默认使用本机 MinerU 4.3.0，单份和多份都通过 `pdf-collection --route mineru --pages all` 处理，标准批次根为 `conversions/mineru/`。每个来源有独立包，队列一次转换一本，同机托管 MinerU 队列共享本机锁。EPUB 走原生入口。[原生 EPUB Skill](../../skills/native-epub-to-markdown/SKILL.md)
+
+可用 `--output-root` 指定 MinerU 输出根。省略时，规范化来源选择与页码共同决定 `runs/ebook-<digest>/`。[后台任务说明](../../references/pdf-background-task.zh.md#启动电子书-pdf-整本队列)
+
+**文档转 Markdown**沿用既有入口。电子书请求也可显式选择旧路线，已登记任务用原 ID 续跑。MinerU 缺依赖、失败或耗时较长时不自动切换旧路线。[生产运行契约](../../contracts/workflow-a-production-runtime-context.yaml)
+
+MinerU 完成后，独立验收核对原 PDF 及 SHA-256、ZIP、整本页覆盖和读者 Markdown 的引用资产。包内保留原始 ZIP 和报告供复验。当前使用 Flash + Auto 离线解析。本机模型尚未配齐，缺模型时报告失败，扫描识别质量要另看实测证据。[MinerU 验收](ACCEPTANCE.zh.md#电子书-pdf-的-mineru-整本验收)
+
+### 通用文档入口
 
 当前 active 入口是来源无关的 `adapters/workflow_a_source_runner.py`，单一来源默认直接执行确定性转换；
 `--plan-only` 只是显式的无读取诊断模式：
@@ -118,7 +132,7 @@ dispatcher 要求显式页码，阻止 bounded 验证意外扩展为 `--pages al
 和图片必须分别调用，不能因为文件名相近就合并。generic runner 通过 profile 选择
 各格式方案；旧 runner 参数不再接受，不得作为新 source 的默认入口。
 
-多个来源当前仍不支持生产批量执行；`adapters/workflow_a_batch.py` 会 fail-closed，不得把它当成普通单源入口。
+正式 PDF 队列由后台管理器启动。通用多格式批处理 `adapters/workflow_a_batch.py` 仍会 fail-closed，不得把它当成普通单源入口。
 它是上层队列编排器，不改变
 单文件 runner 的来源隔离：每个 source 都有独立 package 和 `index.md`；只有需要语义图片时才有读者层 `assets/`，只有显式工程模式才有 manifest 和报告。批次根目录另写 `run-record.yaml`。默认串行，只有有
 明确 mac96/Ollama 容量证据时才配置有限并发；长文档按页请求，使用 `--context-mode`
@@ -130,7 +144,7 @@ dispatcher 要求显式页码，阻止 bounded 验证意外扩展为 `--pages al
 长 PDF 的生产批量路线仍要求 smoke/checkpoint；普通单源 deterministic execute 会按用户的页码选择直接生成 package，
 并在报告中明确视觉/OCR/质量门的 `not-run` 或 `needs-review`，不会伪造 smoke 通过。
 
-PDF 的默认生产入口现在是页面级混合路线。文档级预检只决定是否需要进入混合控制器；控制器对每一页固定生成
+`文档转 Markdown` 的默认 PDF 路线为页面级混合。文档级预检只决定是否需要进入混合控制器；控制器对每一页固定生成
 `native-only`、`native-plus-visual` 或 `visual-only` 路线记录。原生正文总是先提取或复用；“如图”“表 1”
 “矩阵”“流程图”等文字只建立候选，不会单独触发模型，必须结合 `pdfimages -list` 图片对象及面积、原生 bbox
 大块空白、`pdfplumber.find_tables()` 或候选页本地渲染结构。纯文字页不渲染、不调用视觉模型；“如图”但
@@ -313,7 +327,7 @@ python3 adapters/workflow_a_dispatcher.py \
 
 ## 输出资产包
 
-默认输出契约见 [reader-markdown-output-layout.yaml](../../contracts/reader-markdown-output-layout.yaml)。纯文本结果只有 `index.md`；确有语义图片时目录为：
+本节的默认 reader-only 布局适用于通用来源执行器。MinerU 整本 PDF 的包另保留原始 ZIP 和报告，遵循[本路线验收](ACCEPTANCE.zh.md#电子书-pdf-的-mineru-整本验收)。通用默认输出契约见 [reader-markdown-output-layout.yaml](../../contracts/reader-markdown-output-layout.yaml)。纯文本结果只有 `index.md`；确有语义图片时目录为：
 
 ```text
 <output_root>/<来源名称>-<时间>/

@@ -162,6 +162,15 @@ tools:
     path: adapters/markdown_image_link_cleanup.py
     contract: contracts/markdown-image-link-cleanup.yaml
     execution_binding: standalone-manual-reader-copy
+  - id: ebook-inline-icon-normalizer
+    kind: local-deterministic
+    used_by: [normalize-ebook-inline-icons, native-epub-to-markdown]
+    implementation: available
+    path: adapters/ebook_inline_icon_normalizer.py
+    contract: contracts/ebook-inline-icon-normalization.yaml
+    execution_binding: converter-native-tier-a-and-standalone-reader-copy-cli
+    default_mode: scan-or-preview
+    apply_mode: explicit-write-with-backup-and-optional-quarantine
   - id: markdown-writer
     kind: local-deterministic
     used_by: [markdown-structure-builder, source-asset-linker]

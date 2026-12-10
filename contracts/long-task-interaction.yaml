@@ -1,6 +1,6 @@
 contract: long-task-interaction
 id: long-task-interaction
-version: 1.6.0
+version: 1.9.0
 human_reference: contracts/CONTRACTS.md#contract-long-task-interaction
 lifecycle_status: active
 status: active
@@ -64,7 +64,7 @@ dialogue_policy:
       native-pdf: outer lifecycle plus the runner current page snapshot
       native-pdf-batch: outer lifecycle plus native batch checkpoint snapshot
       local-ocr-pdf: outer lifecycle plus local OCR page snapshot
-      hybrid-pdf: outer lifecycle plus page route and completion snapshots
+      hybrid-pdf: outer lifecycle plus the current attempt's hybrid_progress observation
       visual-pdf: outer lifecycle plus the runner current page snapshot
       workflow-a: outer lifecycle while running; terminal scope comes from final runner JSON; DOCX reports the exact package, independent validator status and document count, not rendered pages
       pdf-collection: outer lifecycle and read-only current source, phase, checkpoint freshness, file counts and halt reason; ordinary status does not replay page records
@@ -107,9 +107,52 @@ commands:
     hybrid-pdf: supported-reuse-existing-run-root-with-page-route-validation
     visual-pdf: supported-reuse-existing-run-root
     workflow-a: unsupported-until-source-runner-has-a-verified-in-place-resume-contract
-  task_type_rule: start 必须显式传入已批准的任务类型；单来源沿用以上类型，多 PDF 用 pdf-collection，后台管理层不得替调用方静默改路线。
+  task_type_rule: start 必须显式传入已批准的任务类型；MinerU 整本 PDF（含单本）与旧多 PDF 路线都用 pdf-collection 并显式传入路线。其他单来源沿用以上类型，后台管理层不得静默改路线。
   stdout_rule: 每次显式命令只输出一个紧凑 JSON；后台 worker 的 stdout 和 stderr 只写 run.log。
   cancel_rule: 只在 PID identity 匹配时终止整个进程组，确认无残留后写 cancelled。
+
+single_hybrid_pdf_progress:
+  scope: 托管单来源 hybrid-pdf 的正式运行。集合、直跑及其他路线沿用各自入口。
+  observation: <task_root>/hybrid-progress.json
+  read_from: status and cancel snapshots under hybrid_progress
+  identity: [run_id, source, source_sha256, run_root, attempt]
+  attempt: 当前登记的 resumed_at 或 started_at，续跑保持任务和包身份并重新建立计量证据。
+  phase: [planning, waiting-local-pdf-slot, page-processing, assembling, reader_visual_projection, independent_acceptance]
+  counts:
+    total_pages: 本次选页数，单本应用只执行整本。
+    completed_pages: 本次通过页面的去重计数。页单元和路线记录均安全提交后计入。已提交的旧页须在本次核验复用后计入。
+    failed_pages: 本次安全提交的非通过页面计数。
+    unknown: null，直到有本次计量；旧终态可用原路线的完结证据。
+  active_pages: 只列当前尝试实际运行的页管线，按页码排序。等待、无活动页、陈旧和终止时返回空数组。
+  updated_at: 来自工作阶段、页活动变化、页提交或复用验证；查询不推进该时间。
+  freshness:
+    states: [awaiting-checkpoint, recent, stale, not-running]
+    stale_after_seconds: 300
+    meaning: 无新进展证据时保留最后可核对的观察作为历史信息，生命周期由后台另行判定。
+  delivery: 页处理比例只度量已处理页。整本工程、读者层字节和语义均通过后才能开放 Markdown。
+
+mineru_pdf_collection:
+  start: start --task-type pdf-collection --route mineru --source-list <list> [--output-root <root>] --pages all
+  single_source_start: start --task-type pdf-collection --route mineru --source <pdf> [--output-root <root>] --pages all
+  source_list: UTF-8; one absolute PDF path per line; at least one PDF after deduplication
+  pages: all
+  default_output_root: runs/ebook-<digest>
+  output_root_digest_inputs: [normalized-source-selection, pages]
+  new_run_root: <output-root>/conversions/mineru
+  initial_registry: auto-create-for-a-new-standard-collection
+  identity: stable-run-id-derived-from-exact-batch-root
+  admission: acquire-and-inherit-official-collection-lock-before-started
+  concurrency:
+    active_books_per_queue: 1
+    book_jobs_override: --mineru-book-jobs <1..4>
+    override_scope: managed-mineru-start; retained-on-resume; capped-by-ready-sources
+    machine_local_lock: shared-across-managed-mineru-queues
+    parallel_lease: one-exclusive-local-pdf-lease-for-the-parallel-queue
+  interaction_mode: detached-silent; reuse status/cancel/resume
+  resume: keep-original-id-route-sources-and-packages; revalidate-before-reusing-a-passed-package
+  interrupted_stage_cleanup: verify-batch-and-old-attempt-binding-under-collection-lock; reclaim-only-after-all-writers-clear-and-before-disk-precheck; retain-unverified-stages-and-stages-with-existing-package
+  acceptance: independent-source-and-sha256-zip-page-coverage-and-reader-asset-validation; retain-raw-zip-and-reports
+  fallback_to_legacy_pdf: forbidden-without-explicit-route-selection
 
 pdf_collection:
   start: start --task-type pdf-collection --source-list <list> --output-root <root> --route <hybrid|native-only> --pages all

@@ -56,6 +56,16 @@ skills:
     entrypoint: python3 adapters/markdown_image_link_cleanup.py
     contract: contracts/markdown-image-link-cleanup.yaml
     acceptance: references/Markdown图片链接清洗验收规范.md
+  - id: restore-ebook-image-text
+    path: skills/restore-ebook-image-text/SKILL.md
+    scope: standalone-reader-markdown
+    entrypoint: python3 adapters/restore_ebook_image_text.py
+    contract: contracts/ebook-image-text-restoration.yaml
+  - id: normalize-ebook-inline-icons
+    path: skills/normalize-ebook-inline-icons/SKILL.md
+    scope: converter-native-and-standalone-reader-markdown
+    entrypoint: python3 adapters/ebook_inline_icon_normalizer.py
+    contract: contracts/ebook-inline-icon-normalization.yaml
   - id: prune-low-value-ebook-pages
     path: skills/prune-low-value-ebook-pages/SKILL.md
     scope: optional-post-complete-page-unit-merge-pre-knowledge-base-export
@@ -87,6 +97,10 @@ skills:
     path: skills/native-epub-to-markdown/SKILL.md
     scope: native-epub-reader-markdown-extraction
     entrypoint: python3 skills/native-epub-to-markdown/scripts/epub_to_markdown.py
+  - id: scan-illustrations
+    path: skills/scan-illustrations/SKILL.md
+    scope: standalone-extracted-scan-illustrations
+    entrypoint: python3 adapters/scan_illustrations.py
   - id: pdf-route-detection
     path: skills/pdf-route-detection/SKILL.md
     scope: pre-conversion-document-routing-and-runtime-page-hybrid-routing

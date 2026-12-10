@@ -1,0 +1,4 @@
+interface:
+  display_name: "扫描插图网页交付"
+  short_description: "准备带稳定 ID 的扫描插图批次，使用 EGO 网页交付并本地验收"
+  default_prompt: "使用 $scan-illustrations 为这个已提取插图目录准备小批附件，用 EGO 网页生成交付件并返回简短验收摘要。"

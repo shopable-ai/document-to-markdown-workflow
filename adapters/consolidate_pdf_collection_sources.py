@@ -17,13 +17,18 @@ import unicodedata
 
 if __package__:
     from . import lan_pdf_markdown_batch as batch
+    from . import pdf_hybrid_reader_export as projection
     from . import pdf_task_guard as task_guard
+    from .publish_mineru_reader import relative_asset_path
 else:
     import lan_pdf_markdown_batch as batch
+    import pdf_hybrid_reader_export as projection
     import pdf_task_guard as task_guard
+    from publish_mineru_reader import relative_asset_path
 
 
 REPLAY_JOB_COUNTS = range(1, 5)
+MINERU_PUBLICATION = "evidence/publication.json"
 
 
 def _unique_json(text: str) -> Any:
@@ -94,7 +99,7 @@ def _sources(text: str) -> dict[str, str]:
     return sources
 
 
-def _manifest_bindings(root: Path, sources: dict[str, str]) -> tuple[str, dict[str, Path]]:
+def _manifest_bindings(root: Path, sources: dict[str, str]) -> tuple[str, dict[str, tuple[Path, str | None]]]:
     path = root / "manifest.json"
     manifest = _unique_json(path.read_text(encoding="utf-8"))
     if not isinstance(manifest, dict) or manifest.get("mode") != "lan-pdf-route-aware-batch":
@@ -103,7 +108,7 @@ def _manifest_bindings(root: Path, sources: dict[str, str]) -> tuple[str, dict[s
     pages = config.get("pages") if isinstance(config, dict) else None
     if not isinstance(inputs, list) or not isinstance(registered, dict) or not isinstance(pages, str) or not pages.strip():
         raise ValueError(f"manifest requires inputs, run_roots and a page selector: {path}")
-    packages: dict[str, Path] = {}
+    packages: dict[str, tuple[Path, str | None]] = {}
     for item in inputs:
         source = item.get("source_path") if isinstance(item, dict) else None
         if not isinstance(source, str) or source not in sources or source in packages:
@@ -116,10 +121,13 @@ def _manifest_bindings(root: Path, sources: dict[str, str]) -> tuple[str, dict[s
         package = batch._owned_package_root(root, record.get("path"))
         if package != Path(record["path"]):
             raise ValueError(f"manifest must register the exact package path: {record['path']}")
-        packages[source] = package
+        route = item.get("route")
+        if route is not None and not isinstance(route, str):
+            raise ValueError(f"invalid route for {source}: {path}")
+        packages[source] = (package, route)
     if set(packages) != set(registered):
         raise ValueError(f"manifest inputs and package registrations differ: {path}")
-    if _overlap(list(packages.values())):
+    if _overlap([package for package, _ in packages.values()]):
         raise ValueError(f"manifest package paths are duplicated or overlap: {path}")
     return pages, packages
 
@@ -136,7 +144,22 @@ def _finished_time(result: dict[str, Any], report: Path) -> datetime:
     return datetime.fromtimestamp(report.stat().st_mtime, timezone.utc)
 
 
-def _candidate(root: Path, package: Path, pages: str, source: str, fingerprint: str,
+def _mineru_reader_snapshot(package: Path) -> tuple[str, str, dict[str, str]]:
+    index = projection._file(package, "reader/index.md")
+    publication = projection._file(package, MINERU_PUBLICATION).read_bytes()
+    receipt = _unique_json(publication.decode("utf-8"))
+    images = receipt.get("images") if isinstance(receipt, dict) else None
+    if not isinstance(images, list) or any(not isinstance(name, str) for name in images):
+        raise ValueError(f"invalid MinerU reader image inventory: {package}")
+    assets = sorted(relative_asset_path(name) for name in images)
+    if _overlap([Path("index.md"), *(Path(asset) for asset in assets)]):
+        raise ValueError(f"colliding MinerU reader paths: {package}")
+    return batch.sha256(index), hashlib.sha256(publication).hexdigest(), {
+        asset.as_posix(): batch.sha256(projection._file(package, f"reader/{asset}")) for asset in assets
+    }
+
+
+def _candidate(root: Path, package: Path, route: str | None, pages: str, source: str, fingerprint: str,
                result: dict[str, Any], page_counts: dict[str, int], *, replay_jobs: int) -> dict[str, Any]:
     # A result row can describe a failure, but it cannot locate or accept a package.
     report = package / batch.FINAL_VALIDATION_REPORT
@@ -144,14 +167,33 @@ def _candidate(root: Path, package: Path, pages: str, source: str, fingerprint: 
     validation_status = batch._read_status(report)
     summary_status = batch._read_status(package / "summary.json")
     completion: dict[str, Any] = {}
+    reader_files: dict[str, Any] = {}
     problem = None
     completed_at = None
     try:
         if package.is_dir():
-            completion = batch._inspect_final_completion(
-                package, source_path=source, source_sha256=fingerprint, requested_pages="all",
-                replay_native=True, replay_hybrid=True, replay_jobs=replay_jobs,
-            )
+            if route == "mineru":
+                # Replay checks the receipt inventory against the rendered references and ZIP.
+                # Capture the copy hashes first so staging uses the same reader files.
+                index = package / "reader/index.md"
+                snapshot = _mineru_reader_snapshot(package) if index.is_file() else None
+                completion = batch._inspect_mineru_completion(
+                    package, source_path=source, source_sha256=fingerprint, requested_pages=pages,
+                )
+                if completion.get("accepted") is True and completion.get("full_pdf_coverage") is True:
+                    index_path = completion.get("index_path") or completion.get("index_markdown")
+                    if snapshot is None or not index_path or Path(index_path) != index:
+                        raise ValueError(f"MinerU replay did not verify the registered reader index: {index}")
+                    index_sha, publication_sha, assets = snapshot
+                    projection._check_hash(completion.get("index_sha256"), index_sha, str(index))
+                    publication = projection._file(package, MINERU_PUBLICATION)
+                    projection._check_hash(publication_sha, batch.sha256(publication), str(publication))
+                    reader_files = {"index_sha256": index_sha, "reader_asset_sha256": assets}
+            else:
+                completion = batch._inspect_final_completion(
+                    package, source_path=source, source_sha256=fingerprint, requested_pages="all",
+                    replay_native=True, replay_hybrid=True, replay_jobs=replay_jobs,
+                )
         if completion.get("accepted") is True and completion.get("full_pdf_coverage") is True:
             if pages.strip().lower() != "all":
                 problem = "manifest did not request all pages"
@@ -164,7 +206,7 @@ def _candidate(root: Path, package: Path, pages: str, source: str, fingerprint: 
                     completed_at = _finished_time(result, report)
     except (OSError, ValueError, TypeError, RuntimeError, subprocess.SubprocessError) as exc:
         problem = f"strict replay could not verify package: {exc}"
-    evidence = (recorded_status, validation_status, summary_status)
+    evidence = (recorded_status, validation_status, summary_status, completion.get("status"))
     if completed_at is not None:
         status = "strict-accepted"
     elif "needs-review" in evidence:
@@ -175,7 +217,7 @@ def _candidate(root: Path, package: Path, pages: str, source: str, fingerprint: 
         status = "needs-review"
     else:
         status = "pending"
-    return {
+    candidate = {
         "batch_root": str(root), "package_root": str(package), "requested_pages": pages,
         "status": status, "recorded_status": recorded_status, "validation_status": validation_status,
         "summary_status": summary_status, "completion_kind": completion.get("completion_kind"),
@@ -183,6 +225,11 @@ def _candidate(root: Path, package: Path, pages: str, source: str, fingerprint: 
         "completed_at": completed_at.isoformat() if completed_at is not None else None,
         "reason": problem or ("strict replay did not accept the package" if status != "strict-accepted" else None),
     }
+    if route == "mineru":
+        candidate["route"] = route
+        if status == "strict-accepted":
+            candidate.update(reader_files, index_markdown=str(index), validation_report=str(report))
+    return candidate
 
 
 def _write_ledger(path: Path, ledger: dict[str, Any]) -> None:
@@ -263,7 +310,7 @@ def consolidate(output_root: Path, *, publish_blank_proof: tuple[Path, Path, Pat
             if package.resolve(strict=True) != package:
                 raise ValueError("repair target must be the exact absolute registered package path")
             package = package.resolve(strict=True)
-            if not any(pages.strip().lower() == "all" and packages.get(str(source)) == package
+            if not any(pages.strip().lower() == "all" and packages.get(str(source), (None, None))[0] == package
                        for pages, packages in bindings.values()):
                 raise ValueError("repair target lacks an exact all-pages collection registration")
             candidate = candidate.resolve(strict=True)
@@ -302,11 +349,11 @@ def consolidate(output_root: Path, *, publish_blank_proof: tuple[Path, Path, Pat
             results: dict[str, dict[str, Any]] = {}
             for row in batch._load_results(root):
                 source = row.get("source_path")
-                if (isinstance(source, str) and source in packages and row.get("run_root") == str(packages[source])
+                if (isinstance(source, str) and source in packages and row.get("run_root") == str(packages[source][0])
                         and row.get("source_sha256") == fingerprints[source]):
                     results[source] = row
-            for source, package in packages.items():
-                candidates[source].append(_candidate(root, package, pages, source, fingerprints[source],
+            for source, (package, route) in packages.items():
+                candidates[source].append(_candidate(root, package, route, pages, source, fingerprints[source],
                                                       results.get(source, {}), page_counts, replay_jobs=replay_jobs))
         sources = {}
         selected_roots: set[str] = set()

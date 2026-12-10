@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import argparse
-from collections import deque
+from collections import Counter, deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 import csv
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
@@ -21,6 +21,7 @@ import signal
 import stat
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import time
 from typing import Any, Callable, Iterable, Iterator
 import unicodedata
@@ -28,11 +29,13 @@ import uuid
 from urllib.parse import unquote, urlparse
 
 try:
+    from mineru_pdf_runtime import MAX_BOOK_JOBS, VERSION as MINERU_VERSION, conversion_stage_prefix, resolve_mineru_kit
     from output_naming import package_timestamp, readable_package_stem
     import pdf_disk_guard as disk_guard
     import pdf_hybrid_output_validator as hybrid_validator
     import pdf_resource_slots as resource_slots
 except ImportError:  # pragma: no cover - package-style imports in tests/tools
+    from .mineru_pdf_runtime import MAX_BOOK_JOBS, VERSION as MINERU_VERSION, conversion_stage_prefix, resolve_mineru_kit
     from .output_naming import package_timestamp, readable_package_stem
     from . import pdf_disk_guard as disk_guard
     from . import pdf_hybrid_output_validator as hybrid_validator
@@ -41,12 +44,14 @@ except ImportError:  # pragma: no cover - package-style imports in tests/tools
 
 ROOT = Path(__file__).resolve().parents[1]
 GRAPH_ADAPTER = ROOT / "adapters" / "lan_pdf_markdown_graph.py"
+MINERU_ADAPTER = ROOT / "adapters" / "convert_mineru_pdf.py"
+MINERU_STAGE_NAME = re.compile(r"\.mineru-conversion-([0-9a-f]{32})-[a-z0-9_]{8}")
 DEFAULT_BATCHES_PARENT = Path("/Users/a0000/pdf_runs/lan-pdf-batches")
 FORMAT_VERSION = "0.1.0"
 FLAT_LAYOUT = "flat-v1"
 LEGACY_LAYOUT = "nested-runs-v1"
 STATUS_VALUES = {"passed", "failed", "needs-review"}
-ROUTE_VALUES = {"native-only", "hybrid", "vision-only"}
+ROUTE_VALUES = {"native-only", "hybrid", "vision-only", "mineru"}
 FINAL_STAGE = "heading-audit-repair-validation"
 FINAL_VALIDATION_REPORT = Path("reports/validation-result.json")
 DISK_HEADROOM_REASON = disk_guard.PAUSE_REASON
@@ -60,6 +65,8 @@ CONVERSION_PROCESS_NAMES = (
     "lan_pdf_vision_to_markdown.py",
     "apple_vision_pdf_to_markdown.py",
     "mac96_pdf_vision_runner.py",
+    "convert_mineru_pdf.py",
+    "mineru-kit",
 )
 
 
@@ -654,7 +661,10 @@ def _manifest_pages(manifest: dict[str, Any] | None) -> str | None:
 
 
 def _load_results(batch_root: Path) -> list[dict[str, Any]]:
-    payload = _read_json(batch_root / "results.json") or {}
+    return _result_items(_read_json(batch_root / "results.json") or {})
+
+
+def _result_items(payload: dict[str, Any]) -> list[dict[str, Any]]:
     items = payload.get("items")
     return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
 
@@ -1237,12 +1247,63 @@ def _inspect_final_completion(
     }
 
 
+def _inspect_mineru_completion(
+    run_root: Path, *, source_path: str, source_sha256: str, requested_pages: str,
+    write_report: bool = False,
+) -> dict[str, Any]:
+    if __package__:
+        from .validate_mineru_pdf import validate_package
+    else:
+        from validate_mineru_pdf import validate_package
+
+    report = validate_package(run_root, Path(source_path), requested_pages)
+    if report.get("source_sha256") != source_sha256:
+        report["status"] = "failed"
+        report.setdefault("failures", []).append({
+            "code": "batch-source-fingerprint", "message": "source fingerprint differs from its batch registration",
+        })
+    index = run_root / "reader" / "index.md"
+    if report["status"] == "passed" and not index.is_file():
+        report["status"] = "failed"
+        report["failures"].append({"code": "reader-entrypoint", "message": "expected reader/index.md"})
+    report_path = run_root / FINAL_VALIDATION_REPORT
+    if write_report:
+        _write_json_atomic(report_path, report)
+    selected = report.get("selected_pages") or []
+    total_pages = report.get("total_pages") or report.get("physical_page_count")
+    accepted = report["status"] == "passed"
+    return {
+        "accepted": accepted,
+        "status": report["status"],
+        "completion_kind": "validated-final" if accepted else "incomplete",
+        "final_stage": "mineru-independent-validation",
+        "selected_page_count": len(selected),
+        "total_pages": total_pages,
+        "full_pdf_coverage": total_pages is not None and selected == list(range(1, total_pages + 1)),
+        "index_markdown": str(index) if index.is_file() else None,
+        "index_path": str(index) if index.is_file() else None,
+        "index_sha256": sha256(index) if accepted else None,
+        "index_bytes": index.stat().st_size if index.is_file() else 0,
+        "validation_report": str(report_path),
+        "error": None if accepted else str(report["failures"]),
+    }
+
+
+def _index_path(run_root: Path, route: str | None) -> Path:
+    return run_root / "reader" / "index.md" if route == "mineru" else run_root / "index.md"
+
+
 def _reusable_completion(
     item: dict[str, Any], *, requested_pages: str, replay_hybrid: bool = True, replay_jobs: int = 1,
 ) -> dict[str, Any] | None:
     run_root = Path(item["run_root"])
-    if not ((run_root / "index.md").is_file() and (run_root / FINAL_VALIDATION_REPORT).is_file()):
+    if not (_index_path(run_root, item.get("route")).is_file() and (run_root / FINAL_VALIDATION_REPORT).is_file()):
         return None
+    if item.get("route") == "mineru":
+        completion = _inspect_mineru_completion(
+            run_root, source_path=item["source_path"], source_sha256=item["source_sha256"], requested_pages=requested_pages,
+        )
+        return completion if completion["accepted"] else None
     completion = _inspect_final_completion(
         run_root,
         source_path=item["source_path"],
@@ -1473,17 +1534,20 @@ def _child_log_root(run_root: Path) -> Path:
     return resolved.parent / ".batch-child-logs" / name
 
 
-def _active_conversion_processes(entry: SourceEntry, run_root: Path) -> list[str]:
+def _active_conversion_processes(
+    entry: SourceEntry, run_root: Path, *, mineru_attempt: str | None = None,
+) -> list[str]:
     """Return live conversion workers still anchored to the completed book."""
 
     completed = subprocess.run(
-        ["ps", "-axo", "pid=,command="],
+        ["ps", "-axww", "-o", "pid=,command="],
         capture_output=True,
         text=True,
         check=True,
         timeout=10,
     )
     anchors = (str(entry.source), str(run_root.expanduser().resolve()))
+    stage = str(run_root.parent / conversion_stage_prefix(mineru_attempt)) if mineru_attempt else None
     matches: list[str] = []
     for raw in completed.stdout.splitlines():
         line = raw.strip()
@@ -1496,16 +1560,20 @@ def _active_conversion_processes(entry: SourceEntry, run_root: Path) -> list[str
             continue
         if pid == os.getpid():
             continue
-        if not any(name in command for name in CONVERSION_PROCESS_NAMES):
-            continue
-        if any(anchor in command for anchor in anchors):
+        if ((stage and stage in command) or
+                (any(name in command for name in CONVERSION_PROCESS_NAMES)
+                 and any(anchor in command for anchor in anchors))):
             matches.append(line)
     return matches
 
 
-def _residual_halt_evidence(entry: SourceEntry, run_root: Path, item: dict[str, Any]) -> dict[str, Any] | None:
+def _residual_halt_evidence(
+    entry: SourceEntry, run_root: Path, item: dict[str, Any], *, mineru_attempt: str | None = None,
+) -> dict[str, Any] | None:
     try:
-        processes = _active_conversion_processes(entry, run_root)
+        processes = _active_conversion_processes(
+            entry, run_root, **({"mineru_attempt": mineru_attempt} if mineru_attempt else {}),
+        )
     except (OSError, subprocess.SubprocessError) as exc:
         # A failed probe is not confirmation that a previous worker is gone.
         detail = f"could not verify conversion workers cleared: {type(exc).__name__}: {exc}"
@@ -1726,6 +1794,63 @@ def invoke_single_conversion(
     }
 
 
+def invoke_mineru_conversion(
+    entry: SourceEntry, *, run_root: Path, pages: str, timeout_seconds: int, mineru_kit: str,
+    mineru_tier: str = "flash", managed_attempt: str | None = None, queue_lease_held: bool = False,
+) -> dict[str, Any]:
+    if entry.source_sha256 is None:
+        raise ValueError("MinerU source must have a registered fingerprint")
+    started_at = now_iso()
+    returncode = None
+    stdout_log = stderr_log = None
+    if run_root.exists():
+        # A complete attempt can be revalidated after an interruption. Leave
+        # all existing evidence in place if it needs review or repair.
+        execution = "revalidated-existing"
+    else:
+        execution = "converted"
+        log_root = _child_log_root(run_root)
+        log_root.mkdir(parents=True, exist_ok=True)
+        invocation = uuid.uuid4().hex
+        stdout_log = log_root / f"{invocation}.stdout.log"
+        stderr_log = log_root / f"{invocation}.stderr.log"
+        command = [
+            sys.executable, str(MINERU_ADAPTER), "--source", str(entry.source),
+            "--run-root", str(run_root), "--pages", pages, "--name", "index.md",
+            "--mineru-kit", mineru_kit, "--tier", mineru_tier, "--ocr-mode", "auto",
+            "--timeout-seconds", str(timeout_seconds),
+        ]
+        if managed_attempt is not None:
+            command.extend(("--managed-attempt", managed_attempt))
+        lease = nullcontext() if queue_lease_held else resource_slots.acquire_resource_slot(
+            resource_slots.LOCAL_PDF_SLOT, purpose="mineru-whole-book", timeout_seconds=timeout_seconds,
+            _publish_env=False,
+        )
+        with (
+            lease,
+            stdout_log.open("w", encoding="utf-8") as stdout,
+            stderr_log.open("w", encoding="utf-8") as stderr,
+        ):
+            parsed = subprocess.run(command, cwd=ROOT, stdout=stdout, stderr=stderr, check=False,
+                                    env={**os.environ, "HF_HUB_OFFLINE": "1"})
+        returncode = parsed.returncode
+    if returncode:
+        completion = {
+            "status": "failed", "accepted": False, "final_stage": "mineru-conversion",
+            "completion_kind": "incomplete", "error": _read_log_tail(stderr_log).strip(),
+        }
+    else:
+        completion = _inspect_mineru_completion(
+            run_root, source_path=str(entry.source), source_sha256=entry.source_sha256,
+            requested_pages=pages, write_report=True,
+        )
+    return {
+        **completion, "execution": execution, "resume_used": execution == "revalidated-existing",
+        "returncode": returncode, "started_at": started_at, "finished_at": now_iso(),
+        "stdout_log": str(stdout_log) if stdout_log else None, "stderr_log": str(stderr_log) if stderr_log else None,
+    }
+
+
 def _validate_batch_config(config: dict[str, Any]) -> dict[str, Any]:
     batch_size = int(config.get("batch_size", 1))
     if batch_size != 1:
@@ -1758,6 +1883,144 @@ def _free_bytes_for_run_root(run_root: Path) -> int:
     return shutil.disk_usage(destination).free
 
 
+def _registered_mineru_attempts(
+    batch_root: Path, manifest: dict[str, Any], snapshot: dict[str, Any],
+    run_roots: dict[str, dict[str, str]],
+) -> dict[str, str]:
+    batch_id = manifest.get("batch_id")
+    paths = manifest.get("paths")
+    if (not isinstance(batch_id, str) or not batch_id or snapshot.get("batch_id") != batch_id
+            or manifest.get("mode") != "lan-pdf-route-aware-batch"
+            or not isinstance(paths, dict) or paths.get("batch_root") != str(batch_root)
+            or any((batch_root / name).is_symlink() for name in ("manifest.json", "results.json"))):
+        return {}
+    rows = _result_items(snapshot)
+    sources = Counter(row["source_path"] for row in rows if isinstance(row.get("source_path"), str))
+    attempts = Counter(row["attempt"] for row in rows if isinstance(row.get("attempt"), str))
+    registered = manifest.get("run_roots", {})
+    owned = {}
+    for row in rows:
+        source, attempt = row.get("source_path"), row.get("attempt")
+        if (not isinstance(source, str) or source not in run_roots or sources[source] != 1
+                or not isinstance(attempt, str) or not re.fullmatch(r"[0-9a-f]{32}", attempt)
+                or attempts[attempt] != 1 or row.get("route") != "mineru"):
+            continue
+        binding = {"path": row.get("run_root"), "source_sha256": row.get("source_sha256")}
+        if binding == run_roots[source] == registered.get(source):
+            owned[source] = attempt
+    return owned
+
+
+def _reclaim_mineru_stages(
+    attempts: dict[str, str], run_roots: dict[str, dict[str, str]],
+) -> None:
+    """Reclaim only verified staging siblings before a new attempt can write."""
+    def note(detail: str) -> None:
+        print(f"MINERU_STAGE_CLEANUP {detail}", file=sys.stderr, flush=True)
+
+    def path_key(path: Path) -> tuple[str, ...]:
+        return tuple(unicodedata.normalize("NFC", part).casefold() for part in path.parts)
+
+    def walk_error(error: OSError) -> None:
+        raise error
+
+    def entry_exists(name: str, parent_fd: int) -> bool:
+        try:
+            os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        return True
+
+    def plain_tree(name: str, parent_fd: int, stage: os.stat_result) -> bool:
+        if not stat.S_ISDIR(stage.st_mode) or stage.st_dev != os.fstat(parent_fd).st_dev:
+            return False
+        for _, dirs, files, directory_fd in os.fwalk(name, dir_fd=parent_fd, onerror=walk_error):
+            for child in dirs + files:
+                info = os.stat(child, dir_fd=directory_fd, follow_symlinks=False)
+                if (info.st_dev != stage.st_dev
+                        or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode))):
+                    return False
+        return os.path.samestat(stage, os.stat(name, dir_fd=parent_fd, follow_symlinks=False))
+
+    if not shutil.rmtree.avoids_symlink_attacks:
+        note("skipped=symlink-safe-removal-unavailable")
+        return
+    by_parent: dict[Path, dict[str, Path]] = {}
+    packages = {source: Path(binding["path"]) for source, binding in run_roots.items()}
+    protected = [path_key(path) for path in packages.values()]
+    for source, attempt in attempts.items():
+        package = packages[source]
+        by_parent.setdefault(package.parent, {})[attempt] = package
+    removed = retained = 0
+    for parent, siblings in sorted(by_parent.items()):
+        try:
+            if parent.resolve() != parent:
+                note(f"retained_parent={str(parent)!r} reason=symlinked-parent")
+                continue
+            parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            continue
+        except (OSError, RuntimeError) as exc:
+            note(f"retained_parent={str(parent)!r} reason={str(exc)!r}")
+            continue
+        try:
+            for name in sorted(os.listdir(parent_fd)):
+                match = MINERU_STAGE_NAME.fullmatch(name)
+                if match is None:
+                    continue
+                path = parent / name
+                package = siblings.get(match[1])
+                key = path_key(path)
+                reason = "unregistered-attempt-in-parent"
+                if package is not None:
+                    deletion_started = False
+                    try:
+                        stage = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                        if any(candidate[:len(key)] == key for candidate in protected):
+                            reason = "contains-registered-package"
+                        elif entry_exists(package.name, parent_fd):
+                            # A half-published package may still need its staged counterpart.
+                            reason = "registered-package-present"
+                        elif not plain_tree(name, parent_fd, stage):
+                            reason = "symlink-nonplain-or-changed-tree"
+                        else:
+                            deletion_started = True
+                            shutil.rmtree(name, dir_fd=parent_fd)
+                            removed += 1
+                            note(f"removed={str(path)!r} attempt={match[1]}")
+                            continue
+                    except OSError as exc:
+                        if deletion_started:
+                            note(f"removal_incomplete={str(path)!r} reason={str(exc)!r}")
+                            continue
+                        reason = f"tree-unverified: {exc}"
+                retained += 1
+                note(f"retained={str(path)!r} reason={reason!r}")
+        except OSError as exc:
+            note(f"retained_parent={str(parent)!r} reason={str(exc)!r}")
+        finally:
+            os.close(parent_fd)
+    note(f"scope=registered-old-attempt-staging-siblings removed={removed} retained_candidates={retained}")
+
+
+def _register_new_mineru_collection(batch_root: Path) -> None:
+    conversions = batch_root.parent
+    current = conversions / "_current"
+    if (batch_root.name != "mineru" or conversions.name != "conversions" or os.path.lexists(current)
+            or any((path / "manifest.json").exists() for path in conversions.iterdir() if path != batch_root)):
+        return
+    with TemporaryDirectory(prefix=".mineru-registry-", dir=conversions) as temporary:
+        staging = Path(temporary)
+        _write_json_atomic(staging / "directory-registry.json", [{
+            "run_root": str(batch_root), "source_list": str(batch_root / "selected-sources.txt"),
+        }])
+        _write_text_atomic(staging / "CURRENT_PATHS.md", "# 当前 PDF 集合\n\n"
+                           "- [MinerU 转换队列](../mineru/)\n"
+                           "- [来源清单](../mineru/selected-sources.txt)\n"
+                           "- [目录登记](directory-registry.json)\n")
+        staging.rename(current)
+
+
 def run_batch(
     entries: list[SourceEntry],
     *,
@@ -1766,6 +2029,7 @@ def run_batch(
     config: dict[str, Any],
     executor: Any = None,
     inherited_fd: int | None = None,
+    managed_mineru_resume: bool = False,
     experiment_cancelled: Callable[[], bool] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     batch_root = batch_root.expanduser().resolve()
@@ -1779,14 +2043,31 @@ def run_batch(
     ):
         raise resource_slots.ExperimentAdmissionError("offline experiments require their own managed all-page hybrid arm")
     _validate_local_ocr_jobs(config.get("local_ocr_jobs"), (entry.route for entry in entries))
+    if (mineru_tier := config.get("mineru_tier")) is not None:
+        if mineru_tier not in ("flash", "basic") or any(entry.route != "mineru" for entry in entries):
+            raise ValueError("--mineru-tier must be flash or basic and requires a MinerU collection")
+    if (mineru_book_jobs := config.get("mineru_book_jobs")) is not None:
+        if type(mineru_book_jobs) is not int or not 1 <= mineru_book_jobs <= MAX_BOOK_JOBS:
+            raise ValueError(f"--mineru-book-jobs must be an integer from 1 to {MAX_BOOK_JOBS}")
+        if inherited_fd is None or any(entry.route != "mineru" for entry in entries):
+            raise ValueError("--mineru-book-jobs requires a managed MinerU collection")
     _preflight_entries(entries)
     effective_config = _validate_batch_config(config)
+    if any(entry.route == "mineru" for entry in entries):
+        if any(entry.route != "mineru" for entry in entries):
+            raise ValueError("a MinerU queue requires all its PDF sources to use the mineru route")
+        if executor is None:
+            effective_config["mineru_kit"] = resolve_mineru_kit(config.get("mineru_kit"))
+            effective_config["mineru_version"] = MINERU_VERSION
     with acquire_collection_lock(
         lock_root=batch_root.parent,
         batch_root=batch_root,
         entries=entries,
         inherited_fd=inherited_fd,
     ):
+        if managed_mineru_resume and (inherited_fd is None or any(entry.route != "mineru" for entry in entries)):
+            print("MINERU_STAGE_CLEANUP skipped=requires-inherited-mineru-collection-lock", file=sys.stderr, flush=True)
+            managed_mineru_resume = False
         return _run_batch_unlocked(
             entries,
             batch_root=batch_root,
@@ -1794,6 +2075,7 @@ def run_batch(
             config=effective_config,
             executor=executor,
             managed=inherited_fd is not None or experiment_root is not None,
+            managed_mineru_resume=managed_mineru_resume,
             experiment_cancelled=experiment_cancelled,
         )
 
@@ -1806,6 +2088,7 @@ def _run_batch_unlocked(
     config: dict[str, Any],
     executor: Any,
     managed: bool = False,
+    managed_mineru_resume: bool = False,
     experiment_cancelled: Callable[[], bool] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     batch_root = batch_root.expanduser().resolve()
@@ -1813,6 +2096,9 @@ def _run_batch_unlocked(
     manifest = _load_manifest(batch_root)
     layout = _package_layout(batch_root, manifest, entries)
     pages = str(config["pages"])
+    mineru_queue = all(entry.route == "mineru" for entry in entries)
+    mineru_book_jobs = config.get("mineru_book_jobs") or 1
+    queue_lease_held = False
     previous_pages = _manifest_pages(manifest)
     if previous_pages is not None and pages != previous_pages:
         raise ValueError(
@@ -1826,13 +2112,16 @@ def _run_batch_unlocked(
     else:
         batch_id = batch_root.name
         created_at = now_iso()
-    existing_results = _load_results(batch_root)
+    results_snapshot = _read_json(batch_root / "results.json") or {}
+    existing_results = _result_items(results_snapshot)
     result_by_source = {
         str(item.get("source_path")): item
         for item in existing_results
         if item.get("source_path")
     }
     run_roots = _registered_run_roots(batch_root, entries, layout, manifest, result_by_source)
+    old_attempts = (_registered_mineru_attempts(batch_root, manifest, results_snapshot, run_roots)
+                    if managed_mineru_resume and manifest else {})
     min_free_bytes = config["min_free_bytes"]
     disk_floor_bytes = config.get("disk_floor_bytes")
     local_ocr_jobs = config.get("local_ocr_jobs")
@@ -1870,26 +2159,36 @@ def _run_batch_unlocked(
             "run_root": registration["path"],
         }
         bases[source] = base
-        if previous and (
+        if old_attempts or (previous and (
             previous.get("status") == "running"
             or previous.get("queue_halted") is True
             or previous.get("halt_reason")
             or (not previous.get("residual_cleared_at")
                 and (previous.get("residual_processes") or previous.get("residual_check_error")))
-        ):
-            residual = _residual_halt_evidence(entry, Path(base["run_root"]), previous)
+        )):
+            residual = _residual_halt_evidence(
+                entry, Path(base["run_root"]), previous or {}, mineru_attempt=old_attempts.get(source),
+            )
             if residual is not None:
                 halt_reason = RESIDUAL_PROCESSES_REASON
                 needs_conversion += 1
-                results[source] = {**previous, **base, **residual, "execution": "blocked-residual"}
+                results[source] = {**(previous or {}), **base, **residual, "execution": "blocked-residual"}
                 continue
-            previous = dict(previous)
-            previous.pop("queue_halted", None)
-            previous.pop("halt_reason", None)
-            previous["residual_cleared_at"] = now_iso()
+            if previous is not None:
+                previous = dict(previous)
+                previous.pop("queue_halted", None)
+                previous.pop("halt_reason", None)
+                previous["residual_cleared_at"] = now_iso()
         if previous is not None:
             previous_rows[source] = previous
         unchecked.append(entry)
+
+    if managed_mineru_resume:
+        if old_attempts and halt_reason is None:
+            _reclaim_mineru_stages(old_attempts, run_roots)
+        else:
+            reason = halt_reason or "no-matching-attempt-registration"
+            print(f"MINERU_STAGE_CLEANUP skipped={reason}", file=sys.stderr, flush=True)
 
     def record_recheck(entry: SourceEntry, completion: dict[str, Any] | None) -> None:
         nonlocal needs_conversion, reused
@@ -1922,7 +2221,7 @@ def _run_batch_unlocked(
         candidates = deque()
         for entry in unchecked:
             root = Path(bases[str(entry.source)]["run_root"])
-            if (root / "index.md").is_file() and _read_status(root / FINAL_VALIDATION_REPORT) == "passed":
+            if _index_path(root, entry.route).is_file() and _read_status(root / FINAL_VALIDATION_REPORT) == "passed":
                 candidates.append(entry)
             else:
                 record_recheck(entry, None)
@@ -1947,7 +2246,7 @@ def _run_batch_unlocked(
     def select_mode() -> None:
         nonlocal file_limit, page_jobs, concurrency, config
         if startup is not None and startup["finished_at"] is None:
-            if needs_conversion < 2:
+            if needs_conversion < (1 if mineru_queue else 2):
                 return  # Only the complete replay can establish single-book mode.
             remaining = None
             file_limit, page_jobs = page_limit, 1
@@ -1955,9 +2254,12 @@ def _run_batch_unlocked(
             remaining = needs_conversion
             file_limit = min(remaining, page_limit)
             page_jobs = (local_ocr_jobs or page_limit) if remaining == 1 else 1
+        if mineru_queue:
+            file_limit, page_jobs = min(needs_conversion, mineru_book_jobs), 0
         if managed:
             concurrency = {
-                "mode": "none" if remaining == 0 else "single-book-pages" if remaining == 1 else "multi-book",
+                "mode": ("none" if remaining == 0 else "mineru-whole-book" if mineru_queue
+                         else "single-book-pages" if remaining == 1 else "multi-book"),
                 "file_limit": file_limit,
                 "pages_per_file_limit": page_jobs if file_limit else 0,
                 "local_page_limit": page_limit,
@@ -2018,24 +2320,33 @@ def _run_batch_unlocked(
         base = bases[str(entry.source)]
         effective_jobs = (page_jobs if entry.route == "hybrid" else None) if managed else local_ocr_jobs
         try:
-            item = invoke(
-                replace(entry, source_sha256=base["source_sha256"]) if executor is None else entry,
-                run_root=run_root,
-                pages=pages,
-                evidence_level=str(config["evidence_level"]),
-                batch_size=int(config["batch_size"]),
-                timeout_seconds=int(config["timeout_seconds"]),
-                resume=resume,
-                **({"disk_floor_bytes": disk_floor_bytes}
-                   if executor is None and disk_floor_bytes is not None else {}),
-                **({"local_ocr_jobs": effective_jobs} if effective_jobs is not None else {}),
-                **({"managed_attempt": running_item["attempt"], "disk_pause_path": disk_pause_path,
-                    "timing_batch_root": batch_root,
-                    "managed_page_jobs": page_jobs}
-                   if managed and executor is None else {}),
-                **({"experiment_cancelled": experiment_cancelled}
-                   if executor is None and experiment_cancelled is not None else {}),
-            )
+            if entry.route == "mineru" and executor is None:
+                item = invoke_mineru_conversion(
+                    replace(entry, source_sha256=base["source_sha256"]), run_root=run_root,
+                    pages=pages, timeout_seconds=int(config["timeout_seconds"]), mineru_kit=config["mineru_kit"],
+                    mineru_tier=config.get("mineru_tier") or "flash",
+                    managed_attempt=running_item.get("attempt"),
+                    queue_lease_held=queue_lease_held,
+                )
+            else:
+                item = invoke(
+                    replace(entry, source_sha256=base["source_sha256"]) if executor is None else entry,
+                    run_root=run_root,
+                    pages=pages,
+                    evidence_level=str(config["evidence_level"]),
+                    batch_size=int(config["batch_size"]),
+                    timeout_seconds=int(config["timeout_seconds"]),
+                    resume=resume,
+                    **({"disk_floor_bytes": disk_floor_bytes}
+                       if executor is None and disk_floor_bytes is not None else {}),
+                    **({"local_ocr_jobs": effective_jobs} if effective_jobs is not None else {}),
+                    **({"managed_attempt": running_item["attempt"], "disk_pause_path": disk_pause_path,
+                        "timing_batch_root": batch_root,
+                        "managed_page_jobs": page_jobs}
+                       if managed and executor is None else {}),
+                    **({"experiment_cancelled": experiment_cancelled}
+                       if executor is None and experiment_cancelled is not None else {}),
+                )
             # The production invocation already inspected this exact package.
             # An injected executor's status alone is not independent evidence.
             if executor is not None and item.get("status") == "passed":
@@ -2075,9 +2386,13 @@ def _run_batch_unlocked(
     select_mode()
     if managed:
         checkpoint()
+        if mineru_queue:
+            _register_new_mineru_collection(batch_root)
     replay = None
     with (
-        ThreadPoolExecutor(max_workers=page_limit, thread_name_prefix="pdf-book") as pool,
+        ExitStack() as queue_lease,
+        ThreadPoolExecutor(max_workers=mineru_book_jobs if mineru_queue else page_limit,
+                           thread_name_prefix="pdf-book") as pool,
         ThreadPoolExecutor(max_workers=1, thread_name_prefix="pdf-revalidate") as replays,
     ):
         inflight = {}
@@ -2136,6 +2451,16 @@ def _run_batch_unlocked(
                             if disk_pause_path is not None:
                                 disk_guard.publish_collection_pause(disk_pause_path, disk_pause)
                         continue
+                if mineru_book_jobs > 1 and not queue_lease_held and executor is None and not run_root.exists():
+                    # Reserve the existing machine-wide PDF slot once for this queue.
+                    # Each book keeps its own process, staging directory and validation.
+                    queue_lease.enter_context(resource_slots.acquire_resource_slot(
+                        resource_slots.LOCAL_PDF_SLOT, purpose="mineru-whole-book-queue",
+                        timeout_seconds=int(config["timeout_seconds"]), _publish_env=False,
+                    ))
+                    queue_lease_held = True
+                    # Waiting for admission may have changed available disk space.
+                    continue
                 resume = run_root.exists() and any(run_root.iterdir())
                 print(f"BATCH_RUN index={base['index']}/{len(entries)} resume={str(resume).lower()} source={source}",
                       file=sys.stderr, flush=True)
@@ -2228,6 +2553,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--source-root", type=Path, help="record source paths relative to this root in batch metadata")
     parser.add_argument("--pages", help="page selector; defaults to the resumed selection or all")
     parser.add_argument("--evidence-level", default="compact")
+    parser.add_argument("--mineru-kit", help="local MinerU 4.3.0 command for the mineru route")
+    parser.add_argument("--mineru-tier", choices=("flash", "basic"), help="offline MinerU parsing tier (default: flash)")
+    parser.add_argument("--mineru-book-jobs", type=int, choices=range(1, MAX_BOOK_JOBS + 1), help=argparse.SUPPRESS)
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--local-ocr-jobs", type=int, choices=range(1, 5),
                         help="hybrid route only: first-pass local OCR workers per book (default: 1)")
@@ -2248,6 +2576,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output-root", type=Path, default=DEFAULT_BATCHES_PARENT)
     parser.add_argument("--batch-root", type=Path, help="exact batch root to create or resume")
     parser.add_argument("--collection-lock-fd", type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--managed-mineru-resume", action="store_true", help=argparse.SUPPRESS)
     return parser
 
 
@@ -2294,6 +2623,8 @@ def main(argv: list[str] | None = None) -> int:
             entries = entries[: args.max_files]
         if not entries:
             parser.error("no sources selected")
+        if args.mineru_kit is not None and any(entry.route != "mineru" for entry in entries):
+            raise ValueError("--mineru-kit is only valid for the mineru route")
         batch_root = (
             args.batch_root.expanduser().resolve()
             if args.batch_root
@@ -2307,12 +2638,16 @@ def main(argv: list[str] | None = None) -> int:
             batch_root=batch_root,
             origin=origin,
             inherited_fd=args.collection_lock_fd,
+            managed_mineru_resume=args.managed_mineru_resume,
             config={
                 "pages": args.pages if args.pages is not None else previous_pages or "all",
                 "evidence_level": args.evidence_level,
                 "batch_size": args.batch_size,
                 "timeout_seconds": args.timeout_seconds,
                 "min_free_bytes": args.min_free_bytes,
+                **({"mineru_kit": args.mineru_kit} if args.mineru_kit is not None else {}),
+                **({"mineru_tier": args.mineru_tier} if args.mineru_tier is not None else {}),
+                **({"mineru_book_jobs": args.mineru_book_jobs} if args.mineru_book_jobs is not None else {}),
                 **({"disk_floor_bytes": args.disk_floor_bytes} if args.disk_floor_bytes is not None else {}),
                 **({"local_ocr_jobs": args.local_ocr_jobs} if args.local_ocr_jobs is not None else {}),
                 "order": args.order,

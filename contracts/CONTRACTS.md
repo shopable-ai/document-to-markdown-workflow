@@ -79,6 +79,23 @@
 - 状态/案例：正常先 preview 后 apply；hash/页数变化时删除零项；恢复为重建计划。
 - 不变量/失效/示例：不删原 PDF/raw Evidence，不提升转换 Verdict；示例为删除重复封面后重建 index。
 
+## contract-ebook-image-text-restoration
+
+- 独立读者稿已存在时，将图片中的章、节或纯文字定位到真实 Markdown 引用。OCR 和 TOC 对照决定复核顺序。[YAML](ebook-image-text-restoration.yaml)
+- 可先按字节数列出已引用图片，扫描报告在同一候选类别中按大小排序。短章题、公式和小图表都可能占用较少字节，写回与隔离仍需核对原图。
+- 可从已绑定的扫描报告生成确定性排版草稿，复用 OCR 字符和坐标，输出标题、段落及附近标题供复核。草稿始终待复核。写回后的疑难格式可另行参考手工提示词。
+- 扫描报告绑定 Markdown、引用位置和图片 SHA-256。复核记录按图确认章标题、正文段落或重复标题。输入变化后重扫，疑点保留供复核。
+- 默认预览差异。显式写回时校验原图与引用，并重新解析补丁前后的 Markdown；原稿备份在前，图片隔离在后。共享引用或目录内用处无法确认时保留图片。
+- 例如，缺失的节标题按原层级在原图位置回填。已存在并完整覆盖章号、主副标题时，移除该图引用，维持原有标题。评审范围与独立性沿用评分卡。[Skill 与命令](../skills/restore-ebook-image-text/SKILL.md)
+
+## contract-ebook-inline-icon-normalization
+
+- contract_id: ebook-inline-icon-normalization；contract_version: 1.0.0；lifecycle: active；YAML: [ebook-inline-icon-normalization.yaml](ebook-inline-icon-normalization.yaml)
+- 目的与范围：在电子书转换（Pandoc AST / 原生 EPUB）和独立读者副本后处理中，通过单一共享规则核心识别并归一化高频复用的行首项目符号微图，防止类似 8×8 `sq.jpg` 过度引用破坏 Markdown 排版，同时避免误删行内公式图和语义提示徽章。
+- I/O：转换阶段接收 Pandoc AST 或包内 `index.md` 与 `assets/`，输出归一化后的 Markdown/AST、零引用资产清理结果和 `evidence/inline-icon-normalization.json`；独立 CLI 提供只读 `scan` 与默认预览的 `apply`（显式 `--write` + 可选 `--quarantine-assets`）。
+- 状态/案例：Tier A（同时通过像素微图、高频复用、严格行首、成组列表、无语义冲突五项硬门）自动转为无序列表 `- ...` 且不阻塞验收通过；Tier B（高频提示徽章、低频微图、高频独占装饰图）仅记为非阻塞 `review-candidate`，必须先看原图再显式 `--approve-asset`；Tier C（句中公式、正文插图）零干预。
+- 不变量/失效/示例：禁止无像素/结构证据删图；输入哈希漂移或备份冲突时中止零写入；示例为 8×8 出现 946 次的 `assets/sq.jpg` 自动归一化为无序列表，而 11×32 句中公式 `Equation7-9.jpg` 与 60×78 `tip.png` 完整保留。[Skill 与命令](../skills/normalize-ebook-inline-icons/SKILL.md)
+
 ## contract-failure-report
 
 - contract_id: failure-report；contract_version: 0.1.0；lifecycle: active；YAML: [failure-report.yaml](failure-report.yaml)
@@ -105,9 +122,12 @@
 
 ## contract-long-task-interaction
 
-- contract_id: long-task-interaction；contract_version: 1.6.0；lifecycle: active；YAML: [long-task-interaction.yaml](long-task-interaction.yaml)
+- contract_id long-task-interaction，contract_version 1.9.0，lifecycle active。[YAML 契约](long-task-interaction.yaml)
 - 目的与范围：隔离后台资源消耗和对话消息预算；支持显式路线的单来源长任务及正式 `pdf-collection`。
 - I/O：输入 source 或 PDF 来源清单、pages；队列按准确批次根生成稳定 ID，不接受手工 `--run-id`。队列状态分开显示启动复验计数、逐书当前页活动与最近提交、文件级严格通过和停队原因。
+- MinerU 整本队列显式使用 `pdf-collection --route mineru --pages all`，接收单个来源或 PDF 清单。省略输出根时由规范化来源选择与页码确定 `runs/ebook-<digest>/`。命令行默认一次转换一本，启动时可设 `--mineru-book-jobs <1..4>`。同一并发队列持有一个独占本机 PDF 租约。沿用原 ID 查询、取消或续跑。[启动参数](../references/pdf-background-task.zh.md#启动电子书-pdf-整本队列)
+- MinerU 原 ID 续跑持集合锁，确认旧写入者已退出后，在开书磁盘预检前回收能绑定旧尝试的解析暂存。正式包已存在或暂存归属无法核验时保留对应暂存。[暂存恢复规则](../references/pdf-background-task.zh.md#启动电子书-pdf-整本队列)
+- 托管单来源混合 PDF 的 `hybrid_progress` 按任务、来源、指纹、包和尝试绑定。它报告安全提交页、活动页、工作阶段和最后一次事件时间；独立验收继续决定交付。字段与缺失口径见[单来源进度](../references/pdf-background-task.zh.md#单来源混合-pdf-进度)。
 - 查询计时：`status <run_id> --timing` 只读已登记计时记录；可按书、页、尝试查墙钟、等待、缓存、重试和吞吐。旧记录缺失保持未知。[后台任务说明](../references/pdf-background-task.zh.md#按需查询计时)列出字段和 ETA 条件。
 - 状态/案例：正常 detached-silent；同根活动返回 `already-running`，其他路线持同集合锁返回 `collection-busy`，未活动已登记返回 `already-registered` 和 `existing_status`、`resume_command`。启动下一本前空间低于 `--min-free-bytes`（默认 `2147483648`）则暂停，释放空间后续跑。
 - 不变量/失效/示例：不静默改路线、不周期刷屏；取消需身份匹配，不为非托管旧队列伪造 ID 或取消命令。续跑沿用原路线、清单及包并核验登记证据；`completed` 也可原地重验并跳过仍严格验收通过的来源。磁盘检查不保证单本运行中空间充足。
@@ -154,11 +174,12 @@
 
 ## contract-native-content-model
 
-- contract_id: native-content-model；contract_version: 0.1.0；lifecycle: active；YAML: [native-content-model.yaml](native-content-model.yaml)
+- contract_id 为 native-content-model，版本为 0.2.0，状态为 active。[YAML](native-content-model.yaml)
 - 目的与范围：A2 跨格式原生提取最小模型；上游是当前 source。
 - I/O：输入 source fingerprint；输出 text blocks、nodes、relations、coordinates、locations 和 diagnostics。
 - 状态/案例：complete/partial/needs-review/unavailable/failed；原生不足时进入候选复核；恢复保留 partial。
 - 不变量/失效/示例：不伪造缺失结构；source hash 变化失效；示例 PPTX text blocks + source locations。
+- PDF A2 影子对账是独立 worker 的默认关闭选项。它从经过 A1 核验的来源快照对选中相邻页做有界预取，以显式物理页逐一对照 layout 原文与完整 bbox XHTML。某一路失败、失配或身份不足时整段回退。来源变化时中止并使候选失效。正式页证据始终由逐页基线生成，影子报告用于研究。命令、回退与重试见 [PDF 转换吞吐与验收方法](../references/pdf-conversion-throughput.zh.md#pdf-a2-影子对账)。
 
 ## contract-ocr-markdown-structure
 
@@ -360,12 +381,17 @@
 
 ## contract-workflow-a-production-runtime-context
 
-- contract_id: workflow-a-production-runtime-context；contract_version: 1.7.0；lifecycle: active；YAML: [workflow-a-production-runtime-context.yaml](workflow-a-production-runtime-context.yaml)
+- contract_id 为 workflow-a-production-runtime-context，版本为 1.9.0，状态为 active。[YAML 契约](workflow-a-production-runtime-context.yaml)
 - 目的与范围：生产执行最小上下文，避免重读需求史、完整 Workflow 和源码。
 - I/O：输入 source 或 PDF 来源清单、output/pages 和稳定接口；输出允许加载的精简契约/状态摘要。
 - 显式计时诊断有读取上限。只在已确定本窗口扫描工作且近期进度可比时估计剩余扫描，不把样本推广到全书或全批。记录与查询不改变资源预算、路线或验收。
 - 页图副本在支持克隆的同一卷上写时共享数据块，跨卷或不支持时复制字节。工程证据、包内读者稿和集合成品保留独立普通文件，并按原哈希和原验收规则复核。受磁盘下限保护的混合转换在实际复制前计入文件大小，登记修复继续为整包复制预留空间。
-- 状态/案例：两份及以上 PDF（含混合输入的 PDF 子集）使用正式 `pdf-collection`；显式逐页 `hybrid`，只有预检批准才用 `native-only`。确认至少两本不能跳过即可启动多书模式；其他包继续接受严格复验。设计或 debug 不适用本契约。
+- `转换电子书格式` 的 PDF 默认交给本机 MinerU 4.3.0 的整本队列，EPUB 走原生入口。独立验收核对来源指纹、ZIP、整本页覆盖和读者稿及引用资产。原始 ZIP 和报告留包。旧路线可显式选用，已登记任务沿用原 ID。MinerU 不自动切回旧路线。[启动与依赖](../references/pdf-background-task.zh.md#启动电子书-pdf-整本队列)
+- MinerU 硬中断暂存由原 ID 续跑检查，在持集合锁、确认写入者退出且尝试归属明确后回收。已存在正式包、归属不明或目录核验失败的暂存留待排查。[暂存恢复规则](../references/pdf-background-task.zh.md#启动电子书-pdf-整本队列)
+- MinerU 页记录省略内容块或内容块为空数组时，独立验收仍检查物理页序、原页文字和渲染结果。有文字或可见痕迹的页保留待复核结论并记录物理页码。
+- MinerU 默认以 Flash + Auto 离线解析。管理器启动时可显式指定 `--mineru-tier basic`，原 ID 续跑沿用已登记档位。预览页的单本「重转」遇到独立验收的疑似缺页时以 Basic + Auto 创建新尝试，并再次独立验收。
+- MinerU 托管队列可在启动时设置 1–4 本并发，按确需转换的来源补位，续跑继承原设置。并发队列持有独占本机 PDF 租约，书与书分别验证和发布。[调度规则](../references/pdf-background-task.zh.md#启动电子书-pdf-整本队列)
+- `文档转 Markdown` 中，两份及以上 PDF（含混合输入的 PDF 子集）使用正式 `pdf-collection`。显式逐页 `hybrid`，只有预检批准才用 `native-only`。确认至少两本不能跳过即可启动多书模式，其余包继续接受严格复验。设计或 debug 不适用本契约。
 - 不变量/失效/示例：不加载 discovery/.audit/archive；contract version 变化更新 snapshot；混合输入按类型分流，一来源一包；单路线批次完成不替代来源级 strict acceptance 总账。
 
 ## contract-workflow-a-source-runner
@@ -402,9 +428,10 @@
 
 ## yaml-workflow-registry
 
-- contract_id: workflow-registry；contract_version: 0.1.0；lifecycle: active；YAML: [workflow-registry.yaml](../workflow-registry.yaml)
+- contract_id 为 workflow-registry，版本为 0.2.0，状态为 active。[YAML 注册表](../workflow-registry.yaml)
 - 目的与范围：机器可读 Workflow 入口索引；上游是已登记 workflow/readme/acceptance。
 - I/O：输入 registry entries；输出唯一 Workflow IDs 和入口路径。
+- Workflow A 的 `ebook_conversion` 登记电子书触发词、MinerU 的单本和多本命令以及原生 EPUB Skill。通用 `文档转 Markdown` 继续使用已有触发字段和入口。
 - 状态/案例：路径和 ID 闭合；缺入口失败；恢复修登记，不复制阶段。
 - 不变量/失效/示例：详细阶段只在 workflow.yaml；示例 document-to-markdown-assets → workflow path。
 
@@ -426,9 +453,10 @@
 
 ## workflow-document-to-markdown-assets
 
-- contract_id: document-to-markdown-assets；contract_version: 0.10.0；lifecycle: active；YAML: [workflow.yaml](../workflows/document-to-markdown-assets/workflow.yaml)
+- contract_id 为 document-to-markdown-assets，版本为 0.11.0，状态为 active。[Workflow YAML](../workflows/document-to-markdown-assets/workflow.yaml)
 - 目的与范围：现有 Workflow A A1–A7 执行投影；上游应为 confirmed V3/projection，但当前只作 Brownfield candidate。
 - I/O：输入 one source/pages/output/authorization；输出 reader 或 engineering package、Run/Evidence。
+- 电子书触发按类型选择 MinerU 整本 PDF 队列或原生 EPUB。每个 PDF 生成独立包并走本路线验收。[电子书 PDF 验收](../workflows/document-to-markdown-assets/ACCEPTANCE.zh.md#电子书-pdf-的-mineru-整本验收)
 - 状态/案例：阶段门通过后运行；任何 gate 失败停止；恢复按 checkpoint/allowed fallback。
 - 不变量/失效/示例：不定义需求、不自动配对、不把 A7 自报当 Claim；需求/Spec version 变化使 projection stale。
 

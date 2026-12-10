@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="zh-CN" data-mode="live">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="referrer" content="no-referrer">
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="single-book.css">
+  <script src="single-book.js" defer></script>
+  <title>单本 PDF 转 Markdown · 电子书转换工作台</title>
+</head>
+<body>
+  <a class="skip" href="#main">跳到转换工作区</a>
+  <header class="topbar">
+    <div class="shell topbar-inner">
+      <div class="brand"><span class="brand-mark" aria-hidden="true"></span>电子书转换工作台</div>
+      <div class="mode"><span id="mode-label">本机试用</span><a id="mode-link" href="?preview=1">交互预览</a></div>
+    </div>
+  </header>
+  <main class="shell" id="main" tabindex="-1" data-stage="setup">
+    <aside class="demo" id="demo" hidden aria-label="预览设置">
+      <p>进度和结果由示例生成，不会启动本机任务。</p>
+      <label for="scenario">演示结果</label>
+      <select id="scenario">
+        <option value="passed">验收通过</option>
+        <option value="needs-review">需要复核</option>
+        <option value="failed">转换失败</option>
+      </select>
+    </aside>
+    <div class="work-area">
+      <aside class="workflow" aria-label="转换步骤">
+        <ol class="steps">
+          <li id="step-setup" aria-current="step">选书</li>
+          <li id="step-confirm">确认</li>
+          <li id="step-run">转换</li>
+          <li id="step-result">验收</li>
+        </ol>
+      </aside>
+      <div class="workspace">
+        <form id="setup-form" novalidate>
+          <section id="setup-stage" aria-labelledby="setup-title">
+            <header class="stage-head">
+              <h1 id="setup-title" tabindex="-1">PDF 转 Markdown</h1>
+              <p>转换整本 PDF，保留正文和引用的图片。</p>
+            </header>
+            <div id="source-drop">
+              <span class="document-mark" aria-hidden="true"><span>PDF</span></span>
+              <div class="drop-content">
+                <p id="source-drop-hint" hidden><strong>拖入一本 PDF</strong></p>
+                <p id="source-selection" class="break" hidden></p>
+                <p id="source-drop-note" class="hint" hidden>拖入后会在本机保存副本。</p>
+                <button type="button" id="pick-source" class="primary">选择 PDF</button>
+              </div>
+            </div>
+            <div class="field source-field">
+              <label for="source">PDF 文件路径</label>
+              <textarea id="source" name="source" rows="1" placeholder="也可粘贴文件路径" spellcheck="false" autocomplete="off" required aria-describedby="source-error"></textarea>
+              <p class="field-error" id="source-error" hidden></p>
+            </div>
+            <div class="field output-field">
+              <label for="output">保存位置</label>
+              <div class="path-control">
+                <textarea id="output" name="output" rows="1" placeholder="选择文件夹或粘贴目录路径" spellcheck="false" autocomplete="off" required aria-describedby="output-hint output-error"></textarea>
+                <button type="button" id="pick-output">选择文件夹</button>
+              </div>
+              <p class="hint" id="output-hint">将为这本书创建一个结果文件夹。</p>
+              <p class="field-error" id="output-error" hidden></p>
+            </div>
+          </section>
+          <section id="confirmation-stage" aria-labelledby="confirmation-title" hidden>
+            <header class="stage-head">
+              <h1 id="confirmation-title" tabindex="-1">确认这次转换</h1>
+            </header>
+            <div id="confirmation" hidden>
+              <dl class="facts check-facts">
+                <dt>PDF 文件</dt><dd id="confirm-book" class="book-name break"></dd>
+                <dt>转换范围</dt><dd id="source-pages"></dd>
+                <dt>结果文件夹</dt><dd id="planned-folder" class="break"></dd>
+              </dl>
+              <details id="source-details" hidden><summary>查看来源信息</summary><dl class="facts"><dt>来源路径</dt><dd id="verified-source"></dd><dt>SHA-256</dt><dd id="source-hash"></dd></dl></details>
+            </div>
+          </section>
+          <p id="form-error" class="field-error" role="alert" tabindex="-1" hidden></p>
+          <div class="form-actions">
+            <button type="submit" id="submit">检查保存位置</button>
+            <button type="button" id="edit-plan" class="quiet" hidden>修改文件或位置</button>
+          </div>
+        </form>
+        <section id="tracking-stage" aria-labelledby="tracking-title" hidden>
+          <header class="stage-head tracking-head">
+            <h1 id="tracking-title" tabindex="-1"><span id="badge" data-tone="idle">正在连接</span></h1>
+            <p id="book" class="book-name break" hidden></p>
+          </header>
+          <div id="task">
+            <div id="connection" class="connection" hidden>
+              <p id="connection-text"></p><button type="button" id="reconnect">重试连接</button>
+            </div>
+            <div class="decision" id="decision" hidden>
+              <p id="next-step"></p>
+            </div>
+            <p id="action-message" class="hint" role="status" hidden></p>
+            <div class="task-actions" id="task-actions">
+              <button type="button" id="markdown" hidden>打开 Markdown</button>
+              <button type="button" id="report" hidden>打开验收报告</button>
+              <button type="button" id="resume" hidden>继续转换</button>
+              <button type="button" id="log" hidden>打开转换日志</button>
+              <button type="button" id="folder" hidden>打开结果文件夹</button>
+              <button type="button" id="check-result" hidden>重新查询状态</button>
+              <button type="button" id="new-book" class="quiet" hidden>转换另一本</button>
+            </div>
+            <details id="review-pages" hidden>
+              <summary id="review-title"></summary>
+              <p id="review-list" class="break"></p>
+            </details>
+            <div class="activity" id="activity" hidden>
+              <p id="phase" class="phase" hidden></p>
+              <p id="elapsed" class="elapsed" hidden></p>
+              <p id="progress-freshness" class="hint" hidden></p>
+            </div>
+            <div id="measurement" hidden>
+              <div class="metric progress-heading"><span>页处理进度</span><strong id="page-percent" hidden></strong></div>
+              <progress id="pages-done" aria-label="页处理进度" aria-describedby="progress-freshness progress-note" hidden></progress>
+              <div class="metric progress-detail"><span id="page-total" hidden></span><span id="page-position" hidden></span></div>
+              <p id="progress-note" class="hint" hidden></p>
+            </div>
+            <div class="task-actions" id="active-actions">
+              <button type="button" id="cancel" class="danger" hidden>停止转换</button>
+            </div>
+            <details id="diagnostics" hidden><summary>查看诊断信息</summary><p id="diagnostic-text" class="break"></p></details>
+            <details id="result-paths" hidden><summary>查看文件位置</summary><dl class="facts"><dt id="folder-label" hidden>结果文件夹</dt><dd id="actual-folder" hidden></dd><dt id="report-label" hidden>验收报告</dt><dd id="actual-report" hidden></dd></dl></details>
+            <details id="execution-path" hidden>
+              <summary>查看处理详情</summary>
+              <p id="route-info" class="hint" hidden>正式单本逐页混合（hybrid-pdf）：提取原生文字 → 逐页判定 → 按需识别 → 组装 Markdown → 独立验收</p>
+              <p class="hint" id="page-recognition" hidden></p>
+              <p id="attempt-times" class="hint" hidden></p>
+              <p id="updated" class="hint" hidden></p>
+            </details>
+          </div>
+        </section>
+      </div>
+    </div>
+    <div class="visually-hidden" role="status" id="announcement" aria-label="转换状态" aria-atomic="true"></div>
+    <noscript><p>启用 JavaScript 后即可使用电子书转换工作台。</p></noscript>
+  </main>
+  <dialog id="stop-dialog" aria-labelledby="stop-title" aria-describedby="stop-copy">
+    <form method="dialog">
+      <h2 id="stop-title">停止这本书的转换？</h2>
+      <p id="stop-copy"><strong id="stop-book" class="break"></strong><br>已保存的处理记录会保留，可尝试从原任务继续转换。</p>
+      <div class="task-actions"><button value="back" autofocus>返回</button><button id="confirm-stop" class="danger" value="stop">确认停止</button></div>
+    </form>
+  </dialog>
+  <dialog id="preview-result" aria-labelledby="preview-title">
+    <form method="dialog">
+      <h2 id="preview-title"></h2><pre id="preview-content"></pre><button autofocus>关闭</button>
+    </form>
+  </dialog>
+</body>
+</html>

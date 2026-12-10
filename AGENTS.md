@@ -14,12 +14,28 @@
 
 ## 发起转换
 
+> 转换电子书格式：来源 `<SOURCE>`。
+>
 > 文档转 Markdown：来源 `<SOURCE>`；输出到 `<OUTPUT_ROOT>`；页码全部。
 
-收到 **文档转 Markdown** 后，先读[生产运行契约](contracts/workflow-a-production-runtime-context.yaml)。按类型分流，一来源一包。
+收到上述任一请求后，先读[生产运行契约](contracts/workflow-a-production-runtime-context.yaml)。按类型分流，一来源一包。
 
 1. **先处理明确的候选关系。** 仅当用户明确说明一份 PPTX 和一份 PDF 是同一文档的候选版本时才配对。按[注册表](workflow-registry.yaml)的 `candidate_comparison_entrypoint` 比较两份文件共有的代表页；只有选定的版本进入待转换清单。
-2. **再分流待转换来源。** 对其中的 PDF 路径去重并单独计数，即使清单还含其他类型。两份及以上 PDF 走正式 `pdf-collection`；一份 PDF 走单来源入口。非 PDF 各走对应的单来源入口。
+2. **再分流待转换来源。** 对 PDF 路径去重。**转换电子书格式**默认把 PDF 送入整本 MinerU 队列，EPUB 走[原生 EPUB](skills/native-epub-to-markdown/SKILL.md)。**文档转 Markdown** 仍按原规则，两份及以上 PDF 走正式逐页 `pdf-collection`，一份 PDF 走原单来源入口。其他格式各走对应入口。
+
+### 电子书 PDF：启动整本 MinerU 队列
+
+一份或多份 PDF 均用 `pdf-collection --route mineru --pages all`。清单为 UTF-8，每行一个绝对 PDF 路径。单份可将 `--source-list` 换成 `--source "/absolute/path/book.pdf"`。
+
+```bash
+python3 adapters/pdf_background_task.py start \
+  --task-type pdf-collection --route mineru \
+  --source-list "/absolute/path/pdfs.txt" --pages all
+```
+
+省略 `--output-root` 时，按规范化来源选择和页码确定项目内的 `runs/ebook-<digest>/`，也可显式指定输出根。标准批次根为 `<output_root>/conversions/mineru`。命令行默认每队列一本，可在启动时用 `--mineru-book-jobs <1..4>` 设置整本并发。网页按本机容量推荐并发数。并发转换共用一个队列的本机锁，原 ID 续跑继承设置。
+
+运行前核验本机 MinerU 4.3.0。可用 `--mineru-kit` 或 `WORKFLOW_MINERU_KIT` 指定。当前使用 Flash + Auto 离线解析，缺模型时报告失败。已登记任务沿用原 ID 和路线。旧路线可显式选用，MinerU 缺依赖、失败或耗时较长时不自动改线。[后台任务说明](references/pdf-background-task.zh.md#启动电子书-pdf-整本队列)
 
 ### 按需读取上下文
 
@@ -34,7 +50,7 @@
 
 ### 单来源：选择执行入口
 
-预计超过 30 秒时走[后台入口](#管理长任务)。
+本节用于通用文档请求和显式旧路线。预计超过 30 秒时走[后台入口](#管理长任务)。
 
 **单 PDF**：默认逐页混合。整本视觉仅在明确批准后加 `--visual-only`；同步续跑复用原包的准确 `--run-root`，并加 `--resume`。
 
@@ -61,7 +77,7 @@ python3 adapters/workflow_a_source_runner.py \
 
 ### 多 PDF：启动正式队列
 
-来源清单用 UTF-8，每行一个绝对 PDF 路径，去重后至少包含两个路径。默认显式选逐页 `hybrid`；只有通过[检测入口](adapters/pdf_route_detection.py)、按[路线检测契约](contracts/pdf-route-detection.yaml)预检获准后才选 `native-only`。队列不支持整本视觉，不得用临时转换循环、后台脚本、单 PDF 分页的 `native-pdf-batch` 或尚未开放的通用批处理替代。
+通用文档的逐页队列使用 UTF-8 来源清单，每行一个绝对 PDF 路径，去重后至少两个路径。默认显式选逐页 `hybrid`；只有通过[检测入口](adapters/pdf_route_detection.py)、按[路线检测契约](contracts/pdf-route-detection.yaml)预检获准后才选 `native-only`。队列不支持整本视觉，不得用临时转换循环、后台脚本、单 PDF 分页的 `native-pdf-batch` 或尚未开放的通用批处理替代。
 
 ```bash
 python3 adapters/pdf_background_task.py start \
@@ -86,7 +102,7 @@ python3 adapters/pdf_background_task.py start \
 
 ## 管理长任务
 
-预计超过 30 秒的转换，默认用 `adapters/pdf_background_task.py start` 在后台运行。按已批准的路线显式传 `--task-type`：单 PDF 默认 `hybrid-pdf`，DOCX 用 `workflow-a`。管理器不得静默改线。发送一次启动摘要后结束交互。参数与示例见[后台任务说明](references/pdf-background-task.zh.md#启动单来源长任务)。
+预计超过 30 秒的转换，默认用 `adapters/pdf_background_task.py start` 在后台运行。电子书 PDF 用 `pdf-collection --route mineru`，通用单 PDF 默认用 `hybrid-pdf`，DOCX 用 `workflow-a`。管理器不得静默改线。发送一次启动摘要后结束交互。参数与示例见[后台任务说明](references/pdf-background-task.zh.md#启动单来源长任务)。
 
 优先使用启动结果返回的命令。手工执行时，把下列命令中的 `RUN_ID` 换成实际任务 ID。
 
@@ -102,13 +118,15 @@ python3 adapters/pdf_background_task.py start \
 
 PDF 队列状态先看当前批次的 `batch_summary`（文件计数）、`strict_accepted_count`（严格验收来源数）和 `halt_reason`（停队原因）。续跑刚启动且还没有本次快照时，不沿用上次计数或停队原因。
 
-实际并发看托管快照的 `concurrency`：报告模式、书和页的上限、实际活动数，并列出活动和等待的来源。`batch_summary.running` 可能包含仅已调度的来源；已调度或等待资源都不算实际转换。`startup_revalidation` 报告本轮复验进度，`source_activity` 按书列出当前页阶段、等待及最近落盘的页；两类进度都不能代替验收。兼容字段 `active_source` 只取一个活动来源；缺少新增字段的旧快照仍按旧版规则解读。
+逐页队列的实际并发看托管快照的 `concurrency`：报告模式、书和页的上限、实际活动数，并列出活动和等待的来源。`batch_summary.running` 可能包含仅已调度的来源；已调度或等待资源都不算实际转换。`startup_revalidation` 报告本轮复验进度，`source_activity` 按书列出当前页阶段、等待及最近落盘的页；两类进度都不能代替验收。兼容字段 `active_source` 只取一个活动来源；缺少新增字段的旧快照仍按旧版规则解读。
 
 需要诊断耗时或估计剩余扫描时间时，显式执行 `status RUN_ID --timing`；可加 `--source "/absolute/path/book.pdf" --page 24` 查单页，或对单书加 `--history` 按尝试查看续跑。查询只读已登记计时记录；旧 worker 缺少的阶段保持未知。只有当前扫描窗口工作量已确定、近期进度可比时才报条件 ETA。工时和吞吐不构成验收证据，也不能用于放宽资源预算。
 
 完整规则见[长任务交互契约](contracts/long-task-interaction.yaml)，计时字段见[后台任务说明](references/pdf-background-task.zh.md#按需查询计时)。
 
 ## 续跑与集合交付
+
+全新标准 MinerU 队列首次写入批次清单时自动创建 `_current` 目录登记。已有集合继续使用原登记。
 
 1. **查入口。** 同一集合只用一个 `<output_root>/conversions/_current/`。先读其中的 `CURRENT_PATHS.md` 和目录登记表，再读总账 `<output_root>/conversions/_consolidated/source-consolidation.json`。工程包仍留在各路线目录。
 2. **确认整个集合停写。** 对已登记的托管路线逐个查 `status`，并核对集合锁。发现活动写入者、锁仍被持有或归属无法核验时，先停止后续操作。若需整理，只更新 `_current` 指针和登记表；不移动包或批次根，不刷新总账。
@@ -135,7 +153,7 @@ python3 adapters/export_pdf_markdown_collection.py \
 
 ### 批次路径与任务身份
 
-新队列只用 `conversions/hybrid/` 或预检批准的 `conversions/native-only/`。已有 `vision-only/` 可作为登记证据，不能作为新队列路线。新包直接放在 `conversions/<route>/<package>/`；来源相对路径只记录在元数据中。
+新队列用 `conversions/mineru/`、`conversions/hybrid/` 或预检批准的 `conversions/native-only/`。已有 `vision-only/` 可作为登记证据，不能作为新队列路线。新包直接放在 `conversions/<route>/<package>/`；来源相对路径只记录在元数据中。
 
 续跑按原登记路径，不另建带时间戳的批次根；历史兼容别名仅供证据解析。`--run-root` 只接收准确的既有官方批次根。队列按批次根生成 ID，不接受手工 `--run-id`。目录结构见[集合目录约束](references/lan-pdf-markdown-batch.zh.md#集合续接的固定目录约束)；续跑条件以本节和生产运行契约为准。
 
@@ -155,11 +173,12 @@ python3 adapters/export_pdf_markdown_collection.py \
 ## 验收与交付
 
 - **执行前：** 报告来源路径、类型、SHA-256 及适用的页数和选页。DOCX 按整份文档处理，Word 元数据页数仅供参考。纯计划不读来源正文，也不计算 SHA-256；缺失信息如实标注。
-- **执行后：** 报告状态、已生成的包或成品绝对路径、实际处理量，以及独立验收结果和报告路径（如有）。交代 `index.md` 和引用资产如何使用；纯文本可以没有 `assets/`。
+- **执行后：** 报告状态、已生成的包或成品绝对路径、实际处理量，以及独立验收结果和报告路径（如有）。交代读者 Markdown 的路径和引用资产如何使用。纯文本可以没有 `assets/`。
 
 | 路线 | 处理量和验收证据 |
 | --- | --- |
-| PDF 正式路线 | 报告实际处理页数及该路线的独立验收报告，如混合 PDF 的 `reports/validation-result.json`。多 PDF 另核对来源级总账。 |
+| MinerU 整本 PDF | 逐书报告处理页数、包和独立验收报告。复核来源及 SHA-256、原始 ZIP、整本页覆盖和读者稿及引用资产，保留原始 ZIP 和报告。 |
+| PDF 逐页路线 | 报告实际处理页数及该路线的独立验收报告，如混合 PDF 的 `reports/validation-result.json`。多 PDF 另核对来源级总账。 |
 | DOCX 原生 | 报告转换文档数及 `reports/validation-result.json`。不支持 `--engineering-output`。仅含图像的文档保留原图并记为 `needs-review`。 |
 | 其他非 PDF 默认 `reader-only`（如 PPTX） | 保留 `index.md` 和实际引用的资产。报告可取得的处理量；独立验收为 `not-run`，无报告，结果保留为 `needs-review`。 |
 | 显式 `--engineering-output` | 适用路线按[工程包布局](contracts/workflow-a-output-layout.yaml)写完整证据，并核对 Workflow A 的 A7 独立验收。 |
@@ -171,6 +190,8 @@ python3 adapters/export_pdf_markdown_collection.py \
 | `failed` | 不能声明转换完成。 |
 
 执行器自报不能替代独立验收。单来源 runner 的 `--execute` 退出码：`0` 为通过，`1` 为需复核或未通过；`2` 按[注册表](workflow-registry.yaml)是输入或参数错误，实际也可能来自启动或执行异常。请查看 stderr 或返回的 `error` 确认原因。验收明细见[验收清单](workflows/document-to-markdown-assets/ACCEPTANCE.zh.md)。
+
+电子书读者稿缺少章、节或段落且对应文字可能在图片里时，按[图片文字恢复 Skill](skills/restore-ebook-image-text/SKILL.md)盘点并复核受影响的范围。恢复后核对文字、层级和图片引用，再从读者目录隔离已确认无引用的图片。记录并保留无法裁决的原图。
 
 ## 逐页修复
 

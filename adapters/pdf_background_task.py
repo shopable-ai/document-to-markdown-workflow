@@ -26,11 +26,15 @@ from pathlib import Path
 from typing import Any, Iterator
 
 try:
+    from mineru_pdf_runtime import MAX_BOOK_JOBS, resolve_mineru_kit
     from output_naming import resolve_package_target
     import pdf_resource_slots as resource_slots
+    import pdf_single_book_progress as single_progress
 except ImportError:  # pragma: no cover - package-style imports in tests/tools
+    from .mineru_pdf_runtime import MAX_BOOK_JOBS, resolve_mineru_kit
     from .output_naming import resolve_package_target
     from . import pdf_resource_slots as resource_slots
+    from . import pdf_single_book_progress as single_progress
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -45,6 +49,7 @@ COLLECTION_OBSERVATION_JSON_MAX_BYTES = 2 * 1024**2
 WORKFLOW_A_ADAPTER = ROOT / "adapters" / "workflow_a_source_runner.py"
 LOCAL_OCR_ADAPTER = ROOT / "adapters" / "apple_vision_pdf_to_markdown.py"
 DEFAULT_STATE_ROOT = Path.home() / ".codex" / "background-tasks"
+DEFAULT_OUTPUT_ROOT = ROOT / "runs"
 ALLOWED_STATUSES = {
     "queued",
     "running",
@@ -308,14 +313,16 @@ def _collection_package_path(batch_root: Path, raw_path: Any) -> Path | None:
 
 
 def _collection_concurrency_config(raw: Any) -> dict[str, Any] | None:
-    if not isinstance(raw, dict) or raw.get("mode") not in ("single-book-pages", "multi-book", "none"):
+    if not isinstance(raw, dict) or raw.get("mode") not in ("single-book-pages", "multi-book", "mineru-whole-book", "none"):
         return None
     fields = ("file_limit", "pages_per_file_limit", "local_page_limit")
     if any(type(raw.get(key)) is not int or raw[key] < 0 for key in fields):
         return None
     remaining = raw.get("remaining_at_start")
+    if raw["mode"] == "mineru-whole-book" and not 1 <= raw["file_limit"] <= MAX_BOOK_JOBS:
+        return None
     provisional = ("remaining_at_start" in raw and remaining is None
-                   and raw["mode"] == "multi-book" and raw["file_limit"] == 4)
+                   and (raw["mode"] == "mineru-whole-book" or (raw["mode"], raw["file_limit"]) == ("multi-book", 4)))
     if not provisional and (type(remaining) is not int or remaining < 0):
         return None
     return {"mode": raw["mode"], **{key: raw[key] for key in fields}, "remaining_at_start": remaining}
@@ -341,7 +348,10 @@ def _managed_collection_activity(
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     # Only this progress generation can authorize reads for its scheduled invocations.
     scheduled = progress.get("scheduled_sources")
-    if progress.get("status") != "running" or not isinstance(scheduled, list) or not scheduled:
+    observing = progress.get("status") == "running" or (
+        state.get("route") == "mineru" and progress.get("status") in {"paused", "failed"}
+    )
+    if not observing or not isinstance(scheduled, list) or not scheduled:
         return {}, []
     batch_root = Path(state["run_root"])
     manifest = _collection_observation_json(batch_root / "manifest.json")
@@ -351,9 +361,10 @@ def _managed_collection_activity(
             or not isinstance(registrations, dict)):
         return {}, []
     try:
-        live_pids = {member["pid"] for member in _process_group_members(int(state.get("process_group_id") or 0))}
+        members = _process_group_members(int(state.get("process_group_id") or 0))
     except RuntimeError:
-        live_pids = set()
+        members = []
+    live_pids = {member["pid"] for member in members}
 
     started, waiting, local_pages, seen = set(), set(), set(), set()
     sources = []
@@ -379,6 +390,12 @@ def _managed_collection_activity(
             continue
         seen.add(source)
         active_work, waiting_work = [], []
+        if state.get("route") == "mineru" and live_pids:
+            live = _collection_process_phase(int(state["process_group_id"]), source, package, members=members)
+            if live and live[0] == "mineru-conversion":
+                started.add(source)
+                active_work.append({"phase": live[0], "page": None, "resource": resource_slots.LOCAL_PDF_SLOT,
+                                    "age_seconds": None})
         records = resource_slots.read_managed_activity(package, attempt, live_pids) if live_pids else ()
         for record in records:
             if record.get("pid") not in live_pids or record.get("attempt") != attempt:
@@ -469,12 +486,15 @@ def _process_option(command: str, option: str) -> str | None:
 
 def _collection_process_phase(
     pgid: int, source: str, package: Path, *, waiting_pid: int | None = None,
+    members: list[dict[str, Any]] | None = None,
 ) -> tuple[str, int | None] | None:
-    try:
-        members = _process_group_members(pgid)
-    except RuntimeError:
-        return None
+    if members is None:
+        try:
+            members = _process_group_members(pgid)
+        except RuntimeError:
+            return None
     for script, option, subcommand, phase, source_required in (
+        ("convert_mineru_pdf.py", "--run-root", None, "mineru-conversion", True),
         ("lan_pdf_vision_to_markdown.py", "--run-root", "validate", "independent-acceptance", True),
         ("apple_vision_pdf_to_markdown.py", "--run-root", None, "apple-vision-ocr", True),
         ("lan_pdf_vision_to_markdown.py", "--run-root", "convert", "page-visual-conversion", True),
@@ -495,7 +515,7 @@ def _collection_process_phase(
                 continue
             if source_required and _process_option(command, "--source") != source:
                 continue
-            page = _process_option(command, "--pages") if source_required else None
+            page = _process_option(command, "--pages") if source_required and phase != "mineru-conversion" else None
             return phase, int(page) if page and re.fullmatch(r"[1-9][0-9]{0,8}", page) else None
     if waiting_pid is not None:
         graph = "(?:" + "|".join(re.escape(value) for value in (str(GRAPH_ADAPTER), shlex.quote(str(GRAPH_ADAPTER)))) + ")"
@@ -762,16 +782,23 @@ def _public_snapshot(
         "failed_pages": state.get("failed_pages", 0),
         "machine_resource_policy": state.get("machine_resource_policy"),
     }
-    for key in ("completed_at", "cancelled_at", "returncode", "error", "next_action",
+    for key in ("completed_at", "cancelled_at", "resumed_at", "returncode", "error", "next_action",
                 "package_path", "validation_result_path", "validator_status", "converted_documents",
                 "word_metadata_pages"):
         if state.get(key) is not None:
             snapshot[key] = state[key]
+    if state["task_type"] == "hybrid-pdf":
+        path = Path(state["task_root"]) / single_progress.FILE
+        raw = _collection_observation_json(path, limit=64 * 1024)
+        snapshot["hybrid_progress"] = single_progress.observe(state, raw, active=active, now=time.time())
+        if active or raw:
+            for key in ("completed_pages", "failed_pages"):
+                snapshot[key] = snapshot["hybrid_progress"][key]
     if state["task_type"] == COLLECTION_TASK:
         snapshot.update(
             route=state["route"],
             expected_sources=state["expected_sources"],
-            local_ocr_jobs=state.get("local_ocr_jobs", 1),
+            **({"local_ocr_jobs": state.get("local_ocr_jobs", 1)} if state["route"] != "mineru" else {}),
             strict_accepted_count=state.get("strict_accepted_count", 0),
             active_source=state.get("active_source") if active else None,
             batch_summary=state.get("batch_summary"),
@@ -945,7 +972,7 @@ def start_task(
         "machine_resource_policy": state["machine_resource_policy"],
         **_control_commands(state_root, run_id, include_resume=collection_sources is not None),
         **({"route": collection_route, "expected_sources": len(collection_sources),
-            "local_ocr_jobs": state.get("local_ocr_jobs", 1)}
+            **({"local_ocr_jobs": state.get("local_ocr_jobs", 1)} if collection_route != "mineru" else {})}
            if collection_sources is not None else {}),
     }
 
@@ -1000,10 +1027,19 @@ def worker_main(
             raise ValueError("stored background command is invalid")
         if collection_lock_fd is not None:
             command = [*command, "--collection-lock-fd", str(collection_lock_fd)]
+            resume_count = state.get("resume_count")
+            if (state["task_type"] == COLLECTION_TASK and state.get("route") == "mineru"
+                    and type(resume_count) is int and resume_count > 0):
+                command.append("--managed-mineru-resume")
+        env = None
+        if state["task_type"] == "hybrid-pdf":
+            config = {**single_progress.identity(state), "task_root": str(task_root)}
+            env = {**os.environ, single_progress.ENV: json.dumps(config)}
         try:
             completed = subprocess.run(
                 command, cwd=ROOT, check=False,
                 pass_fds=(collection_lock_fd,) if collection_lock_fd is not None else (),
+                env=env,
             )
         finally:
             if collection_lock_fd is not None:
@@ -1397,7 +1433,9 @@ def resume_task(
             )
             if collection_lock_fd is None:
                 raise ValueError(f"a PDF queue still owns {run_root.parent}; do not start another worker")
-            sources = _collection_sources(Path(state["source_list_snapshot"]))
+            sources = _collection_sources(
+                Path(state["source_list_snapshot"]), minimum=1 if state["route"] == "mineru" else 2,
+            )
             registered = _matching_collection_manifest(run_root, sources, state["route"], state["pages"])
             if not registered and (
                 disk_floor_bytes is not None
@@ -1450,7 +1488,8 @@ def resume_task(
         "resumed": True,
         **({
             **_control_commands(state_root, run_id),
-            "local_ocr_jobs": state.get("local_ocr_jobs", 1),
+            "route": state["route"],
+            **({"local_ocr_jobs": state.get("local_ocr_jobs", 1)} if state["route"] != "mineru" else {}),
             "machine_resource_policy": state["machine_resource_policy"],
         } if collection else {}),
         **({"disk_floor_bytes": state["disk_floor_bytes"]} if "disk_floor_bytes" in state else {}),
@@ -1462,7 +1501,7 @@ def _default_run_root(output_root: Path, source: Path) -> Path:
     return resolve_package_target(output_root, source, include_timestamp=True)[1]
 
 
-def _collection_sources(source_list: Path) -> list[Path]:
+def _collection_sources(source_list: Path, *, minimum: int = 2) -> list[Path]:
     sources: dict[Path, None] = {}
     for number, raw in enumerate(source_list.read_text(encoding="utf-8-sig").splitlines(), 1):
         line = raw.strip()
@@ -1475,8 +1514,9 @@ def _collection_sources(source_list: Path) -> list[Path]:
         if path.suffix.lower() != ".pdf" or not path.is_file():
             raise ValueError(f"source list line {number} is not a PDF file: {path}")
         sources[path] = None
-    if len(sources) < 2:
-        raise ValueError("pdf-collection requires at least two distinct PDF paths")
+    if len(sources) < minimum:
+        raise ValueError("pdf-collection requires at least one PDF path" if minimum == 1
+                         else "pdf-collection requires at least two distinct PDF paths")
     return list(sources)
 
 
@@ -1532,8 +1572,15 @@ def _reserve_collection_lock(
 
 
 def _start_collection(args: argparse.Namespace) -> dict[str, Any]:
-    if args.source_list is None or args.route is None:
+    mineru = args.route == "mineru"
+    if args.route is None or (args.source_list is None and not mineru):
         raise ValueError("pdf-collection requires --source-list and an explicit --route")
+    if not mineru and args.mineru_kit is not None:
+        raise ValueError("--mineru-kit is only valid for the mineru collection route")
+    if not mineru and args.mineru_tier is not None:
+        raise ValueError("--mineru-tier is only valid for the mineru collection route")
+    if not mineru and args.mineru_book_jobs is not None:
+        raise ValueError("--mineru-book-jobs is only valid for the mineru collection route")
     if args.local_ocr_jobs is not None and args.route != "hybrid":
         raise ValueError("--local-ocr-jobs is only valid for hybrid pdf-collection tasks")
     if args.run_id is not None:
@@ -1545,9 +1592,21 @@ def _start_collection(args: argparse.Namespace) -> dict[str, Any]:
     min_free_bytes = args.min_free_bytes if args.min_free_bytes is not None else COLLECTION_MIN_FREE_BYTES
     if min_free_bytes < 0:
         raise ValueError("--min-free-bytes must be non-negative")
-    source_list = args.source_list.expanduser().resolve()
-    sources = _collection_sources(source_list)
-    output_root = args.output_root.expanduser().resolve()
+    source_list = args.source_list.expanduser().resolve() if args.source_list is not None else None
+    minimum = 1 if mineru else 2
+    if source_list is not None:
+        sources = _collection_sources(source_list, minimum=minimum)
+    else:
+        source = args.source.expanduser().resolve(strict=True)
+        if source.suffix.lower() != ".pdf" or not source.is_file():
+            raise ValueError(f"source is not a PDF file: {source}")
+        sources = [source]
+    output_root = args.output_root
+    # argparse reuses its Path default only when the flag was omitted.
+    if mineru and output_root is DEFAULT_OUTPUT_ROOT and args.run_root is None:
+        identity = b"\0".join([os.fsencode(args.pages), *sorted(os.fsencode(path) for path in sources)])
+        output_root = ROOT / "runs" / ("ebook-" + hashlib.sha256(identity).hexdigest()[:16])
+    output_root = output_root.expanduser().resolve()
     run_root = (args.run_root or (output_root / "conversions" / args.route)).expanduser().resolve()
     if args.run_root is not None and not run_root.is_relative_to(output_root):
         output_root = run_root.parent
@@ -1562,7 +1621,7 @@ def _start_collection(args: argparse.Namespace) -> dict[str, Any]:
                 or existing.get("run_root") != str(run_root)
                 or existing.get("route") != args.route
                 or existing.get("pages") != args.pages
-                or set(_collection_sources(Path(existing["source_list_snapshot"]))) != set(sources)
+                or set(_collection_sources(Path(existing["source_list_snapshot"]), minimum=minimum)) != set(sources)
             ):
                 raise ValueError(f"batch root is already registered for another selection: {run_root}")
             snapshot = status_task(state_root, run_id)
@@ -1606,8 +1665,14 @@ def _start_collection(args: argparse.Namespace) -> dict[str, Any]:
             command.extend(["--source-list", str(task_root / "source-list.txt")])
         if args.local_ocr_jobs is not None:
             command.extend(["--local-ocr-jobs", str(args.local_ocr_jobs)])
+        if mineru:
+            if args.mineru_book_jobs is not None:
+                command.extend(["--mineru-book-jobs", str(args.mineru_book_jobs)])
+            if args.mineru_tier is not None:
+                command.extend(["--mineru-tier", args.mineru_tier])
+            command.extend(["--mineru-kit", resolve_mineru_kit(args.mineru_kit)])
         return start_task(
-            source=source_list,
+            source=source_list or sources[0],
             output_root=output_root,
             run_root=run_root,
             state_root=state_root,
@@ -1748,12 +1813,17 @@ def build_parser() -> argparse.ArgumentParser:
     start.add_argument(
         "--output-root",
         type=Path,
-        default=ROOT / "runs",
-        help="parent directory for conversion packages (default: project runs/)",
+        default=DEFAULT_OUTPUT_ROOT,
+        help="parent directory for conversion packages (default: project runs/, per selection for MinerU)",
     )
     start.add_argument("--run-root", type=Path)
     start.add_argument("--pages", default="all")
-    start.add_argument("--route", choices=("hybrid", "native-only"), help="required for pdf-collection")
+    start.add_argument("--route", choices=("mineru", "hybrid", "native-only"), help="required for pdf-collection")
+    start.add_argument("--mineru-kit", help="override the local MinerU 4.3.0 CLI for the mineru collection route")
+    start.add_argument("--mineru-tier", choices=("flash", "basic"),
+                       help="mineru pdf-collection only: offline parsing tier (default: flash)")
+    start.add_argument("--mineru-book-jobs", type=int, choices=range(1, MAX_BOOK_JOBS + 1),
+                       help="mineru pdf-collection only: concurrent whole books in this batch (default: 1)")
     start.add_argument("--min-free-bytes", type=int, help="pdf-collection: headroom checked before each book (default 2 GiB)")
     start.add_argument(
         "--task-type",
@@ -1829,9 +1899,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.action == "start" and args.task_type == COLLECTION_TASK:
             payload = _start_collection(args)
         elif args.action == "start":
+            if args.mineru_tier is not None:
+                raise ValueError("--mineru-tier is only valid for the mineru collection route")
+            if args.mineru_book_jobs is not None:
+                raise ValueError("--mineru-book-jobs is only valid for the mineru collection route")
             if args.local_ocr_jobs is not None:
                 raise ValueError("--local-ocr-jobs is only valid for hybrid pdf-collection tasks")
-            if args.source is None or args.route is not None or args.min_free_bytes is not None:
+            if (args.source is None or args.route is not None or args.min_free_bytes is not None
+                    or args.mineru_kit is not None):
                 raise ValueError("single-source tasks require --source; list, route and headroom flags are collection-only")
             source = args.source.expanduser().resolve()
             run_id = _validate_run_id(args.run_id or _new_run_id(source))

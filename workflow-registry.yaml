@@ -1,12 +1,12 @@
 registry: workflow-registry
 id: workflow-registry
-version: 0.1.0
+version: 0.2.0
 human_reference: contracts/CONTRACTS.md#yaml-workflow-registry
 lifecycle_status: active
 description: 规格包根目录的 Workflow 入口索引；详细阶段仍以各 Workflow 目录中的 workflow.yaml 为准。
 schema:
   required_entry_fields: [id, title, path, readme, acceptance, independent]
-  optional_entry_fields: [aliases, trigger_keywords, daily_trigger, execution_entrypoint, pdf_execution_entrypoint, pdf_visual_only_entrypoint, pdf_collection_entrypoint, pdf_collection_scope, plan_entrypoint, default_pages, production_runtime_contract, background_task_entrypoint, background_task_contract, execution_observability, page_vision_pdf_entrypoint, page_vision_resume_entrypoint, recognition_benchmark_entrypoint, recognition_benchmark_contract, recognition_quality_entrypoint, recognition_quality_contract, ocr_structure_entrypoint, ocr_structure_contract, advertising_policy_contract, page_noise_cleanup_scan_entrypoint, page_noise_cleanup_apply_entrypoint, page_noise_cleanup_contract, page_noise_cleanup_default_profile, reader_collection_entrypoint, reader_collection_contract, reader_collection_scope, knowledge_base_page_pruning_preview_entrypoint, knowledge_base_page_pruning_apply_entrypoint, knowledge_base_page_pruning_contract, knowledge_base_page_pruning_scope]
+  optional_entry_fields: [aliases, trigger_keywords, daily_trigger, ebook_conversion, execution_entrypoint, pdf_execution_entrypoint, pdf_visual_only_entrypoint, pdf_collection_entrypoint, pdf_collection_scope, plan_entrypoint, default_pages, production_runtime_contract, background_task_entrypoint, background_task_contract, execution_observability, page_vision_pdf_entrypoint, page_vision_resume_entrypoint, recognition_benchmark_entrypoint, recognition_benchmark_contract, recognition_quality_entrypoint, recognition_quality_contract, ocr_structure_entrypoint, ocr_structure_contract, advertising_policy_contract, page_noise_cleanup_scan_entrypoint, page_noise_cleanup_apply_entrypoint, page_noise_cleanup_contract, page_noise_cleanup_default_profile, reader_collection_entrypoint, reader_collection_contract, reader_collection_scope, knowledge_base_page_pruning_preview_entrypoint, knowledge_base_page_pruning_apply_entrypoint, knowledge_base_page_pruning_contract, knowledge_base_page_pruning_scope]
   path_must_exist: true
   exactly_one_root_entry_per_workflow: true
 workflows:
@@ -70,6 +70,12 @@ workflows:
     batch_contract: contracts/workflow-a-batch.yaml
     trigger_keywords: [文档转 Markdown]
     daily_trigger: 文档转 Markdown
+    ebook_conversion:
+      trigger: 转换电子书格式
+      pdf_default_route: mineru
+      pdf_collection_entrypoint: python3 adapters/pdf_background_task.py start --task-type pdf-collection --route mineru --source-list <list> [--output-root <root>] --pages all
+      single_pdf_entrypoint: python3 adapters/pdf_background_task.py start --task-type pdf-collection --route mineru --source <pdf> [--output-root <root>] --pages all
+      epub_skill: native-epub-to-markdown
     execution_observability:
       before_run: [workflow_id, workflow_version, source_path, media_type, sha256, total_pages, selected_pages, preflight_status, preflight_report]
       progress: [runner_plan, execution_preflight, capability_probe, workflow_spec_validation, smoke_gate, candidate_comparison, source_inventory, native_extraction, source_rendering, asset_registration, text_structure_or_relation_review_or_fallback, page_markdown_noise_cleanup, language_quality_repair, markdown_assembly, semantic_visual_quality_audit, batch_checkpoint, independent_validation]

@@ -131,6 +131,72 @@ def test_pdf_production_route_defaults_to_page_hybrid_not_full_visual():
     assert contract["execution"]["long_tasks"]["pdf_default_task_type"] == "hybrid-pdf"
 
 
+def test_ebook_trigger_routes_pdfs_to_mineru_and_epub_to_native():
+    production = _load(CONTRACT_PATH)
+    workflow_path = ROOT / "workflows/document-to-markdown-assets/workflow.yaml"
+    workflow = _load(workflow_path)
+    entry = _workflow_a_entry()
+    ebook_entry = entry["ebook_conversion"]
+    ebook = production["execution"]["ebook_conversion"]
+    pdf = ebook["pdf"]
+    lifecycle = _load(LONG_TASK_CONTRACT_PATH)
+    mineru_lifecycle = lifecycle["mineru_pdf_collection"]
+    ebook_commands = workflow["entrypoint"]["ebook_conversion"]
+
+    assert ebook_entry["trigger"] == ebook["trigger"] == "转换电子书格式"
+    assert entry["trigger_keywords"] == ["文档转 Markdown"]
+    legacy_collection = production["execution"]["pdf_collection"]
+    assert entry["pdf_collection_entrypoint"] == legacy_collection["entrypoint"]
+    assert legacy_collection["routes"] == ["hybrid", "native-only"]
+    assert ebook_entry["pdf_default_route"] == pdf["default_route"] == "mineru"
+    assert ebook_entry["pdf_collection_entrypoint"] == pdf["entrypoint"]
+    assert ebook_entry["single_pdf_entrypoint"] == pdf["single_source_entrypoint"]
+    assert ebook_commands["pdf_collection"] == pdf["entrypoint"]
+    assert ebook_commands["single_pdf"] == pdf["single_source_entrypoint"]
+    for start, command, source_flag in (
+        ("start", ebook_commands["pdf_collection"], "--source-list"),
+        ("single_source_start", ebook_commands["single_pdf"], "--source"),
+    ):
+        assert command == f"{lifecycle['commands']['entrypoint']} {mineru_lifecycle[start]}"
+        assert "--task-type pdf-collection --route mineru" in command
+        assert source_flag in command.split()
+        assert "[--output-root <root>]" in command
+        assert command.endswith("--pages all")
+
+    assert ebook["epub"]["default_mode"] == "native-epub"
+    assert ebook_entry["epub_skill"] == ebook["epub"]["skill"] == "native-epub-to-markdown"
+    assert (workflow_path.parent / ebook_commands["epub_skill"]).is_file()
+
+
+def test_mineru_contract_limits_local_work_and_requires_independent_acceptance():
+    mineru = _load(CONTRACT_PATH)["execution"]["ebook_conversion"]["pdf"]
+    lifecycle = _load(LONG_TASK_CONTRACT_PATH)["mineru_pdf_collection"]
+    runtime = mineru["runtime"]
+
+    assert runtime["version"] == "4.3.0"
+    assert runtime["executable_resolution"] == [
+        "--mineru-kit",
+        "WORKFLOW_MINERU_KIT",
+        "PATH",
+        "unique-workspace-environment",
+    ]
+    assert runtime["parse_profile"] == {"tier": "flash", "ocr_mode": "auto", "offline": True}
+    assert mineru["default_output_root"] == lifecycle["default_output_root"] == "runs/ebook-<digest>"
+    assert mineru["output_root_digest_inputs"] == lifecycle["output_root_digest_inputs"] == [
+        "normalized-source-selection",
+        "pages",
+    ]
+    batch_root = "<output-root>/conversions/mineru"
+    assert mineru["batch_root"] == lifecycle["new_run_root"] == batch_root
+    assert mineru["scheduling"] == lifecycle["concurrency"]
+    assert mineru["scheduling"]["active_books_per_queue"] == 1
+    assert mineru["scheduling"]["book_jobs_override"] == "--mineru-book-jobs <1..4>"
+    assert mineru["scheduling"]["machine_local_lock"] == "shared-across-managed-mineru-queues"
+    assert mineru["acceptance"]["passed_requires"] == "independent-validator-passed"
+    assert set(mineru["acceptance"]["retained_evidence"]) == {"raw-zip", "reports"}
+    assert lifecycle["fallback_to_legacy_pdf"] == "forbidden-without-explicit-route-selection"
+
+
 def test_long_task_contract_separates_the_four_consumption_categories():
     contract = _load(LONG_TASK_CONTRACT_PATH)
 

@@ -1,0 +1,4 @@
+interface:
+  display_name: "恢复电子书图片里的章节和正文"
+  short_description: "批量定位读者 Markdown 中的章节图和文字图，复核后回填并清理无引用图片"
+  default_prompt: "使用 $restore-ebook-image-text 扫描这份电子书 Markdown 及其引用图片，并预览图片里的章节或正文修复。"

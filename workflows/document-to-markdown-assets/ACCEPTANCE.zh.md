@@ -2,7 +2,7 @@
 
 ## 默认 reader-only 必须通过
 
-除下述 DOCX 原生全文例外，默认 `output_root/<package-name>/` 必须包含 `index.md`；只有存在 Markdown 无法替代的语义视觉时才包含被引用的 `assets/` 图片。纯文本结果可不创建 `assets/`，不得把 JSON、manifest、evidence、reports 或 page-units 当作默认交付。
+通用来源执行器的默认 reader-only 包 `output_root/<package-name>/` 必须包含 `index.md`；只有存在 Markdown 无法替代的语义视觉时才包含被引用的 `assets/` 图片。纯文本结果可不创建 `assets/`，不得把 JSON、manifest、evidence、reports 或 page-units 当作默认交付。DOCX 原生全文与 MinerU 整本 PDF 适用下列各自的清单。
 
 - [ ] `index.md` 非空，包含可读的关键点 Markdown。
 - [ ] `index.md` 的每个图片链接都存在且指向当前包内的截图。
@@ -23,7 +23,18 @@
 - [ ] `reports/validation-result.json` 由独立验收器重读来源和成品生成；核对原生正文、表格数量及正文图片出现顺序、字节和本地链接。
 - [ ] 图片型正文保留已核对的原图，不冒充 OCR；未核验对象或内容差异明确标为 `needs-review`。后台状态展示实际包路径及验收结论。
 
+## 电子书 PDF 的 MinerU 整本验收
+
+- [ ] `转换电子书格式` 默认把一份或多份 PDF 交给 `pdf-collection --route mineru --pages all`。去重后一来源一包、每包一个写入者，使用标准批次根 `<output_root>/conversions/mineru`。EPUB 使用原生 EPUB 入口。
+- [ ] 省略 `--output-root` 时，等价的规范化来源选择和页码得出同一 `runs/ebook-<digest>/`，不同来源选择得到各自的输出根。显式指定时使用所给路径。
+- [ ] 分派前核验本机 MinerU 4.3.0。队列每次最多转换一本；验证同机资源上限时，核对不同托管 MinerU 队列的实际开始和结束记录，确认等待本机锁时没有开始转换。
+- [ ] 独立验收重读登记来源及 SHA-256、原始 ZIP 及其完整性、原 PDF 页数与 ZIP 的整本页覆盖、读者 Markdown 及其包内引用资产。保留原始 ZIP 和验收报告。转换退出成功、等待结束或队列完成均不足以证明单书通过。
+- [ ] MinerU 省略页记录的 `blocks` 字段或输出空数组时，验收器仍核对物理页序，并检查原页是否有可提取文字或可见痕迹。确认空白的页可以通过。有内容却缺少内容块的页记为待复核，并在报告中列出物理页码。
+- [ ] 默认使用 Flash + Auto 离线解析。预览页遇到疑似缺页后发起单本重转时，使用 Basic + Auto 离线解析，并独立验收新包。需要的本机模型缺失时显示失败，扫描识别质量需要单独实测。缺依赖、失败或性能问题不触发自动改线。显式旧路线仍可运行，旧注册任务用原 ID 和路线续跑。
+
 ## 多 PDF 队列验收
+
+本节适用于逐页 `hybrid` 和预检批准的 `native-only` 队列。
 
 - [ ] 两份及以上 PDF（包括混合输入中的 PDF 子集）通过 `pdf-collection` 正式队列处理，一来源一工程包，每包一个写入者。其他文件仍走各自单来源入口，不自动配对；旧通用批处理和单本分页任务不是替代入口。底层直接批次仍按书串行。
 - [ ] 队列使用 `--pages all` 和显式路线：`hybrid` 沿用逐页决策，`native-only` 有预检批准；不支持整本视觉集合，不改变每个来源的页面和验收门。

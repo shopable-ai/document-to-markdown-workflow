@@ -4,11 +4,13 @@ from concurrent.futures import ThreadPoolExecutor
 import csv
 import fcntl
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 from threading import Event
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -1083,6 +1085,213 @@ def test_resume_checks_prior_residuals_before_any_book(tmp_path: Path, monkeypat
     row = _read_json(root / "results.json")["items"][blocked_index]
     assert row["execution"] == "skipped-existing" and not row.get("queue_halted")
     assert row["residual_cleared_at"] and row["residual_processes"] == [worker]
+
+
+def _registered_mineru_batch(tmp_path, *, books=1):
+    sources = [_write_pdf(tmp_path / f"book-{i}.pdf") for i in range(books)]
+    entries = batch.entries_from_paths(sources, source_root=tmp_path, route="mineru")
+    root = tmp_path / "conversion" / "mineru"
+    config = {**BATCH_CONFIG, "min_free_bytes": 1 << 80}
+    code, _ = batch.run_batch(entries, batch_root=root, origin={}, config=config, executor=pytest.fail)
+    assert code == batch.PAUSED_EXIT_CODE
+    manifest = _read_json(root / "manifest.json")
+    rows = []
+    for index, source in enumerate(sources, 1):
+        binding = manifest["run_roots"][str(source)]
+        rows.append({"source_path": str(source), "run_root": binding["path"],
+                     "source_sha256": binding["source_sha256"], "route": "mineru",
+                     "status": "failed", "attempt": f"{index:032x}"})
+    batch._write_json_atomic(root / "results.json", {"batch_id": manifest["batch_id"], "items": rows})
+    return entries, root, config, rows
+
+
+def _mineru_stage(root, attempt, suffix):
+    path = root / f".mineru-conversion-{attempt}-{suffix}"
+    path.mkdir(parents=True)
+    (path / "fragment").write_bytes(b"staged output")
+    return path
+
+
+def test_mineru_queue_refills_a_freed_book_slot(tmp_path):
+    sources = [_write_pdf(tmp_path / f"parallel-{i}.pdf", str(i).encode()) for i in range(5)]
+    entries = batch.entries_from_paths(sources, source_root=tmp_path, route="mineru")
+    root = tmp_path / "conversions" / "mineru"
+    root.parent.mkdir()
+    started = [Event() for _ in sources]
+    released = [Event() for _ in sources]
+
+    def convert(entry, **_):
+        index = sources.index(entry.source)
+        started[index].set()
+        assert released[index].wait(10)
+        return {"status": "failed", "error": "fixture end"}
+
+    with (root.parent / ".pdf-collection-queue.lock").open("a+") as lock, ThreadPoolExecutor(1) as supervisor:
+        future = supervisor.submit(batch.run_batch, entries, batch_root=root, origin={},
+                                   config={**BATCH_CONFIG, "mineru_book_jobs": 4}, executor=convert,
+                                   inherited_fd=lock.fileno())
+        try:
+            assert all(event.wait(5) for event in started[:4])
+            assert not started[4].is_set()
+            progress = _read_json(root / "progress-current.json")
+            assert progress["concurrency"]["file_limit"] == 4
+            assert len(progress["scheduled_sources"]) == 4
+            released[0].set()
+            assert started[4].wait(5)
+        finally:
+            for event in released:
+                event.set()
+        _, result = future.result(timeout=5)
+    assert result["summary"]["failed"] == len(sources)
+
+
+def test_mineru_resume_reclaims_only_registered_staging_siblings_before_disk_check(tmp_path, monkeypatch, capsys):
+    entries, root, config, rows = _registered_mineru_batch(tmp_path, books=2)
+    first, second = [row["attempt"] for row in rows]
+    stage = _mineru_stage(root, first, "temp0001")
+    unknown = _mineru_stage(root, "a" * 32, "temp0002")
+    os.utime(unknown, (1, 1))
+    malformed = _mineru_stage(root, first, "temp0003-backup")
+    other_parent = _mineru_stage(root.parent, first, "temp0004")
+    partial_package = Path(rows[1]["run_root"])
+    published_evidence = partial_package / "evidence" / "raw.zip"
+    published_evidence.parent.mkdir(parents=True)
+    published_evidence.write_bytes(b"partial publication")
+    partial_stage = _mineru_stage(root, second, "temp0005")
+    symlink = root / f".mineru-conversion-{first}-temp0006"
+    symlink.symlink_to(unknown, target_is_directory=True)
+    inner_link = _mineru_stage(root, first, "temp0007") / "external"
+    inner_link.symlink_to(unknown, target_is_directory=True)
+    log = root / "logs" / "prior.log"
+    log.parent.mkdir()
+    log.write_text("prior evidence", encoding="utf-8")
+
+    events = []
+
+    def probe(entry, run_root, *, mineru_attempt):
+        assert stage.is_dir()
+        events.append((entry.source, run_root, mineru_attempt))
+        return []
+
+    def disk_check(run_root):
+        assert events == [(entry.source, Path(row["run_root"]), row["attempt"])
+                          for entry, row in zip(entries, rows)]
+        assert not stage.exists()
+        with lock_path.open("a+") as contender, pytest.raises(BlockingIOError):
+            fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return 0
+
+    monkeypatch.setattr(batch, "_active_conversion_processes", probe)
+    monkeypatch.setattr(batch, "_free_bytes_for_run_root", disk_check)
+    lock_path = root.parent / ".pdf-collection-queue.lock"
+    with lock_path.open("a+") as owner:
+        fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        code, result = batch.run_batch(entries, batch_root=root, origin={}, config=config, executor=pytest.fail,
+                                       inherited_fd=owner.fileno(), managed_mineru_resume=True)
+
+    assert code == batch.PAUSED_EXIT_CODE and result["halt_reason"] == batch.DISK_HEADROOM_REASON
+    assert all(path.is_dir() for path in (malformed, unknown, other_parent, partial_stage))
+    assert symlink.is_symlink() and inner_link.is_symlink()
+    assert published_evidence.read_bytes() == b"partial publication"
+    assert log.read_text(encoding="utf-8") == "prior evidence"
+    diagnostics = capsys.readouterr().err
+    assert f"removed={str(stage)!r} attempt={first}" in diagnostics
+    assert "registered-package-present" in diagnostics and "symlink-nonplain-or-changed-tree" in diagnostics
+
+
+@pytest.mark.parametrize("stage_writer", [False, True])
+def test_mineru_resume_preserves_all_stages_if_any_writer_is_unverified(tmp_path, monkeypatch, capsys, stage_writer):
+    entries, root, config, rows = _registered_mineru_batch(tmp_path, books=2)
+    stages = [_mineru_stage(root, row["attempt"], "temp0001") for row in rows]
+    probes = []
+
+    def ps(command, **kwargs):
+        assert command[0] == "ps"
+        probes.append(command)
+        if len(probes) == 2 and not stage_writer:
+            raise subprocess.TimeoutExpired(command, 10)
+        # A wrapped CLI can retain only its staging path in argv.
+        return SimpleNamespace(stdout=f"999 /wrapped-cli --output {stages[1]}/parse/raw.zip\n")
+
+    monkeypatch.setattr(batch.subprocess, "run", ps)
+    monkeypatch.setattr(batch, "_free_bytes_for_run_root", lambda _: pytest.fail("disk preflight ran"))
+    with (root.parent / ".pdf-collection-queue.lock").open("a+") as owner:
+        fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        code, result = batch.run_batch(entries, batch_root=root, origin={}, config=config, executor=pytest.fail,
+                                       inherited_fd=owner.fileno(), managed_mineru_resume=True)
+
+    assert code == 1 and result["halt_reason"] == batch.RESIDUAL_PROCESSES_REASON
+    assert len(probes) == 2 and all(stage.is_dir() for stage in stages)
+    assert "MINERU_STAGE_CLEANUP skipped=residual-conversion-processes" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("with_lock", [False, True])
+def test_mineru_stage_requires_inherited_lock_and_same_batch_attempt_registration(tmp_path, monkeypatch, capsys, with_lock):
+    entries, root, config, rows = _registered_mineru_batch(tmp_path)
+    stage = _mineru_stage(root, rows[0]["attempt"], "temp0001")
+    monkeypatch.setattr(batch, "_free_bytes_for_run_root", lambda _: 0)
+    options = {"batch_root": root, "origin": {}, "config": config, "executor": pytest.fail,
+               "managed_mineru_resume": True}
+    if with_lock:
+        batch._write_json_atomic(root / "results.json", {"batch_id": "another-batch", "items": rows})
+        with (root.parent / ".pdf-collection-queue.lock").open("a+") as owner:
+            fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            code, _ = batch.run_batch(entries, inherited_fd=owner.fileno(), **options)
+        reason = "no-matching-attempt-registration"
+    else:
+        code, _ = batch.run_batch(entries, **options)
+        reason = "requires-inherited-mineru-collection-lock"
+    assert code == batch.PAUSED_EXIT_CODE and stage.is_dir()
+    assert f"MINERU_STAGE_CLEANUP skipped={reason}" in capsys.readouterr().err
+
+
+def test_mineru_manager_hands_off_cleanup_only_on_same_id_resume(tmp_path, monkeypatch):
+    entries, root, config, rows = _registered_mineru_batch(tmp_path)
+    stage = _mineru_stage(root, rows[0]["attempt"], "temp0001")
+    executables = tmp_path / "bin"
+    executables.mkdir()
+    for name in ("mineru-kit", "mineru", "pandoc", "pdfinfo", "pdftotext", "pdftoppm"):
+        executable = executables / name
+        executable.write_text(
+            '#!/bin/sh\nprintf \'%s\\n\' \'{"mineru_version":"4.3.0"}\'\n' if name == "mineru"
+            else "#!/bin/sh\nexit 1\n", encoding="utf-8",
+        )
+        executable.chmod(0o700)
+    monkeypatch.setenv("PATH", str(executables), prepend=os.pathsep)
+    state_root = tmp_path / "background tasks"
+    base_cmd = [sys.executable, str(batch.ROOT / "adapters" / "pdf_background_task.py")]
+
+    def manage(*args):
+        return json.loads(subprocess.check_output([*base_cmd, *args, "--state-root", str(state_root)], text=True))
+
+    def await_pause(task_root, resume_count):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            state = _read_json(task_root / "progress-current.json")
+            if state["resume_count"] == resume_count and state["status"] not in {"queued", "running"}:
+                assert state["status"] == "paused", (task_root / "run.log").read_text(encoding="utf-8")
+                return
+            time.sleep(0.02)
+        pytest.fail(f"managed MinerU attempt {resume_count} did not pause")
+
+    started = manage("start", "--task-type", "pdf-collection", "--route", "mineru", "--pages", "all",
+                     "--source", str(entries[0].source), "--run-root", str(root), "--output-root", str(tmp_path),
+                     "--mineru-kit", str(executables / "mineru-kit"), "--min-free-bytes", str(config["min_free_bytes"]),
+                     "--mineru-book-jobs", "2", "--mineru-tier", "basic")
+    task_root = Path(started["task_root"])
+    await_pause(task_root, 0)
+    assert stage.is_dir()
+
+    resumed = manage("resume", started["run_id"])
+    assert resumed["run_id"] == started["run_id"]
+    await_pause(task_root, 1)
+    manifest = _read_json(root / "manifest.json")
+    assert manifest["config"]["mineru_book_jobs"] == 2
+    assert manifest["config"]["mineru_tier"] == "basic"
+    assert manifest["config"]["book_concurrency"] == 1
+    assert not stage.exists()
+    log = (task_root / "run.log").read_text(encoding="utf-8")
+    assert f"MINERU_STAGE_CLEANUP removed={str(stage)!r}" in log
 
 
 @pytest.mark.parametrize("layout", [batch.FLAT_LAYOUT, batch.LEGACY_LAYOUT])

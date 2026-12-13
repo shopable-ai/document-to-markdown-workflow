@@ -12,7 +12,7 @@
 
 需要在浏览器里转换本机 PDF？从项目根目录运行 `python3 preview/server.py`，打开终端显示的本机地址。可批量提交整本 PDF，并下载独立验收通过的读者 ZIP。[运行说明与 UI 验收](preview/转换目标与UI验收.md)
 
-要了解多格式电子书工作台 ebook-md（MD/EPUB/TXT/DOCX/HTML）的现有工程审计、统一架构和阶段状态，见[ebook-md R2 产品方案](产品方案/Markdown电子书规范化修复工作流.md)与[机器任务合同](contracts/ebook-md-workbench.yaml)。PDF 仍走独立的 PDF Workflow。
+要了解多格式电子书工作台 ebook-md（MD/EPUB/TXT/DOCX/HTML）的现有工程审计、统一架构和阶段状态，见[ebook-md R2 产品方案](docs/products/ebook-md/Markdown电子书规范化修复工作流.md)与[机器任务合同](contracts/ebook-md-workbench.yaml)。PDF 仍走独立的 PDF Workflow。
 
 已有电子书 Markdown？直接打开手工修复提示词：[简版](prompts/ebook-md-电子书格式内容修复-简版.md) · [完整版](prompts/ebook-md-电子书格式内容修复-完整版.md)（[使用说明](prompts/README.md)）。
 
@@ -26,9 +26,9 @@
 
 未来可以研究把 Markdown 结果包作为输入，发展独立的 AI 知识资产平台。但这属于下游产品方向探索，不改变当前项目在 Markdown 交付处结束的业务边界，也不构成已经批准的需求或架构基线。
 
-- [AI 知识资产平台总体架构](研究/知识资产平台/AI知识资产平台总体架构.md)：记录平台分层、知识资产与能力资产边界、应用方向和总体治理原则。
-- [知识资产完整生命周期](研究/知识资产平台/知识资产完整生命周期.md)：记录从来源登记、内容标准化、知识提取、归一、编译、检索、能力工程，到应用反馈、更新和撤回的完整过程。
-- [电子书资源与 AI 内容产品商业机会 R1](研究/知识资产平台/电子书资源与AI内容产品商业机会-R1.md)：记录海量电子书如何转化为跨书融合读物、教材、案例库、课程、Skill 和专业知识服务的候选机会及最小验证方法。
+- [AI 知识资产平台总体架构](docs/research/knowledge-assets/AI知识资产平台总体架构.md)：记录平台分层、知识资产与能力资产边界、应用方向和总体治理原则。
+- [知识资产完整生命周期](docs/research/knowledge-assets/知识资产完整生命周期.md)：记录从来源登记、内容标准化、知识提取、归一、编译、检索、能力工程，到应用反馈、更新和撤回的完整过程。
+- [电子书资源与 AI 内容产品商业机会 R1](docs/research/knowledge-assets/电子书资源与AI内容产品商业机会-R1.md)：记录海量电子书如何转化为跨书融合读物、教材、案例库、课程、Skill 和专业知识服务的候选机会及最小验证方法。
 
 ## 先看这四个文件
 
@@ -44,7 +44,7 @@
 
 要从零比较现成 PDF 转 Markdown 软件、开源转换引擎与完整产品架构，见 [开源 PDF 转 Markdown 方案与项目选型](references/开源PDF转Markdown方案与项目选型.md)。该文档是外部技术研究，不是当前项目的架构批准或实现状态。
 
-要查看 OpenDesk 桌面产品、Shopable Station 网页产品、总体方案评分、桌面/网页 PRD、UI 设计基准和九个研发工作包，见 [PDF 转 Markdown 产品化方案](产品方案/README.md)。该组文件是产品化提案，尚未批准为当前需求或架构基线。新对话执行入口：[产品化 R1 任务书](prompts/PDF转Markdown产品化R1-新对话任务书.md)。
+要查看 OpenDesk 桌面产品、Shopable Station 网页产品、总体方案评分、桌面/网页 PRD、UI 设计基准和九个研发工作包，见 [PDF 转 Markdown 产品化方案](docs/products/产品方案总览-迁移前.md)。该组文件是产品化提案，尚未批准为当前需求或架构基线。新对话执行入口：[产品化 R1 任务书](prompts/PDF转Markdown产品化R1-新对话任务书.md)。
 
 ## 现在已经有什么
 

@@ -1,6 +1,6 @@
 # Markdown 图片链接清洗：目标与验收
 
-适用对象：[独立读者副本方案](Markdown图片链接清洗任务书.md)及其[调用 Skill](../skills/clean-markdown-image-links/SKILL.md)。本规范验收清洗工具，不验收源文档转换，不批准上线或自动接入 Workflow A。
+适用对象：[独立读者副本方案](Markdown图片链接清洗任务书.md)及其[调用 Skill](../../skills/clean-markdown-image-links/SKILL.md)。本规范验收清洗工具，不验收源文档转换，不批准上线或自动接入 Workflow A。
 
 ## 目标
 

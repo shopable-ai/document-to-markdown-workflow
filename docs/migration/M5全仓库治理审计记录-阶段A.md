@@ -89,3 +89,17 @@ preview/book_export.py 第 22 行将提示词路径固定为：
 ## 6. 验收声明
 
 本记录只证明上述 GitHub 元数据、Tree 统计和已读取文件的事实。它不证明全仓库链接完整、81 个 symlink 均有效、代码可运行或 M5 达到 95 分。当前没有依据宣布 M5 完成或 PR 可转为 Ready。
+
+
+## 7. 再次核验发现：main 已前进，PR 分支出现分歧
+
+在本记录写入后再次比较远程分支，发现 main 已从早先读取的 `f90cdcf3ab72f2d52dcea1634ddef36cb6b5aaeb` 前进。GitHub compare 当前返回：
+
+- main base commit：`c069a897920453aa4986aaa84056f117718eb1b7`
+- feature HEAD：`7f1bdf2d4a045805a1e1ff192b6ec7b41b170e07`
+- 状态：`diverged`
+- feature ahead：14 commits
+- feature behind：4 commits
+- PR 状态：Open / Draft / 未合并；最新读取的 mergeable 为 false。
+
+该分歧必须作为独立阻断项处理。当前容器无法解析 github.com，尝试浅克隆失败（DNS 无法解析），因此无法进行可靠的本地 merge-base 冲突检查、回归测试或安全同步。本轮没有执行 merge main、rebase、force push 或 PR 合并。后续必须先取得可联网的 checkout 环境，检查 4 个 main 新提交与功能分支的交互，再决定采用 merge 或 rebase，并在同步后重跑验证。

@@ -28,3 +28,7 @@ order: 10
 ## 验证与失败
 
 去重必须以来源指纹、occurrence 和内容哈希联合判断；只有裸文件名相同只能标记候选。合并后必须保留全部 `source_occurrences[]`，冲突进入 `needs-review`，不得减少来源事实。
+
+## 与跨书知识去重的边界
+
+本 Skill 处理文件/来源资产层的去重（来源指纹、occurrence、内容哈希和资产清单），不负责跨书命题、机制或 CanonicalKnowledge 的语义归并。文件相同可以复用同一 Asset；文件不同但语义相似必须交由 VizTell 的 G3–G5 候选与关系裁决流程，不得在本 Skill 中自动合并知识身份。完整边界见[跨仓库知识资产治理 R2](https://github.com/shopable-ai/VizTell/blob/main/docs/AI原生知识系统/25_跨仓库知识资产权威与协作治理_R2.md)。

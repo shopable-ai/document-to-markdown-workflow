@@ -103,3 +103,16 @@ preview/book_export.py 第 22 行将提示词路径固定为：
 - PR 状态：Open / Draft / 未合并；最新读取的 mergeable 为 false。
 
 该分歧必须作为独立阻断项处理。当前容器无法解析 github.com，尝试浅克隆失败（DNS 无法解析），因此无法进行可靠的本地 merge-base 冲突检查、回归测试或安全同步。本轮没有执行 merge main、rebase、force push 或 PR 合并。后续必须先取得可联网的 checkout 环境，检查 4 个 main 新提交与功能分支的交互，再决定采用 merge 或 rebase，并在同步后重跑验证。
+
+
+## 8. 当前最新状态（复核时间：2026-12-14）
+
+第 1 节是阶段 A 初次读取时的历史快照，不应当作当前 HEAD。按本节复核：
+
+- main HEAD：`c069a897920453aa4986aaa84056f117718eb1b7`。
+- 功能分支 HEAD：`6bc642cd6692f763dafe624beb19dd9b7dab1fbc`。
+- PR #1：Open / Draft / 未合并；GitHub Compare 为 diverged，功能分支 ahead 16、behind 4；GitHub 返回 mergeable=false。
+- 最新 Tree：942 个条目；docs/ 下 101 个文件对象（100 Markdown、1 SVG）；symlink 81 个。
+- 其他 Tree 目录计数未变：tests 122、adapters 74、preview 25、workbench 42、contracts 53、workflows 11、skills 243。
+- 当前容器无法解析 github.com，不能进行本地 checkout、冲突检查和实际测试。此限制不等于代码测试失败，也不等于测试通过。
+- PR 描述中的 HEAD、Tree 统计和分支差异已按本节最新证据修正；PR 继续保持 Draft。

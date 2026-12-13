@@ -14,7 +14,7 @@
 
 要了解多格式电子书工作台 ebook-md（MD/EPUB/TXT/DOCX/HTML）的现有工程审计、统一架构和阶段状态，见[ebook-md R2 产品方案](docs/products/ebook-md/Markdown电子书规范化修复工作流.md)与[机器任务合同](contracts/ebook-md-workbench.yaml)。PDF 仍走独立的 PDF Workflow。
 
-已有电子书 Markdown？直接打开手工修复提示词：[简版](prompts/ebook-md-电子书格式内容修复-简版.md) · [完整版](prompts/ebook-md-电子书格式内容修复-完整版.md)（[使用说明](prompts/README.md)）。
+已有电子书 Markdown？可参考[简版修复提示词](docs/prompts/ebook-md/ebook-md-电子书格式内容修复-简版.md)、[多语言修复提示词](docs/prompts/ebook-md/ebook-md-电子书格式内容修复-多语言.md)和[R3.1 统一规范](docs/prompts/ebook-md/ebook-md-电子书统一规范-R3.1.md)（[提示词中心](docs/prompts/README.md)）。
 
 章节标题或正文只有图片？用[恢复电子书图片里的章节和正文](skills/restore-ebook-image-text/SKILL.md)筛选图片、对图复核、写回 Markdown，再隔离无引用的图片。
 

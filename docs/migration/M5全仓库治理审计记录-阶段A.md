@@ -1,0 +1,91 @@
+# M5 全仓库治理审计记录（阶段 A / 第一轮抽样）
+
+**任务：** DOCUMENT-TO-MARKDOWN-REPOSITORY-GOVERNANCE-M5  
+**审计日期：** 2026-12-14  
+**审计分支：** feat/ebook-library-foundation-r1  
+**审计基线 HEAD：** 599bc01b940da19ff28a60b379c28cf8c49dc017  
+**状态：** 阶段 A 已完成；阶段 B 仅完成第一轮结构与关键文件抽样，M5 不得标记完成。
+
+## 1. GitHub 真实状态
+
+| 项目 | 结果 |
+|---|---|
+| main HEAD | f90cdcf3ab72f2d52dcea1634ddef36cb6b5aaeb |
+| 功能分支 HEAD | 599bc01b940da19ff28a60b379c28cf8c49dc017 |
+| PR #1 | Open / Draft / Mergeable / 未合并 |
+| PR commits / changed files | 9 / 188 |
+| Git Tree 条目 | 941 |
+| docs/ 文件对象 | 100（99 Markdown、1 SVG） |
+| Git 符号链接 | 81 |
+| tests/ 条目 | 122 |
+| adapters/ 条目 | 74 |
+| preview/ 条目 | 25 |
+| workbench/ 条目 | 42 |
+| contracts/ 条目 | 53 |
+| workflows/ 条目 | 11 |
+| skills/ 条目 | 243 |
+| references/ 条目 | 44 |
+| prompts/ 条目 | 9 |
+| runs/、tests/runs/ | Tree 中均不存在 |
+
+以上为 Tree 条目计数，不应将目录条目数直接解释为源代码文件数或测试用例数。
+
+## 2. 已读取的关键文件
+
+- README.md、AGENTS.md、docs/README.md
+- docs/migration/文档迁移清单R1.md
+- docs/architecture/README.md
+- docs/architecture/现有应用边界与迁移评估R1.md
+- docs/architecture/仓库结构与多应用边界R1.md
+- docs/governance/权威与变更治理.md
+- docs/governance/项目完整性检查.md
+- docs/prompts/README.md、docs/references/README.md
+- Ebook Library 产品目标与总体解决方案、数据模型与去重规则
+- apps/ebook-library/README.md
+- preview/book_export.py
+- 两个 ebook-md GitHub Actions 工作流定义
+
+## 3. 确定发现
+
+### D-01：迁移清单 M2 状态错误
+
+原迁移清单把 M2 标为“待执行”，但目标文档已存在，PR 历史和当前 Tree 均显示 M2 文档迁移已经完成。本次修正为“已完成迁移”，不把运行资产迁移混为一谈。
+
+### D-02：完整版提示词缺失且存在代码引用
+
+preview/book_export.py 第 22 行将提示词路径固定为：
+
+`prompts/ebook-md-电子书格式内容修复-完整版.md`
+
+该路径在当前分支 Tree 中不存在。docs/prompts/README.md 也列出该历史缺失文件。仓库中存在 R3.1 统一规范，但它不是上述完整版文件。当前没有足够证据证明缺失文件可安全替代，也没有执行导出运行测试，因此该问题是未解决的运行风险。
+
+### D-03：M4 的真实边界是逻辑归属完成、代码物理迁移未执行
+
+现有边界报告明确记录 preview/ 与 workbench/ 的服务导入、仓库根路径、根级 adapters/runs/prompts/tests、静态资源、测试和 CI 依赖。继续保持原位是正确的风险控制，不应为满足目录目标而移动。
+
+### D-04：功能分支没有可用的 CI 成功证据
+
+本轮按当前 PR HEAD 查询 pull_request 事件的 Actions 运行，结果为空。仓库近期成功运行属于 main 分支，不能用来证明当前功能分支通过 CI。两个既有 ebook-md 工作流也未覆盖所有文档迁移路径变更，且其触发范围偏向转换代码/测试。
+
+## 4. 当前未验证项（不得写成通过）
+
+- 81 个符号链接的 target blob 尚未逐个读取和解析；目前只确认 Tree mode=120000 数量。
+- 全仓库 Markdown 链接尚未完成递归解析；HTML/CSS/JS/Python/Shell/YAML/JSON/Contract/注册表/CI 路径扫描尚未完成。
+- 未执行 Python 测试、Workflow/Contract/Skill 校验、模块导入、CLI、静态资源访问或真实转换。
+- 未确认历史 tests/runs、runs/real、示例图片在历史提交中的完整来源及其各自性质。
+- 未恢复完整版提示词原件，未验证缺失提示词对所有导出场景的实际影响。
+- 未在功能分支运行任何 M5 新增自动化验证。
+
+## 5. 下一轮执行优先级
+
+1. 完成 symlink 目标与路径引用审计，并逐条分类 A-F。
+2. 追溯缺失提示词历史来源和 book_export 调用路径，确定最小安全处理。
+3. 完成历史运行产物与示例图片分类。
+4. 在可执行 checkout 环境运行工程测试；隔离真实运行数据。
+5. 根据扫描结果决定是否新增仓库完整性检查工具与 CI；新增后必须实际运行。
+6. 修复文档导航、路径与治理记录。
+7. 更新 PR 描述并重新读取 PR、HEAD、Actions 状态。
+
+## 6. 验收声明
+
+本记录只证明上述 GitHub 元数据、Tree 统计和已读取文件的事实。它不证明全仓库链接完整、81 个 symlink 均有效、代码可运行或 M5 达到 95 分。当前没有依据宣布 M5 完成或 PR 可转为 Ready。

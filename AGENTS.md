@@ -35,7 +35,7 @@ python3 adapters/pdf_background_task.py start \
 
 省略 `--output-root` 时，按规范化来源选择和页码确定项目内的 `runs/ebook-<digest>/`，也可显式指定输出根。标准批次根为 `<output_root>/conversions/mineru`。命令行默认每队列一本，可在启动时用 `--mineru-book-jobs <1..4>` 设置整本并发。网页按本机容量推荐并发数。并发转换共用一个队列的本机锁，原 ID 续跑继承设置。
 
-运行前核验本机 MinerU 4.3.0。可用 `--mineru-kit` 或 `WORKFLOW_MINERU_KIT` 指定。当前使用 Flash + Auto 离线解析，缺模型时报告失败。已登记任务沿用原 ID 和路线。旧路线可显式选用，MinerU 缺依赖、失败或耗时较长时不自动改线。[后台任务说明](references/pdf-background-task.zh.md#启动电子书-pdf-整本队列)
+运行前核验本机 MinerU 4.3.0。可用 `--mineru-kit` 或 `WORKFLOW_MINERU_KIT` 指定。当前使用 Flash + Auto 离线解析，缺模型时报告失败。已登记任务沿用原 ID 和路线。旧路线可显式选用，MinerU 缺依赖、失败或耗时较长时不自动改线。[后台任务说明](docs/references/pdf-background-task.zh.md#启动电子书-pdf-整本队列)
 
 ### 按需读取上下文
 
@@ -97,12 +97,12 @@ python3 adapters/pdf_background_task.py start \
 | 2 份及以上 | 同时处理最多 4 份不同 PDF，每份 1 条页流水线；其中一份退出后才补位。 |
 
 - 每个来源包只有一个写入者。全机共享 4 个本机页任务名额；LAN 视觉另有 1 个请求名额。逐页先提取并评估原生文字，仅在原有路线要求时使用 OCR 或视觉回退。
-- `--local-ocr-jobs` 只覆盖单书混合模式的页上限；可在启动或未活动的原 ID 续跑时指定，设置随任务保留。多书模式忽略此设置。旧直跑入口仍按书串行；页批量大小见[后台任务说明](references/pdf-background-task.zh.md#启动多-pdf-队列)。
+- `--local-ocr-jobs` 只覆盖单书混合模式的页上限；可在启动或未活动的原 ID 续跑时指定，设置随任务保留。多书模式忽略此设置。旧直跑入口仍按书串行；页批量大小见[后台任务说明](docs/references/pdf-background-task.zh.md#启动多-pdf-队列)。
 - **验证并发上限时**，用至少 5 份待处理 PDF。查工作起止记录，确认 4 份不同 PDF 的转换确实重叠，第 5 份等空位才获准调度。配置上限、等待记录和同一 PDF 的多个页面都不能作为实际重叠证据。
 
 ## 管理长任务
 
-预计超过 30 秒的转换，默认用 `adapters/pdf_background_task.py start` 在后台运行。电子书 PDF 用 `pdf-collection --route mineru`，通用单 PDF 默认用 `hybrid-pdf`，DOCX 用 `workflow-a`。管理器不得静默改线。发送一次启动摘要后结束交互。参数与示例见[后台任务说明](references/pdf-background-task.zh.md#启动单来源长任务)。
+预计超过 30 秒的转换，默认用 `adapters/pdf_background_task.py start` 在后台运行。电子书 PDF 用 `pdf-collection --route mineru`，通用单 PDF 默认用 `hybrid-pdf`，DOCX 用 `workflow-a`。管理器不得静默改线。发送一次启动摘要后结束交互。参数与示例见[后台任务说明](docs/references/pdf-background-task.zh.md#启动单来源长任务)。
 
 优先使用启动结果返回的命令。手工执行时，把下列命令中的 `RUN_ID` 换成实际任务 ID。
 
@@ -110,7 +110,7 @@ python3 adapters/pdf_background_task.py start \
 | --- | --- |
 | 用户查询 | `python3 adapters/pdf_background_task.py status "RUN_ID"`；返回一次当前快照。 |
 | 用户要求停止 | 立即运行 `python3 adapters/pdf_background_task.py cancel "RUN_ID"`；检查残留进程，返回一次取消摘要。 |
-| 单来源中断后恢复 | 按[恢复规则](references/pdf-background-task.zh.md#查询取消与恢复)核对状态和原包；`workflow-a` 不支持原地 `resume`。 |
+| 单来源中断后恢复 | 按[恢复规则](docs/references/pdf-background-task.zh.md#查询取消与恢复)核对状态和原包；`workflow-a` 不支持原地 `resume`。 |
 
 `cancel` 核对 PID、进程组和 worker 身份，三者一致才终止整组。无法核验时不发送信号；只报告已观测到的组成员或“残留未知”。
 
@@ -122,7 +122,7 @@ PDF 队列状态先看当前批次的 `batch_summary`（文件计数）、`stric
 
 需要诊断耗时或估计剩余扫描时间时，显式执行 `status RUN_ID --timing`；可加 `--source "/absolute/path/book.pdf" --page 24` 查单页，或对单书加 `--history` 按尝试查看续跑。查询只读已登记计时记录；旧 worker 缺少的阶段保持未知。只有当前扫描窗口工作量已确定、近期进度可比时才报条件 ETA。工时和吞吐不构成验收证据，也不能用于放宽资源预算。
 
-完整规则见[长任务交互契约](contracts/long-task-interaction.yaml)，计时字段见[后台任务说明](references/pdf-background-task.zh.md#按需查询计时)。
+完整规则见[长任务交互契约](contracts/long-task-interaction.yaml)，计时字段见[后台任务说明](docs/references/pdf-background-task.zh.md#按需查询计时)。
 
 ## 续跑与集合交付
 
@@ -155,7 +155,7 @@ python3 adapters/export_pdf_markdown_collection.py \
 
 新队列用 `conversions/mineru/`、`conversions/hybrid/` 或预检批准的 `conversions/native-only/`。已有 `vision-only/` 可作为登记证据，不能作为新队列路线。新包直接放在 `conversions/<route>/<package>/`；来源相对路径只记录在元数据中。
 
-续跑按原登记路径，不另建带时间戳的批次根；历史兼容别名仅供证据解析。`--run-root` 只接收准确的既有官方批次根。队列按批次根生成 ID，不接受手工 `--run-id`。目录结构见[集合目录约束](references/lan-pdf-markdown-batch.zh.md#集合续接的固定目录约束)；续跑条件以本节和生产运行契约为准。
+续跑按原登记路径，不另建带时间戳的批次根；历史兼容别名仅供证据解析。`--run-root` 只接收准确的既有官方批次根。队列按批次根生成 ID，不接受手工 `--run-id`。目录结构见[集合目录约束](docs/references/lan-pdf-markdown-batch.zh.md#集合续接的固定目录约束)；续跑条件以本节和生产运行契约为准。
 
 | 启动返回 | 如何处理 |
 | --- | --- |
@@ -219,8 +219,8 @@ python3 adapters/export_pdf_markdown_collection.py \
 | 目录 | 放什么 |
 | --- | --- |
 | 根目录 | `README.md`、目标与架构说明、注册表等长期入口。 |
-| `workflows/`、`skills/`、`contracts/`、`references/` | 分别放工作流（`README.zh.md`、`workflow.yaml`、`ACCEPTANCE.zh.md`）、可复用 Skill、YAML 契约和长期参考。生产提示词只用工作流或契约登记的文件。 |
-| `prompts/`、`.prompt/`、`tests/prompts/` | 分别放[常用手工提示词](prompts/README.md)、待续接的一次性提示词/交接/目标和测试提示词。手工提示词不接入生产；有追溯价值的已完成或被替代提示词归档至 `archive/prompt-history/`。 |
+| `workflows/`、`skills/`、`contracts/`、`adapters/`、`tests/` | 放可执行工作流、Skill、YAML 契约、适配器和测试。不要把这些运行资产移动到 docs。 |\n| `docs/references/` | 放长期人类可读的技术参考、验收方法和故障说明。 |\n| `references/profiles/`、`references/prompts/` | 保留运行时 profile/config 与执行器直接读取的提示词；它们不是普通文档，不迁移到 docs。 |
+| `docs/prompts/`、`.prompt/`、`tests/prompts/` | 分别放[长期手工提示词](docs/prompts/README.md)、临时任务交接和测试提示词。手工提示词不接入生产；有追溯价值的已完成或被替代提示词归档至 `archive/prompt-history/`。 |
 | `runs/`、`tests/runs/` | 仓库内的正式包用 `runs/<source-name>/`，不加 `real/`。`tests/runs/` 只存测试记录，不得作为正式 `output_root`。两者默认不入 Git。 |
 | `.audit/`、`archive/` | 本机带日期的审计、评分与复盘只进 `.audit/`，默认不提交；`archive/` 是只读历史，不参与当前路由。 |
 

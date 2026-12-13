@@ -303,3 +303,10 @@ flowchart TB
 ---
 
 **下一步唯一优先任务：** 完成 R1 需求宇宙、商业机会和垂直 MVP 研究，再决定 R2 的正式数据模型与技术架构。
+
+
+## R2 跨仓库边界补充
+
+本文继续作为下游 AI 知识资产平台的战略概念架构，不改变当前 Document-to-Markdown 工程的业务范围。当前转换 Workflow 的责任止于用户指定范围内可信、完整、可复核的 Artifact 及其处理报告。跨书 Canonical Knowledge、证据关系和 Knowledge Delta 的正式 Owner 见 [VizTell 跨仓库知识资产治理 R2](https://github.com/shopable-ai/VizTell/blob/main/docs/AI原生知识系统/25_跨仓库知识资产权威与协作治理_R2.md)。
+
+Ebook Library 是本仓库 Draft PR #1 中的应用模块，不是独立 GitHub 仓库，也尚未进入 main；其 Work/Edition/SourceItem/Asset 等设计在 PR 合并前均应标记为候选方案。

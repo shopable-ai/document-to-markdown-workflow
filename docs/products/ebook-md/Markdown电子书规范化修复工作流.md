@@ -4,7 +4,7 @@
 > 正式仓库：shopable-ai/document-to-markdown-workflow（main）  
 > 状态：T1 现有能力审计完成；T2 产品与技术架构已形成设计基线；T3–T6 尚未完成。  
 > 统一机器合同：[contracts/ebook-md-workbench.yaml](../../../contracts/ebook-md-workbench.yaml)  
-> 原始修复规则：[705 行原始完整版](../../../prompts/ebook-md-电子书格式内容修复-完整版.md)
+> 原始修复规则：[原始完整版提示词状态（当前文件缺失）](../../prompts/README.md)
 
 ## 0. 产品结论
 

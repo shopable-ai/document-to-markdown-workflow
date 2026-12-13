@@ -67,7 +67,7 @@
 - 小视觉模型尚无真实页面结果；在其结果加入同一基准前，不选择生产默认路线。
 
 真实比较报告见
-[`runs/real/real-runs-20260818-humanity-scripts/recognition-route-benchmark-v1/REPORT.zh.md`](../../runs/real/real-runs-20260818-humanity-scripts/recognition-route-benchmark-v1/REPORT.zh.md)。
+`runs/real/real-runs-20260818-humanity-scripts/recognition-route-benchmark-v1/REPORT.zh.md`（历史运行路径：`runs/real/real-runs-20260818-humanity-scripts/recognition-route-benchmark-v1/REPORT.zh.md`，当前未纳入 Git）。
 
 ## 6. 通过标准
 

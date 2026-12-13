@@ -1,8 +1,10 @@
 # MinerU 实测与试用建议
 
+> 历史测试运行产物保存在本机 `tests/runs/`，默认不提交 Git。路径与产物类别说明见[测试运行记录与 Workflow 结果的区别](../../tests/TEST_RUN_OUTPUTS.zh.md)。下文保留历史证据路径作为可复制定位信息。
+
 ## 《解决复杂问题的思维》整书实测
 
-2026 年 12 月 5 日在 macOS arm64 上测试 OpenDataLab MinerU 4.3.0。原 PDF 共 281 页，每页均可提取原生文字。使用 `mineru-kit parse --pages all --tier flash --ocr-mode auto --format zip`，实际走本机 Flash `txt` 原生文本解析与 DocVortex 0.7.2 版面分析。原件 SHA-256 为 `da9ae8bcbf74e99260b32e7f824e175146ad899817e2809c76f70b8f9871b773`，转换前后一致。[运行报告](../../tests/runs/mineru-single-pdf-20261205.zMs3f9/REPORT.zh.md)
+2026 年 12 月 5 日在 macOS arm64 上测试 OpenDataLab MinerU 4.3.0。原 PDF 共 281 页，每页均可提取原生文字。使用 `mineru-kit parse --pages all --tier flash --ocr-mode auto --format zip`，实际走本机 Flash `txt` 原生文本解析与 DocVortex 0.7.2 版面分析。原件 SHA-256 为 `da9ae8bcbf74e99260b32e7f824e175146ad899817e2809c76f70b8f9871b773`，转换前后一致。运行报告（本机历史测试记录：`tests/runs/mineru-single-pdf-20261205.zMs3f9/REPORT.zh.md`，未纳入 Git）
 
 | 项目 | 实测结果 |
 | --- | --- |
@@ -16,13 +18,13 @@
 
 ## 表格裁图审计与精简读者版
 
-2026 年 12 月 6 日逐一核对 19 张 JPEG。19 张均为表格裁图，共 2,908,802 字节。原始 Markdown 的图片引用数为 0，Middle JSON 与 Structured Content 均引用了这 19 张图。逐张目视确认，表头加粗和交替底纹用于阅读，分组与对应关系可以由表头和单元格表达。逐表与原 PDF 对照后，归一化文字连同标点均吻合。[逐表审计 JSON](../../tests/runs/mineru-single-pdf-20261205.zMs3f9/full-flash/reader-asset-audit.json)
+2026 年 12 月 6 日逐一核对 19 张 JPEG。19 张均为表格裁图，共 2,908,802 字节。原始 Markdown 的图片引用数为 0，Middle JSON 与 Structured Content 均引用了这 19 张图。逐张目视确认，表头加粗和交替底纹用于阅读，分组与对应关系可以由表头和单元格表达。逐表与原 PDF 对照后，归一化文字连同标点均吻合。逐表审计 JSON（本机历史测试记录：`tests/runs/mineru-single-pdf-20261205.zMs3f9/full-flash/reader-asset-audit.json`，未纳入 Git）
 
-精简版将物理第 32、105、111、183、249 页的代码块转成 Markdown 表格，每个单元格均与原 PDF 的行列坐标核对。第 183 页的二维优先级矩阵保留两轴与四个交叉结果。复验确认精简版能渲染出全部 19 张表格，目录只需存放一个 Markdown 文件。[精简读者版](../../tests/runs/mineru-single-pdf-20261205.zMs3f9/reader/解决复杂问题的思维.md)
+精简版将物理第 32、105、111、183、249 页的代码块转成 Markdown 表格，每个单元格均与原 PDF 的行列坐标核对。第 183 页的二维优先级矩阵保留两轴与四个交叉结果。复验确认精简版能渲染出全部 19 张表格，目录只需存放一个 Markdown 文件。精简读者版（本机历史测试记录：`tests/runs/mineru-single-pdf-20261205.zMs3f9/reader/解决复杂问题的思维.md`，未纳入 Git）
 
-这 5 张表在 Middle JSON 的表体中保留了空格对齐的文本。DocVortex 0.7.2 将这类表体渲染为代码围栏。其余 14 张表有 HTML 表体并输出为 GFM 表格。19 张裁图均符合 `page_<零基页索引>_table_<块索引>.jpg`。复用时先按文件名筛查，再以结构 JSON、实际正文块及源页证据确认需修复项。按此流程从原 ZIP 重建的读者稿与精简版逐字节一致。[表格核对与修复](mineru-表格修复.md) · [本次筛查报告](../../tests/runs/mineru-single-pdf-20261205.zMs3f9/table-repair/scan.json) · [复跑读者版](../../tests/runs/mineru-single-pdf-20261205.zMs3f9/table-repair/reader/解决复杂问题的思维.md)
+这 5 张表在 Middle JSON 的表体中保留了空格对齐的文本。DocVortex 0.7.2 将这类表体渲染为代码围栏。其余 14 张表有 HTML 表体并输出为 GFM 表格。19 张裁图均符合 `page_<零基页索引>_table_<块索引>.jpg`。复用时先按文件名筛查，再以结构 JSON、实际正文块及源页证据确认需修复项。按此流程从原 ZIP 重建的读者稿与精简版逐字节一致。[表格核对与修复](mineru-表格修复.md) · 本次筛查报告（本机历史测试记录：`tests/runs/mineru-single-pdf-20261205.zMs3f9/table-repair/scan.json`，未纳入 Git） · 复跑读者版（本机历史测试记录：`tests/runs/mineru-single-pdf-20261205.zMs3f9/table-repair/reader/解决复杂问题的思维.md`，未纳入 Git）
 
-独立复核从原 PDF 的矢量边框重建了 19 张表，成品的 262 个单元格全部匹配，表格专项 100/100。发布时核对了独立报告所登记的原件、原 ZIP 和 Markdown 的指纹，读者目录只随附一个 Markdown 文件。[独立验收](../../tests/runs/mineru-single-pdf-20261205.zMs3f9/table-repair/EXPERT.zh.md) · [验收后发布版](../../tests/runs/mineru-single-pdf-20261205.zMs3f9/table-repair/reader-verified/解决复杂问题的思维.md)
+独立复核从原 PDF 的矢量边框重建了 19 张表，成品的 262 个单元格全部匹配，表格专项 100/100。发布时核对了独立报告所登记的原件、原 ZIP 和 Markdown 的指纹，读者目录只随附一个 Markdown 文件。独立验收（本机历史测试记录：`tests/runs/mineru-single-pdf-20261205.zMs3f9/table-repair/EXPERT.zh.md`，未纳入 Git） · 验收后发布版（本机历史测试记录：`tests/runs/mineru-single-pdf-20261205.zMs3f9/table-repair/reader-verified/解决复杂问题的思维.md`，未纳入 Git）
 
 ## 后续优先试用范围
 
@@ -34,6 +36,6 @@
 
 ## 本机产物
 
-- 已核对整书和试跑 Markdown 的图片引用数均为 0，清理了这两次运行分别解压出来的 19 张和 1 张重复裁图。原 ZIP 的 SHA-256 均通过复验。[清理记录](../../tests/runs/mineru-single-pdf-20261205.zMs3f9/table-repair/loose-image-cleanup.json)
-- [原始 Markdown](../../tests/runs/mineru-single-pdf-20261205.zMs3f9/full-flash/raw/markdown.md) · [原始 ZIP](../../tests/runs/mineru-single-pdf-20261205.zMs3f9/full-flash/raw.zip)。如需迁移工程证据，保留原始 ZIP 即可，解压时使用原有内部目录结构。整书 ZIP 的 SHA-256 为 `634c45ec073b1acdf541d2f424e312a462b01c7316f67ab8d26ce8a07d4d95ac`。
-- [整书命令](../../tests/runs/mineru-single-pdf-20261205.zMs3f9/full-flash/run.zsh) · [转换日志与计时](../../tests/runs/mineru-single-pdf-20261205.zMs3f9/full-flash/parse.log) · [逐页核对 JSON](../../tests/runs/mineru-single-pdf-20261205.zMs3f9/full-flash/verification.json)。这些链接指向本机 `tests/runs/`，该目录由 Git 忽略。
+- 已核对整书和试跑 Markdown 的图片引用数均为 0，清理了这两次运行分别解压出来的 19 张和 1 张重复裁图。原 ZIP 的 SHA-256 均通过复验。清理记录（本机历史测试记录：`tests/runs/mineru-single-pdf-20261205.zMs3f9/table-repair/loose-image-cleanup.json`，未纳入 Git）
+- 原始 Markdown（本机历史测试记录：`tests/runs/mineru-single-pdf-20261205.zMs3f9/full-flash/raw/markdown.md`，未纳入 Git） · 原始 ZIP（本机历史测试记录：`tests/runs/mineru-single-pdf-20261205.zMs3f9/full-flash/raw.zip`，未纳入 Git）。如需迁移工程证据，保留原始 ZIP 即可，解压时使用原有内部目录结构。整书 ZIP 的 SHA-256 为 `634c45ec073b1acdf541d2f424e312a462b01c7316f67ab8d26ce8a07d4d95ac`。
+- 整书命令（本机历史测试记录：`tests/runs/mineru-single-pdf-20261205.zMs3f9/full-flash/run.zsh`，未纳入 Git） · 转换日志与计时（本机历史测试记录：`tests/runs/mineru-single-pdf-20261205.zMs3f9/full-flash/parse.log`，未纳入 Git） · 逐页核对 JSON（本机历史测试记录：`tests/runs/mineru-single-pdf-20261205.zMs3f9/full-flash/verification.json`，未纳入 Git）。这些链接指向本机 `tests/runs/`，该目录由 Git 忽略。

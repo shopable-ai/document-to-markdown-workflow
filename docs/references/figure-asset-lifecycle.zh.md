@@ -266,7 +266,7 @@ flowchart TD
     A --> B
 ```
 
-![图示标题（PNG fallback）](../../assets/example-enhanced.png)
+示意图 PNG fallback 资源路径：`assets/example-enhanced.png`（该示意图文件当前不在仓库中）。
 
 图示标题
 ````
@@ -274,7 +274,7 @@ flowchart TD
 Mermaid 不可靠时只写：
 
 ```markdown
-![图示标题](../../assets/example-enhanced.png)
+示意图资源路径：`assets/example-enhanced.png`（该示意图文件当前不在仓库中）。
 
 图示标题
 ```

@@ -12,7 +12,7 @@
 - references：技术参考
 - research：市场、商业和技术研究
 - prompts：长期可复用提示词
-- migration：迁移映射与验证
+- migration：迁移映射、审计与验证
 - archive：只读历史文档
 
 ## 当前项目入口
@@ -26,7 +26,11 @@
 - [Ebook Library 应用工程入口](../apps/ebook-library/README.md)
 - [Document Conversion Workbench 应用边界入口](../apps/document-conversion-workbench/README.md)
 - [仓库结构与多应用边界](architecture/仓库结构与多应用边界R1.md)
-- [文档迁移清单](migration/文档迁移清单R1.md)
+- [现有应用边界与迁移评估](architecture/现有应用边界与迁移评估R1.md)
+
+## 迁移与审计
+- [文档迁移清单 R1](migration/文档迁移清单R1.md)
+- [M5 全仓库治理审计记录（阶段 A）](migration/M5全仓库治理审计记录-阶段A.md)
 
 ## 权威规则
 1. 每项业务语义只保留一份权威正文。
@@ -34,3 +38,4 @@
 3. 应用 README 说明开发、运行和测试，不复制完整产品需求。
 4. 已迁移文档以 docs 路径为权威；旧路径仅作为临时兼容符号链接。
 5. 候选决定不得写成已实现事实。
+6. 迁移阶段状态必须由文件、Git Tree、测试或 CI 证据支持；历史快照不能替代当前检查。

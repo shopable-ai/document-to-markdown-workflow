@@ -4,6 +4,10 @@
 
 项目在 Markdown 交付处结束，不负责知识库、问答、内容整理、图片生成或视觉重绘。
 
+## 多应用与电子书资源管理
+
+仓库正在建立多应用结构。新增的 [Ebook Library](apps/ebook-library/README.md) 负责电子书发现、下载前去重、资源管理和转换调度；产品目标与核心工作流见 [docs 文档中心](docs/README.md)。Ebook Library 与现有转换引擎保持职责分离；最终是否拆分独立 Git 仓库尚未决定。
+
 想体验应用如何操作？打开[电子书转 Markdown 交互预览](workbench/product-preview/index.html)，从「使用样书」开始。预览使用模拟状态。[产品与交互设计](workbench/产品与交互设计.md)记录第一期范围、后续扩展和验收计划。
 
 需要在浏览器里转换本机 PDF？从项目根目录运行 `python3 preview/server.py`，打开终端显示的本机地址。可批量提交整本 PDF，并下载独立验收通过的读者 ZIP。[运行说明与 UI 验收](preview/转换目标与UI验收.md)

@@ -18,8 +18,12 @@ from pathlib import Path, PurePosixPath
 from zipfile import BadZipFile, ZipFile, ZipInfo
 
 if __package__:
+    from .mineru_front_matter import FrontMatterRecovery, front_matter_recovery
+    from .mineru_press_blank import press_blank_proof
     from .publish_mineru_reader import IMAGE_EXTENSIONS, RAW_MARKDOWN, ImageReferences, middle_json_image_paths
 else:
+    from mineru_front_matter import FrontMatterRecovery, front_matter_recovery
+    from mineru_press_blank import press_blank_proof
     from publish_mineru_reader import IMAGE_EXTENSIONS, RAW_MARKDOWN, ImageReferences, middle_json_image_paths
 
 
@@ -27,6 +31,19 @@ MINERU_VERSION = "4.3.0"
 PAGE_RANGE = re.compile(r"(r?[1-9][0-9]*)(?:\s*-\s*(r?[1-9][0-9]*))?")
 PGM_HEADER = re.compile(rb"\AP5\n([1-9][0-9]*) ([1-9][0-9]*)\n255\n")
 CHUNK_SIZE = 1024 * 1024
+PAGE_REPAIR_EVIDENCE = "page-repair.json"
+PAGE_REPAIR_LEGACY_VERSION = "wiley-side-watermark-v1"
+PAGE_REPAIR_VERSION = "mineru-page-repair-v2"
+PAGE_REPAIR_VERSIONS = (PAGE_REPAIR_LEGACY_VERSION, PAGE_REPAIR_VERSION)
+# One reviewed whole-page fingerprint, specific to Poppler's UTF-8 text, word
+# layout, and 1200px RGB render. Other Wiley watermarks require separate review.
+# Retain hashes only because the text identifies its downloader.
+WILEY_WATERMARK_PROOF = {
+    "text_sha256": "77bae412fc21a3ff8af7f7391b97f839cb84546f07069e26cae6b00b0b92e8b0",
+    "layout_sha256": "0bf0b9302922430472feeb33005e034cbe8c7f812a672204d25baacd46fb67a0",
+    "rgb_sha256": "47a84fdd00e9e012bb0b47d885c8830b79b032659b34c322f11c8e094784c911",
+}
+XHTML = "{http://www.w3.org/1999/xhtml}"
 
 
 def _digest(path: Path) -> str:
@@ -63,8 +80,10 @@ def _json_object(raw: bytes) -> dict:
     return data
 
 
-def _pdf_tool(command: list[str], *, timeout: int = 30) -> bytes:
+def _pdf_tool(command: list[str], *, timeout: int = 30, strict: bool = False) -> bytes:
     result = subprocess.run(command, capture_output=True, timeout=timeout, env={**os.environ, "LC_ALL": "C"})
+    if strict and (result.returncode or result.stderr):
+        raise ValueError(f"{command[0]} could not inspect the source without diagnostics")
     if result.returncode:
         detail = result.stderr.decode("utf-8", errors="replace").strip()
         raise ValueError(f"{command[0]} exited with code {result.returncode}: {detail}")
@@ -237,17 +256,27 @@ def _reader_files(reader: Path) -> set[str]:
     return inventory
 
 
-def _check_image_bytes(reader: Path, archive: ZipFile, files: dict[str, ZipInfo], images: set[str]) -> None:
+def _check_image_bytes(
+    reader: Path, archive: ZipFile, files: dict[str, ZipInfo], images: set[str],
+    *, asset_hashes: dict[str, str] | None = None,
+) -> None:
     for name in sorted(images):
         if name not in files or not files[name].file_size:
             raise ValueError(f"reader reference requires a nonempty archived asset: {name!r}")
         path = reader / name
         if path.stat().st_size != files[name].file_size:
             raise ValueError(f"reader image size differs from the archive: {name!r}")
+        digest = hashlib.sha256() if asset_hashes is not None else None
         with path.open("rb") as published, archive.open(files[name]) as original:
             while chunk := original.read(CHUNK_SIZE):
                 if published.read(len(chunk)) != chunk:
                     raise ValueError(f"reader image bytes differ from the archive: {name!r}")
+                if digest is not None:
+                    digest.update(chunk)
+            if asset_hashes is not None and digest is not None:
+                if published.read(1):
+                    raise ValueError(f"reader image grew during validation: {name!r}")
+                asset_hashes[name] = digest.hexdigest()
 
 
 def _has_nontrivial_raster_marks(pixels: memoryview, width: int, height: int) -> bool:
@@ -348,8 +377,129 @@ def _empty_page_evidence(source: Path, page: int) -> str | None:
     return None
 
 
-def validate_package(run_root: Path, source: Path, pages: str) -> dict:
-    """Check the ZIP, physical page records and reader projection without modifying them."""
+def wiley_watermark_proof(source: Path, page: int) -> dict[str, str] | None:
+    """Recognize the exact known text and marks on an otherwise white page."""
+    selection = ["-f", str(page), "-l", str(page)]
+    text_args = ["pdftotext", *selection, "-enc", "UTF-8"]
+    text = _pdf_tool([*text_args, str(source), "-"], strict=True).strip()
+    text_hash = hashlib.sha256(text).hexdigest()
+    if len(text) != 337 or text_hash != WILEY_WATERMARK_PROOF["text_sha256"]:
+        return None
+
+    xml = _pdf_tool([*text_args, "-bbox", str(source), "-"], strict=True)
+    try:
+        page_elements = list(ET.fromstring(xml).iter(XHTML + "page"))
+        if len(page_elements) != 1:
+            return None
+        page_element = page_elements[0]
+        words = list(page_element)
+        if len(words) != 42 or any(word.tag != XHTML + "word" or len(word) for word in words):
+            return None
+        layout = [page_element.attrib["width"], page_element.attrib["height"], [
+            [word.text, *(word.attrib[key] for key in ("xMin", "yMin", "xMax", "yMax"))] for word in words
+        ]]
+    except (ET.ParseError, KeyError):
+        return None
+    layout_bytes = json.dumps(layout, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    layout_hash = hashlib.sha256(layout_bytes).hexdigest()
+    if layout_hash != WILEY_WATERMARK_PROOF["layout_sha256"]:
+        return None
+
+    raster = _pdf_tool(["pdftoppm", *selection, "-scale-to", "1200", "-singlefile", str(source)],
+                       timeout=60, strict=True)
+    header = b"P6\n800 1200\n255\n"
+    pixels = memoryview(raster)[len(header):]
+    if not raster.startswith(header) or len(pixels) != 800 * 1200 * 3:
+        return None
+    # Only the 12-column rectangle enclosing the recorded glyphs may contain marks.
+    stride = 800 * 3
+    first, last = 24 * stride, 1178 * stride
+    left, right = 769 * 3, 781 * 3
+    if pixels[:first] != b"\xff" * first or pixels[last:] != b"\xff" * (len(pixels) - last):
+        return None
+    white_left, white_right = b"\xff" * left, b"\xff" * (stride - right)
+    for row in range(first, last, stride):
+        if pixels[row:row + left] != white_left or pixels[row + right:row + stride] != white_right:
+            return None
+    rgb_hash = hashlib.sha256(pixels).hexdigest()
+    if rgb_hash != WILEY_WATERMARK_PROOF["rgb_sha256"]:
+        return None
+    return {"text_sha256": text_hash, "layout_sha256": layout_hash, "rgb_sha256": rgb_hash}
+
+
+def valid_repair_pages(pages: object) -> bool:
+    return (isinstance(pages, list) and bool(pages) and all(type(page) is int and page > 0 for page in pages)
+            and pages == sorted(set(pages)))
+
+
+def repair_summary(binding: dict, resolved: list[int]) -> dict:
+    return {key: binding[key] for key in ("id", "task_id", "run_id", "target_pages")} | {
+        "resolved_pages": resolved,
+        "unresolved_pages": [page for page in binding["target_pages"] if page not in resolved],
+    }
+
+
+def compose_repaired_reader(original: bytes, restored: list[FrontMatterRecovery]) -> bytes:
+    chunks = []
+    previous = 0
+    for recovery in sorted(restored, key=lambda item: item.offset):
+        if not previous <= recovery.offset <= len(original) or (chunks and recovery.offset == previous):
+            raise ValueError("page recovery insertion positions overlap or fall outside the original Markdown")
+        chunks.extend((original[previous:recovery.offset], recovery.fragment))
+        previous = recovery.offset
+    return b"".join((*chunks, original[previous:]))
+
+
+def _verified_repair_pages(
+    evidence: Path, source: Path, report: dict, suspicious: set[int], original: bytes, middle_document: dict,
+) -> list[FrontMatterRecovery]:
+    path = evidence / PAGE_REPAIR_EVIDENCE
+    _require_kind(path, stat.S_ISREG, "page repair evidence")
+    manifest = _json_object(path.read_bytes())
+    binding = manifest.get("binding")
+    proofs = manifest.get("page_proofs")
+    if (set(manifest) != {"version", "binding", "page_proofs"} or manifest["version"] not in PAGE_REPAIR_VERSIONS
+            or not isinstance(binding, dict) or not isinstance(proofs, dict)
+            or set(binding) != {"id", "task_id", "run_id", "target_pages", "source_sha256", "archive_sha256", "index_sha256"}
+            or any(not isinstance(binding[key], str) or not binding[key].strip() for key in ("id", "task_id", "run_id"))
+            or not valid_repair_pages(binding["target_pages"])):
+        raise ValueError("invalid page repair evidence or binding")
+    if (any(binding[key] != report[key] for key in ("source_sha256", "archive_sha256"))
+            or binding["index_sha256"] != hashlib.sha256(original).hexdigest()):
+        raise ValueError("page repair evidence does not match the source, raw archive, or reader fingerprint")
+    targets = binding["target_pages"]
+    report["page_repair"] = repair_summary(binding, [])
+    if suspicious != set(targets) or set(proofs) != {str(page) for page in targets}:
+        raise ValueError("page repair evidence must cover exactly the suspicious empty pages")
+    resolved, blank_pages, restored_pages, restored = [], [], [], []
+    for page in targets:
+        stored = proofs[str(page)]
+        if stored is None:
+            continue
+        if stored == WILEY_WATERMARK_PROOF and wiley_watermark_proof(source, page) == stored:
+            pass
+        elif (manifest["version"] == PAGE_REPAIR_VERSION and isinstance(stored, dict)
+              and stored.get("kind") == "press-trim-blank" and press_blank_proof(source, page) == stored):
+            blank_pages.append(page)
+        elif (manifest["version"] == PAGE_REPAIR_VERSION and isinstance(stored, dict)
+              and stored.get("kind") == "front-matter-source-page"
+              and (recovery := front_matter_recovery(source, page, original, middle_document)) is not None
+              and recovery.proof == stored):
+            restored_pages.append(page)
+            restored.append(recovery)
+        else:
+            raise ValueError(f"page repair proof does not match physical page {page}")
+        resolved.append(page)
+    report["page_repair"] = repair_summary(binding, resolved)
+    if blank_pages:
+        report["page_repair"]["blank_pages"] = blank_pages
+    if restored_pages:
+        report["page_repair"]["restored_pages"] = restored_pages
+    return restored
+
+
+def validate_package(run_root: Path, source: Path, pages: str, *, page_repair: bool = False) -> dict:
+    """Check package evidence read-only. Explicit repair mode replays candidate proofs."""
     checks: dict[str, bool] = {}
     failures: list[dict] = []
     report = {
@@ -374,6 +524,11 @@ def validate_package(run_root: Path, source: Path, pages: str) -> dict:
         count = report["physical_page_count"] = _physical_page_count(source)
         selected = report["selected_pages"] = _selected_pages(pages, count)
         checks[check] = True
+        if page_repair:
+            check = "page_repair_full_book"
+            if len(selected) != count:
+                raise ValueError("page repair requires a full physical page sequence")
+            checks[check] = True
 
         check = "publication_and_package_paths"
         _require_kind(run_root, stat.S_ISDIR, "package root")
@@ -412,6 +567,7 @@ def validate_package(run_root: Path, source: Path, pages: str) -> dict:
         checks[check] = True
 
         check = "archive_sha256_crc_and_members"
+        findings = None
         with archive_path.open("rb") as stream:
             report["archive_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
             if report["archive_sha256"] != receipt.get("archive_sha256"):
@@ -431,20 +587,35 @@ def validate_package(run_root: Path, source: Path, pages: str) -> dict:
                 check = "reader_markdown_matches_archive"
                 original = archive.read(RAW_MARKDOWN)
                 final = markdown.read_bytes()
-                if final != original:
-                    raise ValueError("reader Markdown is not byte-identical to the archived Markdown")
+                expected_markdown, supplements = original, {}
+                if page_repair:
+                    if markdown.name != "index.md":
+                        raise ValueError("page repair requires reader/index.md")
+                    check = "empty_middle_pages_checked_against_source"
+                    findings = {page: finding for page in empty if (finding := _empty_page_evidence(source, page))}
+                    check = "page_repair_evidence"
+                    restored = _verified_repair_pages(evidence, source, report, set(findings), original, middle_document)
+                    expected_markdown = compose_repaired_reader(original, restored)
+                    supplements = {item.asset: item.png for item in restored}
+                    if len(supplements) != len(restored) or supplements.keys() & files.keys():
+                        raise ValueError("page repair assets conflict with the original archive")
+                    checks[check] = True
+                    report["index_sha256"] = hashlib.sha256(final).hexdigest()
+                check = "reader_markdown_matches_repaired_projection" if supplements else "reader_markdown_matches_archive"
+                if final != expected_markdown:
+                    raise ValueError("reader Markdown differs from the verified projection")
                 checks[check] = True
 
                 check = "pandoc_image_references_and_publication"
-                # Both Markdown copies have these references because their bytes match.
                 parsed = _markdown_images(
-                    final, archive_members=set(files), middle_images=middle_images,
+                    final, archive_members=set(files) | supplements.keys(), middle_images=middle_images | supplements.keys(),
                 )
                 images = {path.as_posix() for path in parsed.paths}
                 if markdown.name in images or RAW_MARKDOWN in images:
                     raise ValueError("a reader image reference conflicts with the Markdown filename")
                 archive_images = {name for name in files if PurePosixPath(name).suffix.lower() in IMAGE_EXTENSIONS}
-                if (receipt.get("reviewed_supplements") != []
+                if (receipt.get("reviewed_supplements") != [] or not supplements.keys() <= images
+                        or receipt.get("page_repair_assets", []) != sorted(supplements)
                         or not isinstance(receipt.get("images"), list)
                         or any(not isinstance(name, str) for name in receipt["images"])
                         or len(receipt["images"]) != len(images) or set(receipt["images"]) != images
@@ -460,12 +631,23 @@ def validate_package(run_root: Path, source: Path, pages: str) -> dict:
                 if inventory != expected:
                     raise ValueError(f"reader file inventory differs: missing {sorted(expected - inventory)}, "
                                      f"unexpected {sorted(inventory - expected)}")
-                _check_image_bytes(reader, archive, files, images)
+                asset_hashes = {} if page_repair else None
+                _check_image_bytes(reader, archive, files, images - supplements.keys(), asset_hashes=asset_hashes)
+                if asset_hashes is not None:
+                    for name, image in supplements.items():
+                        path = reader / name
+                        if path.stat().st_size != len(image) or path.read_bytes() != image:
+                            raise ValueError(f"recovered asset differs from the source render: {name}")
+                        asset_hashes[name] = hashlib.sha256(image).hexdigest()
+                    report["asset_hashes"] = asset_hashes
                 checks[check] = True
 
         check = "empty_middle_pages_checked_against_source"
-        for page in empty:
-            if finding := _empty_page_evidence(source, page):
+        if findings is None:
+            findings = {page: finding for page in empty if (finding := _empty_page_evidence(source, page))}
+        resolved = set(report.get("page_repair", {}).get("resolved_pages", []))
+        for page, finding in findings.items():
+            if page not in resolved:
                 failures.append({"code": "suspicious-empty-page", "page": page,
                                  "message": f"Middle JSON has no blocks on a page with {finding}"})
         checks[check] = not failures

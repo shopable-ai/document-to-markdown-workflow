@@ -132,16 +132,25 @@
     .start-controls .button { flex: none; }
     .book-concurrency { display: flex; align-items: center; gap: 5px; min-width: 0; white-space: nowrap; }
     .book-concurrency label { color: var(--ink-2); font-size: 11px; font-weight: 650; }
-    .book-concurrency select {
-      min-width: 0; min-height: 37px; padding: 0 6px;
+    .book-stepper {
+      display: inline-flex; align-items: stretch; height: 37px;
       border: 1px solid var(--line-strong); border-radius: 9px;
-      background: var(--surface); color: var(--ink); font-size: 12px; cursor: pointer;
+      background: var(--surface); color: var(--ink);
     }
-    .book-concurrency select:disabled { background: var(--surface-soft); color: #526077; cursor: not-allowed; }
+    .book-stepper button, .book-stepper input { border: 0; padding: 0; background: transparent; color: inherit; text-align: center; }
+    .book-stepper button { width: 34px; font-size: 17px; line-height: 1; }
+    .book-stepper button:first-child { border-radius: 8px 0 0 8px; }
+    .book-stepper button:last-child { border-radius: 0 8px 8px 0; }
+    .book-stepper button:hover:not(:disabled) { background: var(--accent-soft); color: var(--accent); }
+    .book-stepper input { width: 33px; border-inline: 1px solid var(--line); font-size: 13px; font-variant-numeric: tabular-nums; appearance: textfield; }
+    .book-stepper input::-webkit-inner-spin-button { appearance: none; }
+    .book-stepper input:disabled { background: var(--surface-soft); color: #526077; }
+    .book-stepper :focus-visible { position: relative; z-index: 1; }
     .queue-notes { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 14px; color: #526077; }
     .queue-notes > * { min-width: 0; margin: 0; overflow-wrap: anywhere; }
     .queue-status { font-size: 12px; }
     .book-concurrency-hint { font-size: 11px; }
+    .book-concurrency-hint button { margin-inline-start: 6px; padding: 3px 4px; border: 0; border-radius: 4px; background: transparent; color: var(--accent-dark); font-size: inherit; text-decoration: underline; }
     .upload-zone[aria-disabled="true"] { cursor: default; opacity: .65; }
     .app-layout {
       flex: 1;
@@ -381,6 +390,7 @@
     .progress-cell .status-pill svg { display: none; }
     .actions-heading { justify-content: center; }
     .row-actions { display: grid; grid-template-columns: minmax(0, 1fr) repeat(2, 34px); gap: 3px; }
+    .row-actions .page-repair-row { grid-column: 1 / -1; min-height: 34px; padding: 0 3px; color: var(--accent-dark); }
     .row-icon {
       width: 34px; height: 34px; padding: 0; display: inline-grid; place-items: center;
       border: 0; border-radius: 7px; color: #4c5870; background: transparent;
@@ -463,6 +473,11 @@
     .detail-file-text strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #202b40; font-size: 13px; font-weight: 750; }
     .detail-file-size { color: #667188; font-size: 11px; }
     .detail-file-title .status-pill { flex: 0 0 auto; }
+    .detail-recovery { display: grid; justify-items: start; gap: 7px; margin-top: 11px; padding: 10px; border-radius: 9px; background: var(--surface-soft); }
+    .detail-recovery p { margin: 0; color: var(--ink-2); font-size: 12px; line-height: 1.5; }
+    .detail-recovery .button { min-height: 36px; }
+    .page-repair-detail { overflow-wrap: anywhere; }
+    .page-repair-detail a { color: var(--accent-dark); font-size: 12px; }
     .detail-grid { display: grid; grid-template-columns: 72px minmax(0,1fr); gap: 7px 9px; padding-top: 11px; font-size: 11px; }
     .detail-grid dt { color: #7c8799; }
     .detail-grid dd { min-width: 0; margin: 0; color: #2e394e; font-weight: 620; overflow-wrap: anywhere; }
@@ -748,21 +763,26 @@
             <div class="start-controls">
               <button class="button primary" id="startButton" disabled>开始转换</button>
               <div class="book-concurrency" id="bookConcurrency">
-                <label for="bookJobs">并发册数</label>
-                <select id="bookJobs" aria-describedby="bookConcurrencyHint" disabled>
-                  <option value="">读取中…</option>
-                </select>
+                <label for="bookJobs">并发</label>
+                <div class="book-stepper" id="bookStepper">
+                  <button type="button" id="decreaseBookJobs" aria-label="减少并发" disabled>−</button>
+                  <input id="bookJobs" type="number" min="1" step="1" inputmode="numeric" placeholder="—" aria-describedby="bookConcurrencyInfo" disabled>
+                  <button type="button" id="increaseBookJobs" aria-label="增加并发" disabled>+</button>
+                </div>
               </div>
             </div>
             <div class="queue-secondary">
               <button class="button" id="cancelButton" disabled>取消批次</button>
-              <button class="button" id="resumeButton" disabled>续跑原批次</button>
+              <button class="button" id="resumeButton" aria-describedby="resumeBlockReason" disabled>续跑原批次</button>
               <button class="button" id="removePendingButton" disabled title="移除勾选项并清理已导入的副本">移除勾选项</button>
+              <button class="button" id="pageRepairButton" type="button" aria-haspopup="dialog" aria-describedby="pageRepairBlockReason" hidden disabled>处理异常页</button>
             </div>
           </div>
           <div class="queue-notes">
             <p class="queue-status" id="queueStatus" role="status">选择电子书后即可提交。</p>
-            <p class="book-concurrency-hint" id="bookConcurrencyHint"></p>
+            <p class="queue-status" id="resumeBlockReason" hidden></p>
+            <p class="queue-status" id="pageRepairBlockReason" hidden></p>
+            <p class="book-concurrency-hint" id="bookConcurrencyHint"><span id="bookConcurrencyInfo"></span><button type="button" id="resetBookJobs" hidden>恢复推荐</button></p>
           </div>
         </section>
         <section class="task-section" id="taskSection" aria-label="任务列表">
@@ -831,7 +851,28 @@
       <aside class="right-panel" id="conversionDetails" aria-label="文件详情与输出">
         <section class="side-card" id="detailCard">
           <h2 id="detailHeading" tabindex="-1">文件详情</h2>
-          <div id="detailContent"></div>
+          <div id="detailContent">
+            <div id="detailFile"></div>
+            <div class="detail-recovery" id="detailRecovery" hidden>
+              <button class="button small" type="button" id="detailRecoveryButton" aria-describedby="detailRecoveryHint detailRecoveryStatus" hidden></button>
+              <p id="detailRecoveryHint" hidden></p>
+              <p id="detailRecoveryStatus" role="status" hidden></p>
+            </div>
+            <section class="detail-recovery page-repair-detail" id="pageRepairDetails" aria-label="异常页处理" hidden>
+              <p id="pageRepairProgress" role="status"></p>
+              <p id="pageRepairScope"></p>
+              <p id="pageRepairRunningHint" hidden>符合条件时会按原页补回缺失内容，随后对整本候选结果做独立验收。</p>
+              <p id="pageRepairRestored" hidden></p>
+              <p id="pageRepairBlanks" hidden></p>
+              <p id="pageRepairResolved" hidden></p>
+              <p id="pageRepairId" hidden></p>
+              <p id="pageRepairReason" hidden></p>
+              <button class="button small" id="detailPageRepairButton" type="button" aria-haspopup="dialog" hidden></button>
+              <button class="button small" id="stopPageRepairButton" type="button" hidden>请求安全停止</button>
+              <a id="pageRepairReportLink" target="_blank" rel="noopener" hidden>打开候选结果独立验收报告</a>
+            </section>
+            <dl class="detail-grid" id="detailFields" hidden></dl>
+          </div>
         </section>
         <section class="side-card" id="outputsCard">
           <h2>输出文件 <span id="outputCount" class="card-count"></span></h2>
@@ -909,6 +950,33 @@
     <form method="dialog" class="confirm-actions">
       <button class="button" id="cancelDeleteBook" autofocus>取消</button>
       <button type="button" class="button danger" id="confirmDeleteBook">永久删除</button>
+    </form>
+  </dialog>
+  <dialog class="modal confirm-modal" id="retryBookDialog" aria-labelledby="retryBookTitle" aria-describedby="retryBookDescription">
+    <div class="modal-head"><h2 id="retryBookTitle">确认重转这本 PDF</h2></div>
+    <div class="modal-content" id="retryBookDescription">
+      <p class="cleanup-book-name" id="retryBookName"></p>
+      <p id="retryBookScope"></p>
+      <p id="retryBookTier" hidden>本次使用 MinerU Basic 重新解析。</p>
+      <p>重转会生成独立任务。上次的结果和验收报告会保留。</p>
+      <p id="retryBookBlock" role="status" hidden></p>
+    </div>
+    <form method="dialog" class="confirm-actions">
+      <button class="button" id="cancelRetryBook" autofocus>取消</button>
+      <button type="button" class="button primary" id="confirmRetryBook">开始整本重转</button>
+    </form>
+  </dialog>
+  <dialog class="modal confirm-modal" id="pageRepairDialog" aria-labelledby="pageRepairTitle" aria-describedby="pageRepairDescription">
+    <div class="modal-head"><h2 id="pageRepairTitle">处理异常页</h2></div>
+    <div class="modal-content" id="pageRepairDescription">
+      <p class="cleanup-book-name" id="pageRepairName"></p>
+      <p id="pageRepairDialogScope"></p>
+      <p>将对照原 PDF 核查这些页。确认是空白或仅含印刷标记的页可解除异常。符合修复条件时，可用原页图像和原 PDF 中可提取的文字，在核实的位置补回缺失内容。随后对整本候选结果做独立验收。</p>
+      <p id="pageRepairDialogBlock" role="status" hidden></p>
+    </div>
+    <form method="dialog" class="confirm-actions">
+      <button class="button" autofocus>取消</button>
+      <button type="button" class="button primary" id="confirmPageRepair">开始处理</button>
     </form>
   </dialog>
   <dialog class="modal" id="detailsDialog" aria-labelledby="modalTitle">

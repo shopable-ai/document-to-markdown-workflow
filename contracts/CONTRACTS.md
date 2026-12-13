@@ -381,7 +381,7 @@
 
 ## contract-workflow-a-production-runtime-context
 
-- contract_id 为 workflow-a-production-runtime-context，版本为 1.9.0，状态为 active。[YAML 契约](workflow-a-production-runtime-context.yaml)
+- contract_id 为 workflow-a-production-runtime-context，版本为 1.11.0，状态为 active。[YAML 契约](workflow-a-production-runtime-context.yaml)
 - 目的与范围：生产执行最小上下文，避免重读需求史、完整 Workflow 和源码。
 - I/O：输入 source 或 PDF 来源清单、output/pages 和稳定接口；输出允许加载的精简契约/状态摘要。
 - 显式计时诊断有读取上限。只在已确定本窗口扫描工作且近期进度可比时估计剩余扫描，不把样本推广到全书或全批。记录与查询不改变资源预算、路线或验收。
@@ -390,6 +390,7 @@
 - MinerU 硬中断暂存由原 ID 续跑检查，在持集合锁、确认写入者退出且尝试归属明确后回收。已存在正式包、归属不明或目录核验失败的暂存留待排查。[暂存恢复规则](../references/pdf-background-task.zh.md#启动电子书-pdf-整本队列)
 - MinerU 页记录省略内容块或内容块为空数组时，独立验收仍检查物理页序、原页文字和渲染结果。有文字或可见痕迹的页保留待复核结论并记录物理页码。
 - MinerU 默认以 Flash + Auto 离线解析。管理器启动时可显式指定 `--mineru-tier basic`，原 ID 续跑沿用已登记档位。预览页的单本「重转」遇到独立验收的疑似缺页时以 Basic + Auto 创建新尝试，并再次独立验收。
+- 工作台从最新一次独立报告选出疑似缺页，持原集合锁逐页核查。已核验的 Wiley 水印页、裁切区域无正文且只见印刷标记的空白页可结案。对能验证插入位置的卷首页，从原 PDF 加入页面图和可提取文字，其余读者稿保留原字节。检查点与来源、原任务、Run ID、原 ZIP 及处理尝试绑定。独立验收重放逐页证据并核对全部物理页、原 ZIP、读者稿及引用资产。无法确认内容或位置的页继续待复核。通过的候选只在工作台单书发布。[关键 UI 测试条件](../preview/转换目标与UI验收.md#已解析整本但待复核的-pdf)
 - MinerU 托管队列可在启动时设置 1–4 本并发，按确需转换的来源补位，续跑继承原设置。并发队列持有独占本机 PDF 租约，书与书分别验证和发布。[调度规则](../references/pdf-background-task.zh.md#启动电子书-pdf-整本队列)
 - `文档转 Markdown` 中，两份及以上 PDF（含混合输入的 PDF 子集）使用正式 `pdf-collection`。显式逐页 `hybrid`，只有预检批准才用 `native-only`。确认至少两本不能跳过即可启动多书模式，其余包继续接受严格复验。设计或 debug 不适用本契约。
 - 不变量/失效/示例：不加载 discovery/.audit/archive；contract version 变化更新 snapshot；混合输入按类型分流，一来源一包；单路线批次完成不替代来源级 strict acceptance 总账。

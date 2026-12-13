@@ -282,6 +282,75 @@ def test_mixed_pdf_and_ebook_batch_routes_correctly(tmp_path, monkeypatch):
     assert eb_records[txt_file["id"]]["status"] == "passed"
 
 
+@pytest.mark.parametrize("digest_matches", [True, False], ids=["matching-sha256", "mismatched-sha256"])
+def test_uploaded_markdown_device_change_after_restart(tmp_path, digest_matches):
+    app = server.Preview(tmp_path / "state", tmp_path / "output")
+    app.save_storage_settings({"auto_reclaim_sources": False})
+    ids = []
+    for name, data in (("book.md", b"# Original\n"), ("keep.md", b"# Keep\n")):
+        ids.append(app.import_file(name, io.BytesIO(data), len(data))["file"]["id"])
+    batch = app.start({"ids": ids})["batches"][0]
+    deadline = time.monotonic() + 10
+    while batch["status"] in server.ACTIVE and time.monotonic() < deadline:
+        time.sleep(0.05)
+        batch = app.state()["batches"][0]
+    assert batch["status"] == "completed"
+    assert [task["status"] for task in batch["tasks"]] == ["passed", "passed"]
+
+    record = app.data["batches"][0]
+    book, sibling = record["files"]
+    source = app.source(book)
+    package = app.ebook_package_dir(record, book)
+    retained = (app.source(sibling), app.ebook_package_dir(record, sibling) / server.INDEX)
+    before = {path: path.read_bytes() for path in retained}
+    if not digest_matches:
+        # Keep the original digest and report, but match all current stat fields except st_dev.
+        source.write_bytes(b"# Modified\n")
+        book["identity"] = list(server.file_identity(source))
+    assert len(book["identity"]) == 5
+    book["identity"][0] += 1
+    app.save()
+
+    restarted = server.Preview(app.state_dir, app.output_root)
+    with running(server.Server(0, restarted, janitor_interval=0)) as port:
+        base = f"http://127.0.0.1:{port}{server.API}"
+
+        def post(endpoint, body):
+            request = Request(base + endpoint, data=json.dumps(body).encode(),
+                              headers={"Content-Type": "application/json"})
+            with urlopen(request, timeout=5) as resp:
+                return json.load(resp)
+
+        with urlopen(base + "state", timeout=5) as resp:
+            tasks = json.load(resp)["batches"][0]["tasks"]
+        assert [task["id"] for task in tasks] == ids
+        task = tasks[0]
+        if digest_matches:
+            assert task["status"] == "passed" and task["markdown"] and task["can_delete"]
+            result = post("delete-book", {"id": book["id"]})
+            assert result["cleanup_pending"] is False
+            assert not source.exists() and not package.exists()
+            expected_ids = [sibling["id"]]
+        else:
+            assert task["status"] == "needs-review"
+            result = post("delete-books", {"ids": [book["id"]]})
+            assert result["deleted_count"] == result["pending_count"] == 0
+            failure, = result["failed"]
+            assert failure["id"] == book["id"] and "导入副本" in failure["message"]
+            assert source.read_bytes() == b"# Modified\n"
+            assert (package / server.INDEX).is_file()
+            expected_ids = ids
+
+        with urlopen(base + "state", timeout=5) as resp:
+            refreshed = json.load(resp)
+
+    for state in (result, refreshed, server.Preview(app.state_dir, app.output_root).state()):
+        tasks = state["batches"][0]["tasks"]
+        assert [task["id"] for task in tasks] == expected_ids
+        assert tasks[-1]["status"] == "passed" and tasks[-1]["markdown"]
+    assert {path: path.read_bytes() for path in retained} == before
+
+
 def test_markdown_with_missing_local_image_marks_needs_review(tmp_path):
     app = server.Preview(tmp_path / "state", tmp_path / "output")
     md_data = "# Markdown\n\n![缺失图](images/missing.png)\n".encode("utf-8")

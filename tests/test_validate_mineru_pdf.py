@@ -3,11 +3,13 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+import subprocess
 from pathlib import Path
 from zipfile import ZipFile
 
 import pytest
 
+from adapters import repair_mineru_pages, validate_mineru_pdf
 from adapters.validate_mineru_pdf import validate_package
 
 
@@ -49,7 +51,7 @@ def write_pdf(path: Path, streams: list[bytes] | None = None) -> None:
 
 
 def package(tmp_path: Path, *, pages="1,3", indices=(0, 2), empty=(), omitted_blocks=False,
-            extra_member=None, markdown_bytes=MARKDOWN, streams=None, page_count=3):
+            extra_member=None, markdown_bytes=MARKDOWN, streams=None, page_count=3, reader_name="custom name.md"):
     source = tmp_path / "book.pdf"
     write_pdf(source, streams=streams)
     root = tmp_path / "run"
@@ -57,7 +59,7 @@ def package(tmp_path: Path, *, pages="1,3", indices=(0, 2), empty=(), omitted_bl
     evidence = root / "evidence"
     (reader / "images").mkdir(parents=True)
     evidence.mkdir()
-    markdown = reader / "custom name.md"
+    markdown = reader / reader_name
     markdown.write_bytes(markdown_bytes)
     (reader / FIGURE).write_bytes(FIGURE_BYTES)
     archive = evidence / "raw.zip"
@@ -214,3 +216,231 @@ def test_empty_page_with_only_margin_header_and_footer_watermark_passes(tmp_path
     root, source, _, _ = package(tmp_path, pages="all", indices=(0, 1), empty=(1,), streams=streams, page_count=2)
     report = validate_package(root, source, "all")
     assert report["status"] == "passed", report["failures"]
+
+
+@pytest.mark.parametrize("change", [None, "text", "missing-bounds", "moved-glyph", "extra-margin-mark", "body-mark"])
+def test_page_proof_requires_exact_text_layout_and_pixels(tmp_path, monkeypatch, change) -> None:
+    # A synthetic fingerprint exercises the real recognizer without embedding the downloader text.
+    raw_text = b"x" * 337
+    dimensions = ["432", "648"]
+    word = ["word", "417", "14", "420", "37"]
+    layout = [*dimensions, [word] * 42]
+    layout_bytes = json.dumps(layout, separators=(",", ":")).encode()
+    expected_pixels = bytearray(b"\xff" * (800 * 1200 * 3))
+    expected_pixels[3 * (800 * 26 + 771)] = 0
+    pixels = expected_pixels.copy()
+    if change == "extra-margin-mark":
+        pixels[3 * (800 * 26 + 772)] = 0
+    if change == "body-mark":
+        pixels[3 * (800 * 26 + 400)] = 254
+        expected_pixels = pixels  # Even a matching raster digest cannot waive the white area check.
+    def digest(value):
+        return hashlib.sha256(value).hexdigest()
+
+    proof = {"text_sha256": digest(raw_text), "layout_sha256": digest(layout_bytes),
+             "rgb_sha256": digest(expected_pixels)}
+    if change == "moved-glyph":
+        word[1] = "415"
+    xmin = "" if change == "missing-bounds" else f' xMin="{word[1]}"'
+    xml = ('<page xmlns="http://www.w3.org/1999/xhtml" width="432" height="648">'
+           + f'<word{xmin} yMin="14" xMax="420" yMax="37">word</word>' * 42 + '</page>').encode()
+
+    raster_calls = []
+
+    def inspect(command, **kwargs):
+        assert kwargs["strict"] is True
+        if command[0] == "pdftoppm":
+            raster_calls.append(command)
+            return b"P6\n800 1200\n255\n" + pixels
+        if "-bbox" in command:
+            return xml
+        return (b"y" if change == "text" else b"x") + raw_text[1:] + b"\n\f"
+
+    monkeypatch.setattr(validate_mineru_pdf, "WILEY_WATERMARK_PROOF", proof)
+    monkeypatch.setattr(validate_mineru_pdf, "_pdf_tool", inspect)
+    assert validate_mineru_pdf.wiley_watermark_proof(tmp_path / "book.pdf", 2) == (proof if change is None else None)
+    if change in {"text", "missing-bounds", "moved-glyph"}:
+        assert not raster_calls
+
+
+def test_watermark_probes_reject_success_with_tool_diagnostics(tmp_path, monkeypatch) -> None:
+    output = subprocess.CompletedProcess(["pdftotext"], 0, b"partial output", b"private diagnostic details")
+    monkeypatch.setattr(validate_mineru_pdf.subprocess, "run", lambda *_args, **_kwargs: output)
+    with pytest.raises(ValueError, match=r"^pdftotext could not inspect the source without diagnostics$"):
+        validate_mineru_pdf.wiley_watermark_proof(tmp_path / "book.pdf", 2)
+
+
+@pytest.fixture
+def repair_case(tmp_path, monkeypatch):
+    streams = [b"BT /F1 12 Tf 20 50 Td (Page one) Tj ET", b"BT /F1 12 Tf 20 50 Td (Page two) Tj ET",
+               b"10 10 70 70 re f"]
+    base, source, _, _ = package(tmp_path, pages="all", indices=(0, 1, 2), empty=(1, 2),
+                                 streams=streams, reader_name="index.md")
+    calls = {"worker": [], "validator": []}
+    watermark_pages = {2}
+
+    def recognize(role, page):
+        calls[role].append(page)
+        if page in watermark_pages:
+            return validate_mineru_pdf.WILEY_WATERMARK_PROOF.copy()
+        return None
+
+    monkeypatch.setattr(repair_mineru_pages, "wiley_watermark_proof", lambda _source, page: recognize("worker", page))
+    monkeypatch.setattr(validate_mineru_pdf, "wiley_watermark_proof", lambda _source, page: recognize("validator", page))
+    args = {"base": base, "source": source, "candidate": tmp_path / "private" / "candidate", "pages": [2, 3],
+            "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(), "repair_id": "one", "task_id": "book",
+            "run_id": "collection", "cancelled": lambda: False, "progress": lambda *_: None}
+    return args, watermark_pages, calls
+
+
+def test_candidate_resume_reuses_exact_checkpoint_and_keeps_visual_page_unresolved(repair_case) -> None:
+    args, _, calls = repair_case
+    progress = []
+    kwargs = {**args, "progress": lambda *row: progress.append(row),
+              "cancelled": lambda: bool(progress and progress[-1][1] == [2])}
+    worker = repair_mineru_pages.run_page_repair
+    candidate = args["candidate"]
+    evidence = candidate / "evidence/page-repair.json"
+    report_path = candidate / "reports/validation-result.json"
+    assert worker(**kwargs) is None
+    assert not report_path.exists() and not (candidate / "reader").exists()
+    assert json.loads(evidence.read_bytes())["page_proofs"] == {"2": validate_mineru_pdf.WILEY_WATERMARK_PROOF}
+    assert calls == {"worker": [2], "validator": []}
+
+    report = worker(**{**args, "progress": lambda *row: progress.append(row)})
+    assert calls == {"worker": [2, 3], "validator": [2]}
+    assert progress[-1] == ("validating", [2, 3], [2])
+    assert json.loads(report_path.read_bytes()) == report
+    assert report["status"] == "needs-review"
+    assert report["page_repair"]["resolved_pages"] == [2]
+    assert report["page_repair"]["unresolved_pages"] == [3]
+    assert [failure["page"] for failure in report["failures"]] == [3]
+
+    forged = json.loads(evidence.read_bytes())
+    forged["page_proofs"]["3"] = forged["page_proofs"]["2"]
+    evidence.write_text(json.dumps(forged), encoding="utf-8")
+    replay = validate_package(candidate, args["source"], "all", page_repair=True)
+    assert replay["status"] == "failed"
+    assert replay["failures"][-1]["code"] == "page_repair_evidence"
+
+
+def test_resume_rechecks_changed_checkpoint_and_rejects_other_attempt(repair_case) -> None:
+    args, _, calls = repair_case
+    worker = repair_mineru_pages.run_page_repair
+    assert worker(**args)["status"] == "needs-review"
+    evidence = args["candidate"] / "evidence/page-repair.json"
+    data = json.loads(evidence.read_bytes())
+    data["page_proofs"]["2"]["layout_sha256"] = "0" * 64
+    evidence.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="belongs to another attempt"):
+        worker(**(args | {"run_id": "other"}))
+    assert json.loads(evidence.read_bytes()) == data
+    calls["worker"].clear()
+    assert worker(**args)["page_repair"]["resolved_pages"] == [2]
+    assert calls["worker"] == [2, 3]
+
+
+def test_explicit_repair_passes_with_exact_archive_reader_and_assets(repair_case) -> None:
+    args, watermark_pages, _ = repair_case
+    watermark_pages.add(3)
+    base, source, candidate = (args[key] for key in ("base", "source", "candidate"))
+    old = {path: path.read_bytes() for path in base.rglob("*") if path.is_file()}
+    report = repair_mineru_pages.run_page_repair(**args)
+    assert report["status"] == "passed", report["failures"]
+    assert report["page_repair"] == {"id": "one", "task_id": "book", "run_id": "collection", "target_pages": [2, 3],
+                                     "resolved_pages": [2, 3], "unresolved_pages": []}
+    assert report["index_sha256"] == hashlib.sha256(MARKDOWN).hexdigest()
+    assert report["asset_hashes"] == {FIGURE: hashlib.sha256(FIGURE_BYTES).hexdigest()}
+    assert report == validate_package(candidate, source, "all", page_repair=True)
+    original = validate_package(candidate, source, "all")
+    assert original["status"] == "needs-review"
+    assert "asset_hashes" not in original and "index_sha256" not in original and "page_repair" not in original
+    assert old == {path: path.read_bytes() for path in old}
+    assert all((candidate / path.relative_to(base)).read_bytes() == raw
+               for path, raw in old.items() if path.name != "publication.json")
+    assert validate_package(candidate, source, "2-3", page_repair=True)["status"] == "failed"
+
+
+@pytest.mark.parametrize("tamper", ["source_sha256", "archive_sha256", "index_sha256", "asset", "extra-proof"])
+def test_independent_repair_rejects_tampered_binding_and_reader(repair_case, tamper) -> None:
+    args, watermark_pages, _ = repair_case
+    watermark_pages.add(3)
+    assert repair_mineru_pages.run_page_repair(**args)["status"] == "passed"
+    candidate = args["candidate"]
+    if tamper == "asset":
+        (candidate / "reader" / FIGURE).write_bytes(b"tampered image bytes")
+    else:
+        path = candidate / "evidence/page-repair.json"
+        data = json.loads(path.read_bytes())
+        if tamper == "extra-proof":
+            data["page_proofs"]["1"] = data["page_proofs"]["2"]
+        else:
+            data["binding"][tamper] = "0" * 64
+        path.write_text(json.dumps(data), encoding="utf-8")
+    report = validate_package(candidate, args["source"], "all", page_repair=True)
+    assert report["status"] == "failed"
+    assert report["failures"][-1]["code"] == ("reader_file_inventory_and_image_bytes" if tamper == "asset"
+                                               else "page_repair_evidence")
+
+
+@pytest.mark.parametrize("change", [{"pages": [2]}, {"pages": [1, 2, 3]}, {"source_sha256": "0" * 64}])
+def test_worker_writes_failure_without_dispatching_unbound_targets(repair_case, change) -> None:
+    args, _, calls = repair_case
+    report = repair_mineru_pages.run_page_repair(**(args | change))
+    assert report["status"] == "failed"
+    assert report["failures"][-1]["code"] == "page_repair_base"
+    assert report["index_sha256"] is None and report["page_repair"]["resolved_pages"] == []
+    assert json.loads((args["candidate"] / "reports/validation-result.json").read_bytes()) == report
+    assert calls == {"worker": [], "validator": []}
+
+
+def test_worker_keeps_probe_exceptions_unresolved_and_rejects_duplicate_workers(repair_case, monkeypatch) -> None:
+    args, _, _ = repair_case
+    worker = repair_mineru_pages.run_page_repair
+    attempted = []
+
+    def progress(*_):
+        if not attempted:
+            with pytest.raises(BlockingIOError):
+                worker(**args)
+            attempted.append(True)
+
+    def failed_probe(_source, page):
+        raise subprocess.TimeoutExpired("pdftoppm", timeout=60)
+
+    monkeypatch.setattr(repair_mineru_pages, "wiley_watermark_proof", failed_probe)
+    report = worker(**(args | {"progress": progress}))
+    assert attempted and report["status"] == "needs-review"
+    assert report["page_repair"]["unresolved_pages"] == [2, 3]
+    with pytest.raises(ValueError, match="separate output directory"):
+        worker(**(args | {"candidate": args["base"] / "candidate"}))
+
+
+def test_front_matter_candidate_replays_insertion_and_new_asset(tmp_path) -> None:
+    old_markdown = b"Page content\n\n" + MARKDOWN
+    streams = [b"10 10 70 70 re f BT /F1 10 Tf 18 50 Td (Cover) Tj ET",
+               b"BT /F1 10 Tf 18 50 Td (Page content) Tj ET", b""]
+    base, source, index, _ = package(tmp_path, pages="all", indices=(0, 1, 2), empty=(0, 2),
+                                     streams=streams, reader_name="index.md", markdown_bytes=old_markdown)
+    original_archive = (base / "evidence/raw.zip").read_bytes()
+    candidate = tmp_path / "candidate"
+    report = repair_mineru_pages.run_page_repair(
+        base=base, source=source, candidate=candidate, pages=[1],
+        source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
+        repair_id="repair", task_id="book", run_id="collection", cancelled=lambda: False, progress=lambda *_: None,
+    )
+    assert report["status"] == "passed", report["failures"]
+    assert report["page_repair"]["restored_pages"] == [1]
+    assert report["selected_pages"] == [1, 2, 3]
+    restored = (candidate / "reader/index.md").read_bytes()
+    assert restored.endswith(old_markdown) and b"Cover" in restored[:-len(old_markdown)]
+    assert index.read_bytes() == old_markdown
+    assert (candidate / "evidence/raw.zip").read_bytes() == original_archive
+    supplemental = candidate / "reader/repairs/page-000001.png"
+    assert report["asset_hashes"]["repairs/page-000001.png"] == hashlib.sha256(supplemental.read_bytes()).hexdigest()
+    assert validate_package(candidate, source, "all", page_repair=True) == report
+    assert validate_package(candidate, source, "all")["status"] == "failed"
+    supplemental.write_bytes(b"wrong image")
+    failure = validate_package(candidate, source, "all", page_repair=True)
+    assert failure["status"] == "failed"
+    assert failure["failures"][-1]["code"] == "reader_file_inventory_and_image_bytes"

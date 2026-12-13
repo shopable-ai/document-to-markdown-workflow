@@ -41,7 +41,7 @@ from adapters.mineru_pdf_runtime import MAX_BOOK_JOBS, conversion_stage_prefix  
 from adapters.pdf_background_task import _process_group_members, status_task as manager_status_task  # noqa: E402
 from preview import book_export, book_format, ebook_converter  # noqa: E402
 from workbench.single_book_server import (  # noqa: E402
-    APIError, file_identity, fixed_path, manager_command, native_pick, open_local, source_facts,
+    APIError, file_identity, fixed_path, manager_command, matching_digest, native_pick, open_local, source_facts,
 )
 
 _ORIGINAL_MANAGER_COMMAND = manager_command
@@ -535,12 +535,32 @@ def message(*values) -> str | None:
 def batch_reason(snapshot: dict) -> str | None:
     if snapshot.get("halt_reason") == "insufficient-disk-headroom":
         return "可用磁盘空间低于开书阈值。释放空间后可续跑原批次。"
+    if snapshot.get("current_phase") == "worker-unverified":
+        return "批次中断，工作台已无法确认原转换进程仍在运行。"
     return message(snapshot.get("halt_reason"), snapshot.get("error"))
 
 
 def suspicious_empty_page(failure: dict, page_count: int) -> bool:
     page = failure.get("page")
     return failure.get("code") == "suspicious-empty-page" and type(page) is int and 1 <= page <= page_count
+
+
+def repairable_pages(report: dict, file: dict) -> list[int]:
+    checks = report.get("checks")
+    failures = report.get("failures")
+    archive_digest = report.get("archive_sha256")
+    if (report.get("status") != "needs-review" or report.get("source_sha256") != file["sha256"]
+            or report.get("physical_page_count") != file["pages"]
+            or report.get("selected_pages") != list(range(1, file["pages"] + 1))
+            or not isinstance(archive_digest, str) or not SHA256_HEX.fullmatch(archive_digest)
+            or not isinstance(checks, dict) or checks.get("source_sha256_still_matches") is not True
+            or checks.get("middle_json_physical_sequence") is not True
+            or checks.get("empty_middle_pages_checked_against_source") is not False
+            or any(value is not True for key, value in checks.items() if key != "empty_middle_pages_checked_against_source")
+            or not isinstance(failures, list) or not failures
+            or not all(isinstance(item, dict) and suspicious_empty_page(item, file["pages"]) for item in failures)):
+        return []
+    return sorted({finding["page"] for finding in failures})
 
 
 def validation_reason(report: dict, page_count: int) -> str | None:
@@ -765,7 +785,9 @@ def ebook_reader_assets(package: Path, source: Path, file: dict, report: dict) -
     return paths
 
 
-def reader_assets(package: Path, source: Path, row: dict, report: dict) -> dict[str, Path] | None:
+def reader_assets(
+    package: Path, source: Path, row: dict, report: dict, *, asset_hashes: dict | None = None,
+) -> dict[str, Path] | None:
     index = fixed_path(package, INDEX)
     if index is None or report.get("reader_markdown") != str(index):
         return None
@@ -780,7 +802,10 @@ def reader_assets(package: Path, source: Path, row: dict, report: dict) -> dict[
             or receipt.get("status") != "published" or not isinstance(images, list)
             or receipt.get("image_count") != len(images)):
         return None
-    paths = verify_asset_paths(package, images)
+    if asset_hashes is not None and (len(asset_hashes) != len(images)
+                                    or not matching_digest(package, "evidence/raw.zip", archive_hash)):
+        return None
+    paths = verify_asset_paths(package, images, asset_hashes)
     if paths is None:
         return None
     with index.open("rb") as stream:
@@ -950,6 +975,7 @@ class Preview:
         self.formatting_active = False
         self.active_ebook_batches: set[str] = set()
         self.ebook_cancel_events: dict[str, threading.Event] = {}
+        self.page_repair_events: dict[str, threading.Event] = {}
         self.sources.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.ebook_batches_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         if fixed_path(self.state_dir, "sources", directory=True) is None:
@@ -963,6 +989,7 @@ class Preview:
             if (self.data.get("version") != 1 or not isinstance(self.data.get("batches"), list)
                     or not isinstance(self.data.get("pending"), list)
                     or not isinstance(self.data.get("source_cleanup", []), list)
+                    or not isinstance(self.data.get("page_repairs", {}), dict)
                     or not isinstance(cleared_history, list)
                     or any(not isinstance(value, str) or not ID.fullmatch(value) for value in cleared_history)
                     or not isinstance(book_deletions, dict)
@@ -973,6 +1000,7 @@ class Preview:
                            for item in conversion_history)
                     or not isinstance(auto_reclaim, bool)):
                 raise ValueError(f"invalid preview state: {self.state_path}")
+            self._refresh_copy_devices()
         else:
             self.data = {"version": 1, "batches": [], "pending": []}
 
@@ -1014,6 +1042,42 @@ class Preview:
             return Path(file["source_path"])
         return self.sources / file["id"] / file["name"]
 
+    def _checked_copy_path(self, file: dict) -> Path:
+        file_id, name, identity = file["id"], file["name"], file["identity"]
+        if (not ID.fullmatch(file_id) or ebook_name(quote(name, safe="")) != name
+                or not isinstance(identity, list) or len(identity) not in {4, 5}
+                or any(type(value) is not int for value in identity)):
+            raise ValueError("invalid source copy record")
+        source = self.source(file)
+        if source.parent != self.sources / file_id:
+            raise ValueError("unverified source directory")
+        return source
+
+    def _refresh_copy_devices(self) -> None:
+        # macOS can renumber a mounted volume across boots. Verify each affected
+        # copy once at load time. The next normal save persists the new device.
+        device = self.sources.stat().st_dev
+        deletions = self.book_deletions()
+        for file in self.inputs() + self.data.get("source_cleanup", []):
+            if not isinstance(file, dict) or file.get("source_reclaimed_at") or self.is_reference_source(file):
+                continue
+            try:
+                source = self._checked_copy_path(file)
+                recorded = file["identity"]
+                if recorded[0] == device or deletions.get(file["id"], False) is None:
+                    continue
+                relative = str(source.relative_to(self.sources))
+                if fixed_path(self.sources, relative) is None:
+                    continue
+                current = list(file_identity(source))
+                if current[0] != device or current[1:len(recorded)] != recorded[1:]:
+                    continue
+                if (matching_digest(self.sources, relative, file.get("sha256"))
+                        and list(file_identity(source)) == current):
+                    file["identity"] = current
+            except (APIError, KeyError, OSError, TypeError, ValueError):
+                continue
+
     def source_intact(self, file: dict) -> bool:
         source = self.source(file)
         if self.is_reference_source(file):
@@ -1037,7 +1101,7 @@ class Preview:
         return self.source_intact(file)
 
     def inputs(self) -> list[dict]:
-        return self.data["pending"] + [file for batch in self.data["batches"] for file in batch["files"]]
+        return self.data["pending"] + [file for batch in self.data["batches"] for file in batch.get("files", [])]
 
     def batch_import_times(self) -> dict[str, str | None]:
         times = {}
@@ -1055,18 +1119,13 @@ class Preview:
     def discard_unregistered_source(self, file: dict) -> None:
         if self.is_reference_source(file):
             return
-        file_id, name, identity = file["id"], file["name"], file["identity"]
-        if (not ID.fullmatch(file_id) or ebook_name(quote(name, safe="")) != name
-                or len(identity) not in {4, 5} or any(type(value) is not int for value in identity)):
-            raise ValueError("invalid source cleanup record")
-        source = self.source(file)
-        if source.parent != self.sources / file_id:
-            raise ValueError("unverified source directory")
+        source = self._checked_copy_path(file)
+        identity = file["identity"]
         try:
             mode = source.parent.lstat().st_mode
         except FileNotFoundError:
             return
-        if not stat.S_ISDIR(mode) or fixed_path(self.sources, file_id, directory=True) is None:
+        if not stat.S_ISDIR(mode) or fixed_path(self.sources, file["id"], directory=True) is None:
             raise ValueError("unverified source directory")
         try:
             mode = source.lstat().st_mode
@@ -1549,6 +1608,170 @@ class Preview:
             task["status"] in {"needs-review", "failed"} and bool(task.get("package_path"))
         )
 
+    def page_repair_record(self, task_id: str) -> dict:
+        record = self.data.get("page_repairs", {}).get(task_id)
+        return record if isinstance(record, dict) and isinstance(record.get("id"), str) and ID.fullmatch(record["id"]) else {}
+
+    def page_repair_root(self, batch: dict, task_id: str) -> Path:
+        return self.output_root / batch["id"] / "page-repairs" / task_id
+
+    def page_repair_report(self, batch: dict, task_id: str, record: dict) -> tuple[Path | None, dict]:
+        if not record.get("report_sha256"):
+            return None, {}
+        candidate = self.page_repair_root(batch, task_id) / record["id"]
+        path = fixed_path(candidate, REPORT)
+        if path is not None and matching_digest(candidate, REPORT, record["report_sha256"]):
+            return path, read_record(candidate, REPORT)
+        return None, {}
+
+    def page_repair_projection(
+        self, batch: dict, file: dict, task: dict, base: Path, original: dict,
+    ) -> tuple[Path, dict | None]:
+        pages = repairable_pages(original, file)
+        if not pages:
+            return base, None
+        task_id = file["id"]
+        record = self.page_repair_record(task_id)
+        if record and (record.get("base_archive_sha256") != original["archive_sha256"]
+                       or record.get("base_package") != str(base) or record.get("pages") != pages):
+            record = {}
+        status = record.get("status", "ready")
+        reason = record.get("reason")
+        active = task_id in self.page_repair_events
+        if status in {"running", "validating"} and not active:
+            status, reason = "interrupted", "服务已停止本次处理。继续时会核对已保存的页面证据。"
+        report_path, report = self.page_repair_report(batch, task_id, record)
+        candidate = self.page_repair_root(batch, task_id) / record["id"] if record else None
+        assets = None
+        if status == "passed":
+            checks = report.get("checks")
+            binding = report.get("page_repair")
+            asset_hashes = report.get("asset_hashes")
+            if (candidate is not None and report.get("validator") == "mineru-pdf-package-validator"
+                    and report.get("source_sha256") == file["sha256"]
+                    and report.get("archive_sha256") == original["archive_sha256"]
+                    and report.get("selected_pages") == original["selected_pages"]
+                    and report.get("status") == "passed" and report.get("failures") == []
+                    and isinstance(binding, dict) and binding.get("id") == record["id"]
+                    and binding.get("task_id") == task_id and binding.get("run_id") == batch["run_id"]
+                    and binding.get("target_pages") == binding.get("resolved_pages") == pages
+                    and isinstance(checks, dict) and checks and all(value is True for value in checks.values())
+                    and isinstance(asset_hashes, dict)
+                    and self.source_valid_for_passed(file)):
+                assets = reader_assets(candidate, self.source(file), report, report, asset_hashes=asset_hashes)
+            if assets is None:
+                status, reason = "failed", "异常页验收报告或读者文件已更改，请重新核查。"
+            else:
+                task.update(status="passed", reason=None, completed_at=record.get("finished_at"),
+                            progress_fraction=1.0, estimated_pages=file["pages"], markdown=True,
+                            asset_count=len(assets), package_path=str(candidate))
+        if not active and status in {"ready", "failed", "interrupted"} and (
+            file.get("source_reclaimed_at") or not self.source_intact(file)
+        ):
+            reason = "无法核验原 PDF，请检查本机文件。"
+            can_start = False
+        else:
+            can_start = not active and status in {"ready", "failed", "interrupted"}
+        task["page_repair"] = {
+            "id": record.get("id"), "pages": pages, "reused_pages": file["pages"] - len(pages),
+            "status": status, "can_start": can_start, "checked_pages": record.get("checked_pages", []),
+            "resolved_pages": record.get("resolved_pages", []), "reason": reason, "report": report_path is not None,
+        }
+        if binding := report.get("page_repair"):
+            for key in ("blank_pages", "restored_pages"):
+                if key in binding:
+                    task["page_repair"][key] = binding[key]
+        return (candidate, assets) if assets is not None else (base, None)
+
+    def save_page_repair(self, task_id: str, record: dict) -> None:
+        self.save(page_repairs={**self.data.get("page_repairs", {}), task_id: record})
+
+    def start_page_repair(self, body: dict) -> dict:
+        task_id, = selected_ids(body, "id")
+        with self.lock:
+            if task_id in self.page_repair_events:
+                return self.state()
+            task, base, _ = self.result(task_id)
+            info = task.get("page_repair", {})
+            if info.get("status") == "passed":
+                return self.state()
+            self.require_idle()
+            if (not info.get("can_start") or base is None or task_id in self.retries()):
+                raise APIError(409, "page_repair_unavailable", "这条记录暂时无法处理异常页，请查看当前状态。")
+            batch, file = next((batch, file) for batch in self.data["batches"] for file in batch["files"]
+                               if file["id"] == task_id)
+            if not self.source_intact(file):
+                raise APIError(409, "source_changed", "原 PDF 已移动或更改，请核对来源后重试。")
+            snapshot, registered = self.batch_snapshot(batch)
+            root = self.page_repair_root(batch, task_id)
+            if (base.resolve() != base or root.resolve() != root or Path(batch["output"]) != self.output_root / batch["id"]
+                    or not self.can_retry(task, snapshot, registered)
+                    or _process_group_members(int(snapshot.get("_pdf_snapshot", snapshot).get("process_group_id") or 0))):
+                raise APIError(409, "page_repair_unavailable", "原批次仍有写入者或无法核验，请检查批次状态。")
+            report = read_record(base, REPORT)
+            record = self.page_repair_record(task_id) if info.get("id") else {}
+            record = {**record, "id": info.get("id") or uuid.uuid4().hex,
+                      "base_archive_sha256": report["archive_sha256"], "base_package": str(base),
+                      "pages": info["pages"], "status": "running", "reason": None, "report_sha256": None}
+            destination = root / record["id"]
+            if destination.resolve() != destination:
+                raise APIError(409, "page_repair_unavailable", "无法核验异常页的输出目录。")
+            event = threading.Event()
+            self.save_page_repair(task_id, record)
+            self.page_repair_events[task_id] = event
+            try:
+                threading.Thread(target=self.run_page_repair, args=(batch, file, base, destination, record, event),
+                                 daemon=True, name=f"page-repair-{task_id[:8]}").start()
+            except RuntimeError:
+                del self.page_repair_events[task_id]
+                self.save_page_repair(task_id, {**record, "status": "failed", "reason": "无法启动异常页处理，请重试。"})
+            return self.state()
+
+    def cancel_page_repair(self, body: dict) -> dict:
+        task_id, = selected_ids(body, "id")
+        with self.lock:
+            if event := self.page_repair_events.get(task_id):
+                event.set()
+            elif not self.page_repair_record(task_id):
+                raise APIError(404, "page_repair_unavailable", "找不到这本书的异常页处理记录。")
+            return self.state()
+
+    def run_page_repair(
+        self, batch: dict, file: dict, base: Path, destination: Path, record: dict, event: threading.Event,
+    ) -> None:
+        task_id = file["id"]
+
+        def progress(status: str, checked: list[int], resolved: list[int]) -> None:
+            with self.lock:
+                record.update(status=status, checked_pages=list(checked), resolved_pages=list(resolved))
+                self.save_page_repair(task_id, record.copy())
+
+        result = {"status": "failed", "reason": "异常页处理失败，请查看日志后重试。"}
+        try:
+            from adapters.repair_mineru_pages import run_page_repair
+
+            with book_cleanup_lock(self.root(batch)):
+                report = run_page_repair(
+                    source=self.source(file), base=base, candidate=destination, pages=record["pages"],
+                    source_sha256=file["sha256"], repair_id=record["id"], task_id=task_id, run_id=batch["run_id"],
+                    cancelled=event.is_set, progress=progress,
+                )
+                if report is None:
+                    result = {"status": "interrupted", "reason": "已停止。继续时会核对已保存的页面证据。"}
+                else:
+                    report_path = fixed_path(destination, REPORT)
+                    if report_path is None or report != read_record(destination, REPORT):
+                        raise ValueError("missing matching independent page repair report")
+                    result = {"status": report["status"], "reason": validation_reason(report, file["pages"]),
+                              "report_sha256": hashlib.sha256(report_path.read_bytes()).hexdigest(),
+                              "finished_at": datetime.now(timezone.utc).isoformat()}
+        except (APIError, ImportError, OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            logging.exception("Page repair failed for %s", task_id)
+        finally:
+            with self.lock:
+                self.page_repair_events.pop(task_id, None)
+                self.save_page_repair(task_id, {**record, "report_sha256": None, **result})
+
     def retry_book(self, body: dict) -> dict:
         task_id, = selected_ids(body, "id")
         with self.lock:
@@ -1987,6 +2210,8 @@ class Preview:
 
     def require_idle(self, *, except_id: str | None = None) -> None:
         # Call with the state lock held through acceptance and dispatch.
+        if self.page_repair_events:
+            raise APIError(409, "page_repair_active", "正在处理异常页，请等待完成或停止后再提交。")
         for batch in self.data["batches"]:
             if batch["id"] == except_id:
                 continue
@@ -2139,21 +2364,25 @@ class Preview:
             return snapshot["status"] in RESUMABLE and snapshot.get("active") is False
         return snapshot["status"] == "failed" and snapshot.get("current_phase") == "dispatch"
 
+    def _verify_cleanup_source(self, file: dict) -> None:
+        if self.is_reference_source(file):
+            return
+        source = self.source(file)
+        if not os.path.lexists(source.parent):
+            return
+        if (fixed_path(self.sources, file["id"], directory=True) is None
+                or any(path != source for path in source.parent.iterdir())):
+            raise APIError(409, "cleanup_unverified", "无法核验导入副本的目录，请检查目录中是否有其他文件或链接。")
+        if os.path.lexists(source) and not self.source_intact(file):
+            raise APIError(409, "cleanup_unverified", "导入副本与登记信息不一致，请检查副本是否被修改或替换。")
+
     def ebook_cleanup_targets(self, batch: dict, file: dict) -> list[Path]:
         ebook_root = self.ebook_root(batch)
         if ebook_root.resolve() != ebook_root or (ebook_root.exists() and not ebook_root.is_dir()):
             raise ValueError("unverified ebook directory")
         package = self.ebook_package_dir(batch, file)
-        targets = [package] if os.path.lexists(package) else []
-        if not self.is_reference_source(file):
-            source = self.source(file)
-            directory = source.parent
-            if os.path.lexists(directory):
-                if (fixed_path(self.sources, file["id"], directory=True) is None
-                        or any(path != source for path in directory.iterdir())
-                        or (os.path.lexists(source) and not self.source_intact(file))):
-                    raise ValueError("unverified imported source")
-        return targets
+        self._verify_cleanup_source(file)
+        return [package] if os.path.lexists(package) else []
 
     def _formatted_cleanup_target(self, task_id: str) -> Path | None:
         record = self.data.get("formatting", {}).get(task_id)
@@ -2202,13 +2431,10 @@ class Preview:
             SourceEntry(str(source), file["name"], source_sha256=file["sha256"]), package, mineru_attempt=attempt,
         ):
             raise APIError(409, "collection_busy", "该书仍有转换进程，请停止转换后再试。")
-        if not self.is_reference_source(file):
-            directory = source.parent
-            if os.path.lexists(directory):
-                if (fixed_path(self.sources, file["id"], directory=True) is None
-                        or any(path != source for path in directory.iterdir())
-                        or (os.path.lexists(source) and not self.source_intact(file))):
-                    raise ValueError("unverified imported source")
+        self._verify_cleanup_source(file)
+        repair = self.page_repair_root(batch, file["id"])
+        if self.page_repair_record(file["id"]) and os.path.lexists(repair):
+            targets.append(repair)
         if formatted is not None:
             targets.append(formatted)
         return targets
@@ -2274,7 +2500,7 @@ class Preview:
                     if ds := fixed_path(output_dir, ".DS_Store"):
                         reclaimed += tree_size(ds)
                         ds.unlink(missing_ok=True)
-                for directory in (root, ebook_dir, conv, output_dir):
+                for directory in (root, ebook_dir, conv, output_dir / "page-repairs", output_dir):
                     try:
                         directory.rmdir()
                     except OSError:
@@ -2284,6 +2510,8 @@ class Preview:
         return reclaimed
 
     def _delete_book_locked(self, task_id: str) -> tuple[bool, int, bool]:
+        if task_id in self.page_repair_events:
+            raise APIError(409, "page_repair_active", "请先停止这本书的异常页处理，再删除转换文件。")
         deletions = self.book_deletions()
         if task_id in deletions and deletions[task_id] is None:
             return False, 0, True
@@ -2338,6 +2566,9 @@ class Preview:
                         reclaimed += source_size
                     new_deletions = {**self.book_deletions(), task_id: None}
                     updates: dict = {"book_deletions": new_deletions}
+                    if task_id in self.data.get("page_repairs", {}):
+                        updates["page_repairs"] = {key: value for key, value in self.data["page_repairs"].items()
+                                                   if key != task_id}
                     if was_passed:
                         updates["conversion_history"] = self._record_conversion_history_locked(
                             file,
@@ -2458,7 +2689,7 @@ class Preview:
                 try:
                     cleanup_pending, freed, already_deleted = self._delete_book_locked(task_id)
                 except APIError as exc:
-                    failed.append({"id": task_id, "name": name_by_id.get(task_id, task_id), "message": exc.message})
+                    failed.append({"id": task_id, "name": name_by_id.get(task_id, task_id), "message": str(exc)})
                 else:
                     reclaimed_bytes += freed
                     if cleanup_pending:
@@ -2699,6 +2930,10 @@ class Preview:
                 elif registered is not None and evidence.replay.get("active_source") == str(source):
                     stage = "revalidating"
                     revalidation_started = timestamp(evidence.replay.get("active_started_at"))
+            elif (snapshot["status"] == "failed" and snapshot.get("current_phase") == "worker-unverified"
+                  and dispatch is not None and package is None):
+                status = "failed"
+                _, dispatched = dispatch
             elif snapshot["status"] in {"paused", "cancelled"}:
                 status = snapshot["status"]
                 if dispatch is not None:
@@ -2712,7 +2947,7 @@ class Preview:
         retry_tier = "basic" if isinstance(failures, list) and any(
             isinstance(failure, dict) and suspicious_empty_page(failure, file["pages"]) for failure in failures
         ) else None
-        return ({**public_file(file), "status": status, "stage": stage, "substage": substage,
+        task = {**public_file(file), "status": status, "stage": stage, "substage": substage,
                  "processed_pages": processed, "progress_fraction": progress_fraction,
                  "estimated_pages": estimated_pages, "eta_seconds": eta_seconds,
                  "processing_window": window, "elapsed_seconds": elapsed,
@@ -2725,8 +2960,10 @@ class Preview:
                  "package_path": str(package) if package else None, "markdown": assets is not None,
                  "report": bool(report), "asset_count": len(assets) if assets is not None else None,
                  "retry_tier": retry_tier,
-                 "reason": reason or (batch_reason(snapshot) if status != "passed" else None)},
-                package, assets)
+                 "reason": reason or (batch_reason(snapshot) if status != "passed" else None)}
+        if batch is not None and status == "needs-review" and package is not None and task["report"]:
+            package, assets = self.page_repair_projection(batch, file, task, package, report)
+        return task, package, assets
 
     def state(self) -> dict:
         with self.lock:
@@ -2756,6 +2993,10 @@ class Preview:
                         task = self.task(file, pdf_snapshot, evidence, batch=batch, ebook_records=ebook_records)[0]
                         task["superseded_by"] = retries.get(file["id"])
                         task["can_retry"] = file["id"] not in retries and self.can_retry(task, snapshot, registered)
+                        if repair := task.get("page_repair"):
+                            repair["can_start"] &= task["can_retry"] and not self.page_repair_events
+                            if task["superseded_by"] and repair["status"] == "ready":
+                                repair["reason"] = "已有后续尝试，请从该书的最新记录操作。"
                     task["can_delete"] = can_delete
                     task["imported_at"] = imported[file["id"]]
                     tasks.append(task)
@@ -2796,6 +3037,7 @@ class Preview:
                     "export_directory": str(book_export.DEFAULT_DIRECTORY),
                     "formatting_available": book_format.executor() is not None, "formatting_active": self.formatting_active,
                     "concurrency_policy": self.concurrency_policy,
+                    "page_repair_active": bool(self.page_repair_events),
                     "capabilities": self.capabilities,
                     "pending": [public_file(file) for file in self.data["pending"]]}
 
@@ -2825,6 +3067,21 @@ class Preview:
                         pdf_snapshot = snapshot.get("_pdf_snapshot", snapshot)
                         return self.task(file, pdf_snapshot, CollectionEvidence(self.root(batch), pdf_snapshot), batch=batch)
         raise APIError(404, "unknown_task", "找不到此转换项目。")
+
+    def repair_report_file(self, task_id: str, *, original: bool = False) -> Path | None:
+        with self.lock:
+            task, package, _ = self.result(task_id)
+            info = task.get("page_repair", {})
+            if not info.get("report") or package is None:
+                return None
+            record = self.page_repair_record(task_id)
+            batch = next(batch for batch in self.data["batches"] if any(f["id"] == task_id for f in batch["files"]))
+            if original:
+                base = Path(record["base_package"])
+                if not base.is_relative_to(self.root(batch)):
+                    return None
+                return fixed_path(base, REPORT)
+            return self.page_repair_report(batch, task_id, record)[0]
 
     def open_result(self, body: dict) -> dict:
         task_id, = selected_ids(body, "id")
@@ -2857,7 +3114,9 @@ class Preview:
                     index = fixed_path(package, INDEX) if package is not None else None
                     if task["status"] != "passed" or not task["report"] or assets is None or index is None:
                         raise APIError(409, "export_unavailable", f"{file['name']}：验收状态或读者文件已变化，请刷新后重试。")
-                    if ebook_converter.is_pdf_file(file):
+                    if task.get("page_repair", {}).get("status") == "passed":
+                        digest = read_record(package, REPORT).get("index_sha256")
+                    elif ebook_converter.is_pdf_file(file):
                         digest = evidence.current_row(self.source(file), file, package).get("index_sha256")
                     else:
                         digest = read_record(package, REPORT).get("index_sha256")
@@ -3030,6 +3289,7 @@ class Preview:
             and not self.is_reference_source(file)
             and not file.get("source_reclaimed_at")
             and file["id"] not in deletions
+            and not self.page_repair_record(file["id"])
         ]
         if not candidates:
             return 0, 0
@@ -3290,14 +3550,22 @@ class Handler(BaseHTTPRequestHandler):
         super().setup()
         self.connection.settimeout(20)
 
-    def local_request(self, post: bool) -> None:
+    def local_request(self, path: str, post: bool) -> None:
         host = self.headers.get("Host")
         hosts = {f"127.0.0.1:{self.server.server_port}", f"localhost:{self.server.server_port}"}
         site = self.headers.get("Sec-Fetch-Site")
         origin = self.headers.get("Origin")
+        site_allowed = site in (None, "same-origin") or (not post and site == "none")
+        if not post and site in ("cross-site", "same-site"):
+            # A link from another page can open the workbench as a top-level document.
+            site_allowed = (
+                path in ("/", "/index.html", "/preview/index.html")
+                and self.headers.get("Sec-Fetch-Mode") == "navigate"
+                and self.headers.get("Sec-Fetch-Dest") == "document"
+            )
         if (host not in hosts or len(self.headers.get_all("Host", [])) != 1
                 or origin not in (None, f"http://{host}") or len(self.headers.get_all("Origin", [])) > 1
-                or site not in (None, "none", "same-origin") or (post and site == "none")):
+                or not site_allowed):
             raise APIError(403, "local_only", "请从本机应用页面访问。")
 
     def body_length(self, mime: str | set[str], maximum: int) -> int:
@@ -3361,6 +3629,13 @@ class Handler(BaseHTTPRequestHandler):
         if package is None:
             raise APIError(404, "result_unavailable", "此项目暂时没有可用的结果文件。")
         report = fixed_path(package, REPORT) if task["report"] else None
+        if action == "page-repair-report":
+            report = self.server.app.repair_report_file(task_id)
+            if report is not None:
+                self.send_file(report, "application/json; charset=utf-8")
+                return
+        if action == "report" and task.get("page_repair", {}).get("status") == "passed":
+            report = self.server.app.repair_report_file(task_id, original=True)
         if action == "report" and report is not None:
             self.send_file(report, "application/json; charset=utf-8")
             return
@@ -3429,6 +3704,7 @@ class Handler(BaseHTTPRequestHandler):
                     "restore-hidden": app.restore_hidden,
                     "cleanup-estimate": app.cleanup_estimate,
                     "delete-book": app.delete_book, "delete-books": app.delete_books, "retry-book": app.retry_book,
+                    "page-repair": app.start_page_repair, "cancel-page-repair": app.cancel_page_repair,
                     "reclaim-cache": app.reclaim_cache,
                     "storage-settings": app.save_storage_settings,
                     "vision-settings": app.save_vision, "vision-settings/test": app.test_vision}
@@ -3440,8 +3716,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def dispatch(self, *, post: bool) -> None:
         try:
-            self.local_request(post)
             path = urlsplit(self.path).path
+            self.local_request(path, post)
             if post:
                 self.json_response(200, self.post(path))
             else:

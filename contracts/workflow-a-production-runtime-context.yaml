@@ -1,6 +1,6 @@
 contract: workflow-a-production-runtime-context
 id: workflow-a-production-runtime-context
-version: 1.9.0
+version: 1.11.0
 human_reference: contracts/CONTRACTS.md#contract-workflow-a-production-runtime-context
 lifecycle_status: active
 status: active
@@ -86,6 +86,20 @@ execution:
         checks: [registered-source-and-sha256, raw-zip-integrity, whole-pdf-page-coverage, reader-markdown-and-referenced-assets]
         empty_middle_page: omitted-or-empty-block-list-requires-source-text-and-raster-check; visible-content-or-extractable-text-needs-review
         retained_evidence: [raw-zip, reports]
+      preview_page_review:
+        entrypoint: POST /api/preview/page-repair
+        selection: physical-pages-from-registered-suspicious-empty-page-findings
+        eligibility: stopped-latest-attempt-with-verified-whole-book-base-and-live-source
+        ownership: [source-sha256, base-task-id, base-run-id, base-archive-sha256, repair-id]
+        checkpoints: atomic-per-page-with-verified-source-evidence
+        candidate: <preview-batch-output>/page-repairs/<task-id>/<repair-id>
+        supported_dispositions:
+          - verified-wiley-download-watermark
+          - press-blank-with-matching-interior-crop-and-trim-boxes
+          - source-render-and-native-text-with-verified-front-matter-insertion
+        unresolved_content: needs-review
+        acceptance: independent-whole-book-validation-of-unchanged-raw-zip-and-reader-projection-with-source-replay
+        publish_scope: preview-single-book
       legacy_routes: explicit-selection-or-resume-existing-id; never-automatic-fallback
     epub:
       default_mode: native-epub

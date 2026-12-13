@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from http.client import HTTPConnection, IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from zipfile import ZipFile
@@ -51,6 +51,32 @@ def vision_request(port, method="GET", body=None, *, test=False, headers=None):
         return response.status, json.loads(response.read())
     finally:
         connection.close()
+
+
+def test_workbench_link_opens_only_as_top_level_navigation(tmp_path):
+    app = server.Preview(tmp_path / "state", tmp_path / "out")
+    headers = {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}
+    with running(server.Server(0, app)) as port:
+        base = f"http://127.0.0.1:{port}"
+        for site in ("cross-site", "same-site"):
+            request = Request(base + "/preview/index.html", headers={**headers, "Sec-Fetch-Site": site})
+            with urlopen(request, timeout=5) as response:
+                assert response.status == 200
+                assert response.headers.get_content_type() == "text/html"
+
+        for request in (
+            Request(base + "/preview/index.html", headers={**headers, "Sec-Fetch-Dest": "iframe"}),
+            Request(base + "/preview/index.html", headers={**headers, "Sec-Fetch-Mode": "cors"}),
+            Request(base + "/preview/index.html", headers={**headers, "Origin": "https://elsewhere.invalid"}),
+            Request(base + "/preview/index.html", headers={**headers, "Host": "elsewhere.invalid"}),
+            Request(base + "/preview/index.html", method="POST", headers=headers),
+            Request(base + "/preview/conversion.js", headers=headers),
+            Request(base + server.API + "state", headers=headers),
+        ):
+            with pytest.raises(HTTPError) as error:
+                urlopen(request, timeout=5)
+            assert error.value.code == 403
+            assert json.load(error.value)["error"]["code"] == "local_only"
 
 
 def test_vision_settings_persist_independently_of_conversion(tmp_path):
@@ -251,6 +277,13 @@ def test_mineru_progress_and_elapsed_use_current_source_attempt(tmp_path, monkey
     new_activity = {"active_sources": [str(other_source)]}
     assert observe(concurrency=new_activity) == ("queued", None, None, None)
     assert observe(other, concurrency=new_activity) == ("running", None, None, 2)
+
+    interrupted = {"status": "failed", "current_phase": "worker-unverified", "active": False}
+    assert task(**interrupted)["status"] == "unknown"
+    stopped = task(other, **interrupted)
+    assert stopped["status"] == "failed" and "中断" in stopped["reason"]
+    assert stopped["dispatched_at"] == second_started and stopped["finished_at"] is None
+    assert not stopped["markdown"]
 
     resumed_at = "2026-12-06T08:01:25+08:00"
     resumed = {**result, "attempt": "f" * 32, "started_at": resumed_at}
@@ -578,7 +611,29 @@ def test_legacy_import_time_uses_registered_copy_identity():
     assert server.public_file({**file, "identity": None})["imported_at"] is None
 
 
-def test_removal_defers_disk_failure_and_reclaims_after_restart(staged_app, monkeypatch):
+def test_restart_rechecks_remounted_copies_before_updating_device(staged_app):
+    app = staged_app
+    for name in ("pending", "submitted", "wrong-hash", "replaced"):
+        data = b"%PDF-" + name.encode()
+        app.import_file(name + ".pdf", io.BytesIO(data), len(data))
+    pending, submitted, wrong_hash, replaced = app.data["pending"]
+    for file in app.inputs():
+        file["identity"][0] += 1
+    wrong_hash["sha256"] = "0" * 64
+    replaced["identity"][1] += 1
+    app.save(pending=[pending], batches=[{"files": [submitted, wrong_hash, replaced]}])
+
+    restarted = server.Preview(app.state_dir, app.output_root)
+    assert [restarted.source_intact(file) for file in restarted.inputs()] == [True, True, False, False]
+    restarted.save()
+    reloaded = server.Preview(app.state_dir, app.output_root)
+    assert reloaded.inputs() == restarted.inputs()
+    reloaded.source(submitted).write_bytes(b"%PDF-different")
+    assert not reloaded.source_intact(reloaded.inputs()[1])
+
+
+@pytest.mark.parametrize("remounted", [False, True])
+def test_removal_defers_disk_failure_and_reclaims_after_restart(staged_app, monkeypatch, remounted):
     app = staged_app
     data = b"%PDF-remove"
     app.import_file("read-only.pdf", io.BytesIO(data), len(data))
@@ -597,6 +652,9 @@ def test_removal_defers_disk_failure_and_reclaims_after_restart(staged_app, monk
     assert result["pending"] == [] and result["cleanup_deferred"] == 1
     assert source.read_bytes() == data
 
+    if remounted:
+        app.data["source_cleanup"][0]["identity"][0] += 1
+        app.save()
     restarted = server.Preview(app.state_dir, app.output_root)
     restarted.reclaim_startup_drafts()
     restarted.reclaim_startup_drafts()
@@ -896,6 +954,113 @@ def test_retry_book_registers_one_new_run_and_preserves_prior_evidence(submitted
     # A retry registered by the older server has a new copy but the same original import time.
     del retried["imported_at"]
     assert app.state()["batches"][-1]["tasks"][0]["imported_at"] == server.public_file(first)["imported_at"]
+
+
+def test_page_repair_http_deduplicates_and_resumes_the_same_candidate(submitted_books, monkeypatch):
+    from adapters import repair_mineru_pages
+
+    app, batch, (book, sibling), ((base, _), (other, _)), _, snapshot = submitted_books
+    raw, index = (base / "evidence/raw.zip").read_bytes(), (base / server.INDEX).read_bytes()
+    archive_hash = hashlib.sha256(raw).hexdigest()
+    pages = list(range(1, book["pages"] + 1))
+    original_report = {
+        "status": "needs-review", "validator": "mineru-pdf-package-validator", "source_sha256": book["sha256"],
+        "archive_sha256": archive_hash, "physical_page_count": book["pages"], "selected_pages": pages,
+        "checks": {"middle_json_physical_sequence": True, "source_sha256_still_matches": True,
+                   "empty_middle_pages_checked_against_source": False},
+        "failures": [{"code": "suspicious-empty-page", "page": pages[-1]}],
+    }
+    (base / server.REPORT).write_text(json.dumps(original_report))
+    previous = {path: path.read_bytes() for root in (base, other) for path in root.rglob("*") if path.is_file()}
+    checked = Event()
+    stop_requested = Event()
+    runs = []
+    finished = Event()
+
+    def worker(*, source, base, candidate, pages, source_sha256, repair_id, task_id, run_id, cancelled, progress):
+        runs.append((repair_id, candidate, pages, task_id, run_id))
+        progress("running", pages, pages)
+        checked.set()
+        if len(runs) == 1:
+            assert stop_requested.wait(5) and cancelled()
+            return None
+        archive = candidate / "evidence/raw.zip"
+        reader = candidate / server.INDEX
+        validation = candidate / server.REPORT
+        for path in (archive, reader, validation):
+            path.parent.mkdir(parents=True, exist_ok=True)
+        archive.write_bytes(raw)
+        reader.write_bytes(index)
+        receipt = {"status": "published", "pages": "all", "source_pdf": str(source),
+                   "source_pdf_sha256": source_sha256, "archive": str(archive), "archive_sha256": archive_hash,
+                   "markdown": str(reader), "images": [], "image_count": 0}
+        (archive.parent / "publication.json").write_text(json.dumps(receipt))
+        report = {**original_report, "status": "passed", "reader_markdown": str(reader), "failures": [], "asset_hashes": {},
+                  "index_sha256": hashlib.sha256(index).hexdigest(),
+                  "checks": {key: True for key in original_report["checks"]},
+                  "page_repair": {"id": repair_id, "task_id": task_id, "run_id": run_id,
+                                  "target_pages": pages, "resolved_pages": pages}}
+        validation.write_text(json.dumps(report))
+        return report
+
+    monkeypatch.setattr(repair_mineru_pages, "run_page_repair", worker)
+    save = app.save_page_repair
+
+    def track_terminal(task_id, record):
+        save(task_id, record)
+        if record["status"] in {"interrupted", "passed", "failed"}:
+            finished.set()
+
+    monkeypatch.setattr(app, "save_page_repair", track_terminal)
+
+    def repair_task(state):
+        return next(task for task in state["batches"][0]["tasks"] if task["id"] == book["id"])
+
+    with running(server.Server(0, app)) as port:
+        prefix = f"http://127.0.0.1:{port}{server.API}"
+
+        def post(action, task_id=book["id"]):
+            request = Request(prefix + action, json.dumps({"id": task_id}).encode(),
+                              headers={"Content-Type": "application/json"})
+            with urlopen(request, timeout=5) as response:
+                return json.load(response)
+
+        assert repair_task(app.state())["page_repair"]["pages"] == [pages[-1]]
+        with pytest.raises(HTTPError) as blocked:
+            post("page-repair", sibling["id"])
+        assert blocked.value.code == 409
+        repair_id = repair_task(post("page-repair"))["page_repair"]["id"]
+        assert checked.wait(5)
+        assert repair_task(post("page-repair"))["page_repair"]["id"] == repair_id
+        assert len(runs) == 1
+        with pytest.raises(HTTPError) as blocked:
+            post("retry-book")
+        assert blocked.value.code == 409
+        post("cancel-page-repair")
+        stop_requested.set()
+        assert finished.wait(5)
+        assert repair_task(app.state())["page_repair"]["status"] == "interrupted"
+        finished.clear()
+        snapshot["active"] = False
+        assert repair_task(post("page-repair"))["page_repair"]["id"] == repair_id
+        assert finished.wait(5)
+        assert runs[0] == runs[1]
+        assert repair_task(app.state())["status"] == "passed"
+        assert repair_task(post("page-repair"))["page_repair"]["id"] == repair_id
+        assert len(runs) == 2
+        result = prefix + "task/" + book["id"] + "/"
+        with urlopen(result + "report", timeout=5) as response:
+            assert json.load(response)["status"] == "needs-review"
+        with urlopen(result + "page-repair-report", timeout=5) as response:
+            assert json.load(response)["status"] == "passed"
+        with urlopen(result + "markdown", timeout=5) as response:
+            assert response.read() == index
+        assert app.export_readers([book["id"]])[0].markdown.read_bytes() == index
+
+    assert all(path.read_bytes() == original for path, original in previous.items())
+    assert repair_task(server.Preview(app.state_dir, app.output_root).state())["status"] == "passed"
+    (runs[-1][1] / server.INDEX).write_text("changed")
+    assert repair_task(app.state())["status"] == "needs-review"
 
 
 def test_delete_book_http_removes_only_owned_files_and_survives_restart(submitted_books):

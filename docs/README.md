@@ -15,7 +15,12 @@
 - migration：迁移映射与验证
 - archive：只读历史文档
 
-## 当前入口
+## 当前项目入口
+- [项目说明](project/项目说明.md)
+- [项目需求](requirements/说明.md)
+- [项目治理](governance/说明.md)
+
+## 当前产品入口
 - [Ebook Library R1 产品目标与总体方案](products/ebook-library/产品目标与总体解决方案R1.md)
 - [Ebook Library R1 数据模型与去重规则](products/ebook-library/数据模型与去重规则R1.md)
 - [应用工程入口](../apps/ebook-library/README.md)
@@ -26,5 +31,5 @@
 1. 每项业务语义只保留一份权威正文。
 2. docs 管理人类文档；工程目录保留可执行资产。
 3. 应用 README 说明开发、运行和测试，不复制完整产品需求。
-4. 迁移期间旧路径暂时保留，直到链接和权威审计完成。
+4. 已迁移文档以 docs 路径为权威；旧路径仅作为临时兼容符号链接。
 5. 候选决定不得写成已实现事实。

@@ -20,7 +20,7 @@
 
 只想清理读者副本里的失效图片链接？用 [清理 Markdown 图片链接 Skill](skills/clean-markdown-image-links/SKILL.md)，也可阅读[任务书](docs/references/Markdown图片链接清洗任务书.md)和[验收规范](docs/references/Markdown图片链接清洗验收规范.md)。默认只预览。
 
-已有提取后的扫描插图？用[扫描插图网页交付](docs/prompts/visual-assets/扫描插图网页交付.md)准备分批附件，让 EGO 中的网页处理原图，由本地验收交付件。
+已有提取后的扫描插图？用[扫描插图网页交付](skills/scan-illustrations/SKILL.md)准备分批附件，让 EGO 中的网页处理原图，由本地验收交付件。
 
 ## 下游战略探索（不属于当前转换项目范围）
 

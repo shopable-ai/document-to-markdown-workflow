@@ -116,3 +116,43 @@ preview/book_export.py 第 22 行将提示词路径固定为：
 - 其他 Tree 目录计数未变：tests 122、adapters 74、preview 25、workbench 42、contracts 53、workflows 11、skills 243。
 - 当前容器无法解析 github.com，不能进行本地 checkout、冲突检查和实际测试。此限制不等于代码测试失败，也不等于测试通过。
 - PR 描述中的 HEAD、Tree 统计和分支差异已按本节最新证据修正；PR 继续保持 Draft。
+
+## 9. main 后续四个提交的项目相关性与迁移保全
+
+### 9.1 变化来源
+
+功能分支的 merge-base 之后，main 增加了以下四个提交：
+
+- `d002be2e74e7bf1720468d2ea5efa869bf92040f`
+- `4667f8bae477e6a5a7e7d9493755c37f0791cad1`
+- `5d10abe2b5b6d6b0008dbe5a95d1312803ce81e3`
+- `c069a897920453aa4986aaa84056f117718eb1b7`
+
+提交主题是跨仓库知识资产权威与协作治理 R2。四个提交实际涉及三个路径：
+
+1. `skills/asset-deduplication/SKILL.md`：增加文件/来源资产去重与跨书语义知识去重的职责边界。
+2. `研究/知识资产平台/AI知识资产平台总体架构.md`：增加下游知识平台与当前转换工程的业务边界，以及 Ebook Library 仍处于 Draft PR 的状态说明。
+3. `研究/知识资产平台/知识资产完整生命周期.md`：增加 Ebook Library、当前转换仓库、VizTell、ai-life-system 的对象 Owner 与交接关系。
+
+### 9.2 与本项目的实际相关性
+
+这三项不是镜像站功能，也不是当前转换引擎的新实现；它们是当前仓库与 Ebook Library、VizTell、ai-life-system 的跨仓库数据和职责治理约束。对 Ebook Library 最关键的约束是：文件级 SHA-256/来源资产去重留在资源与资产层；跨书语义候选、CanonicalKnowledge 身份和关系裁决由 VizTell 管理。不能用文件名、文件哈希或语义相似度替代不同层级的对象身份。
+
+本轮另外读取了 VizTell main 的 `docs/AI原生知识系统/25_跨仓库知识资产权威与协作治理_R2.md`（767 行）。该文件自述为架构设计基线，并明确系统尚未通过真实语义 Benchmark；因此它可作为跨仓库 Owner/合同依据，不可写成这些系统已经全部实现。
+
+### 9.3 迁移冲突与本轮保全
+
+main 上的两个研究 Markdown 在功能分支中已迁移到 `docs/research/knowledge-assets/`，原路径变成 Git 符号链接。main 又修改旧原路径，因此后续同步时存在 modify-vs-symlink 的路径冲突风险。
+
+为避免语义丢失，本轮已将 main 新增的 R2 边界段落分别补入功能分支的权威目标：
+
+- `docs/research/knowledge-assets/AI知识资产平台总体架构.md`
+- `docs/research/knowledge-assets/知识资产完整生命周期.md`
+- `skills/asset-deduplication/SKILL.md`
+
+旧路径符号链接继续保留；没有合并 main，也没有删除或重建旧路径。后续本地同步时应以 docs 目标为迁移后的权威正文，解决旧路径冲突时保留兼容 symlink，并验证 main 新增内容已由目标文件完整承接。
+
+### 9.4 结论
+
+M5 的项目相关性不止是“整理 Markdown 文件”：必须保护文档迁移前后的权威内容，并保留跨仓库对象 Owner、数据交接和去重边界。当前已发现并保全 main 后续四个提交中的三项语义更新；分支同步、冲突解决和测试仍未执行。
+

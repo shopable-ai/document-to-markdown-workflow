@@ -23,7 +23,8 @@
 ## 当前产品入口
 - [Ebook Library R1 产品目标与总体方案](products/ebook-library/产品目标与总体解决方案R1.md)
 - [Ebook Library R1 数据模型与去重规则](products/ebook-library/数据模型与去重规则R1.md)
-- [应用工程入口](../apps/ebook-library/README.md)
+- [Ebook Library 应用工程入口](../apps/ebook-library/README.md)
+- [Document Conversion Workbench 应用边界入口](../apps/document-conversion-workbench/README.md)
 - [仓库结构与多应用边界](architecture/仓库结构与多应用边界R1.md)
 - [文档迁移清单](migration/文档迁移清单R1.md)
 

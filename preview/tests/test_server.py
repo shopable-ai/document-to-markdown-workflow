@@ -500,6 +500,7 @@ def test_published_progress_and_downloads_follow_current_dispatch(staged_app, mo
         snapshot.update(status="running", resumed_at=resumed_at)
         commit(resumed_at, [replayed], [])
         assert observe() == ("queued", None, False, False)
+        assert load_task()["stage"] == "pending-revalidation"
         write_json(root / "progress-current.json", {
             "status": "running", "registry_updated_at": resumed_at, "updated_at": "2026-12-06T00:03:03Z",
             "startup_revalidation": {"active_source": source, "active_started_at": replay_started, "finished_at": None},
@@ -556,6 +557,72 @@ def test_preview_starts_batch_with_valid_book_limit(staged_app, monkeypatch, req
         assert "--mineru-book-jobs" not in args
     reopened = server.Preview(app.state_dir, app.output_root)
     assert reopened.data["batches"][0]["book_jobs"] == chosen
+
+
+def test_waiting_batches_survive_restart_and_dispatch_in_order_without_an_http_client(staged_app, monkeypatch):
+    app = staged_app
+    registrations = {}
+    dispatched = []
+    launched = {}
+
+    def fake_launch(preview, batch):
+        name = batch["files"][0]["name"]
+        assert not any(record["active"] for record in registrations.values())
+        registrations[batch["run_id"]] = {
+            "run_id": batch["run_id"], "run_root": str(preview.root(batch)), "active": True,
+            "status": "running", "route": "mineru", "task_type": "pdf-collection",
+        }
+        dispatched.append(name)
+        launched[name].set()
+
+    monkeypatch.setattr(server.Preview, "launch", fake_launch)
+    monkeypatch.setattr(server.Preview, "registration", lambda _, batch: registrations.get(batch["run_id"], {}))
+    monkeypatch.setattr(server.Preview, "command", lambda _, action, run_id: registrations[run_id])
+    files = {}
+    for name in ("active.pdf", "next.pdf", "later.pdf", "withdraw.pdf", "unselected.pdf"):
+        data = f"%PDF-{name}".encode()
+        files[name] = app.import_file(name, io.BytesIO(data), len(data))["file"]["id"]
+        launched[name] = Event()
+
+    def request(port, endpoint, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = Request(f"http://127.0.0.1:{port}{server.API}{endpoint}", data=data,
+                      headers={"Content-Type": "application/json"})
+        with urlopen(req, timeout=10) as response:
+            return json.load(response)
+
+    with running(server.Server(0, app)) as port:
+        current, = request(port, "start", {"ids": [files["active.pdf"]]})["batches"]
+        _, queued = request(port, "start", {"ids": [files["next.pdf"]]})["batches"]
+        assert queued["status"] == "queued" and queued["phase"] == "waiting-for-dispatch"
+        assert queued["run_id"] is None and queued["can_cancel"] and not queued["can_resume"]
+        assert [task["status"] for task in queued["tasks"]] == ["queued"]
+        repeated = request(port, "start", {"ids": [files["next.pdf"]]})
+        assert [batch["id"] for batch in repeated["batches"]] == [current["id"], queued["id"]]
+        _, _, later = request(port, "start", {"ids": [files["later.pdf"]]})["batches"]
+        _, _, _, withdrawn = request(port, "start", {"ids": [files["withdraw.pdf"]]})["batches"]
+        state = request(port, "cancel", {"id": withdrawn["id"], "queued_only": True})
+        assert [file["name"] for file in state["pending"]] == ["unselected.pdf", "withdraw.pdf"]
+        assert [batch["id"] for batch in state["batches"]] == [current["id"], queued["id"], later["id"]]
+        assert dispatched == ["active.pdf"]
+
+    reopened = server.Preview(app.state_dir, app.output_root)
+    with running(server.Server(0, reopened)) as port:
+        assert [batch["status"] for batch in request(port, "state")["batches"]] == ["running", "queued", "queued"]
+        with reopened.lock:
+            registrations[current["run_id"]].update(status="completed", active=False)
+        assert launched["next.pdf"].wait(5)
+        assert dispatched == ["active.pdf", "next.pdf"]
+        next_batch = request(port, "state")["batches"][1]
+        assert next_batch["id"] == queued["id"] and next_batch["status"] == "running"
+        with pytest.raises(HTTPError) as error:
+            request(port, "cancel", {"id": queued["id"], "queued_only": True})
+        assert error.value.code == 409
+        assert json.load(error.value)["error"]["code"] == "already_dispatched"
+        with reopened.lock:
+            registrations[next_batch["run_id"]].update(status="failed", active=False)
+        assert launched["later.pdf"].wait(5)
+        assert dispatched == ["active.pdf", "next.pdf", "later.pdf"]
 
 
 @pytest.mark.parametrize("cores, memory, recommended, limit", [
@@ -956,6 +1023,191 @@ def test_retry_book_registers_one_new_run_and_preserves_prior_evidence(submitted
     assert app.state()["batches"][-1]["tasks"][0]["imported_at"] == server.public_file(first)["imported_at"]
 
 
+@pytest.mark.parametrize("deleted_sibling", [False, True])
+def test_retry_stopped_book_without_a_package_keeps_sibling_out_of_queue(submitted_books, monkeypatch, deleted_sibling):
+    app, original_batch, (book, sibling), artifacts, _, snapshot = submitted_books
+    package, _ = artifacts[0]
+    package.rename(package.with_name("unpublished-package"))
+    snapshot.update(status="paused")
+    launched = []
+    monkeypatch.setattr(app, "launch", launched.append)
+    body = {"id": book["id"]}
+
+    if deleted_sibling:
+        app.save(book_deletions={sibling["id"]: None})
+    batch, = app.state()["batches"]
+    assert batch["can_resume"] == (not deleted_sibling)
+    assert batch["tasks"][0]["package_path"] is None
+    assert batch["tasks"][0]["can_retry"] is True
+    retry = app.retry_book(body)
+    assert retry["batches"][0]["tasks"][1:] == batch["tasks"][1:]
+    assert app.retry_book(body) == retry
+    new, = launched
+    assert new["retry_of"] == book["id"]
+    assert new["run_id"] != original_batch["run_id"]
+    retried, = new["files"]
+    assert retried["sha256"] == book["sha256"]
+    assert app.source(retried).read_bytes() == app.source(book).read_bytes()
+
+
+def test_multi_book_resume_requires_whole_confirmed_list(submitted_books, monkeypatch):
+    app, owner, books, _, _, snapshot = submitted_books
+    ids = [book["id"] for book in books]
+    calls = []
+
+    def command(action, run_id):
+        if action == "status":
+            return snapshot
+        calls.append((action, run_id))
+        return {}
+
+    monkeypatch.setattr(app, "command", command)
+    for extra in ({}, {"confirmed_ids": ids[:1]}, {"confirmed_ids": [ids[0], ids[0]]}):
+        with pytest.raises(server.APIError, match="核对书单"):
+            app.control("resume", {"id": owner["id"], **extra})
+    assert not calls
+    app.control("resume", {"id": owner["id"], "confirmed_ids": ids})
+    assert calls == [("resume", owner["run_id"])]
+
+
+def test_mineru_attempt_summary_distinguishes_rechecks_and_failed_conversions(submitted_books):
+    app, owner, books, _, _, snapshot = submitted_books
+    journal = app.root(owner) / ".collection-attempts/timing.jsonl"
+    journal.parent.mkdir(exist_ok=True)
+    events = []
+    for index, book in enumerate(books):
+        for attempt in range(3):
+            converted = index == 1 or attempt == 0
+            events.append(json.dumps({
+                "source_path": str(app.source(book)), "timestamp": "2026-12-07T00:40:00Z",
+                "phase": "book-finished", "attempt": f"{index * 3 + attempt:032x}",
+                "details": {"started_at": "2026-12-07T00:39:00Z", "status": "failed" if index else "needs-review",
+                            "execution": "converted" if converted else "revalidated-existing"},
+            }))
+    journal.write_text("\n".join([*events, events[-1], ""]))
+    snapshot["resumed_at"] = snapshot["started_at"]
+    first, second = app.state()["batches"][0]["tasks"]
+    assert first["attempt_counts"] == {"converted": 1, "revalidated": 2, "failed": 0}
+    assert second["attempt_counts"] == {"converted": 3, "revalidated": 0, "failed": 3}
+    assert first["dispatched_at"] is second["dispatched_at"] is None
+
+
+def test_recovery_groups_basic_retries_and_respects_prior_queue(submitted_books, monkeypatch):
+    app, owner, books, artifacts, _, snapshot = submitted_books
+    app.concurrency_policy.update(max=2, recommended=2)
+    results = app.root(owner) / "results.json"
+    data = json.loads(results.read_bytes())
+    data["items"][0].update(status="failed", error="MinerU exited with code 1\nMissing materialized HTML image: fig3.png")
+    results.write_text(json.dumps(data))
+    artifacts[0][0].rename(artifacts[0][0].with_name("unpublished"))
+    report_path = artifacts[1][0] / server.REPORT
+    report = json.loads(report_path.read_bytes())
+    report["failures"] = [{"code": "suspicious-empty-page", "page": 1}]
+    report_path.write_text(json.dumps(report))
+    snapshot.update(status="running", active=True)
+    launched = []
+    monkeypatch.setattr(app, "launch", launched.append)
+    other = app.import_file("next.pdf", io.BytesIO(b"%PDF-next"), 9)["file"]
+    app.start({"ids": [other["id"]]})
+    request = {"ids": [book["id"] for book in books], "request_id": "a" * 32, "book_jobs": 2}
+    state = app.recover_books(request)
+    assert app.recover_books(request) == state
+    assert all(task["recovery"]["phase"] == "waiting" for task in state["batches"][0]["tasks"])
+    with pytest.raises(server.APIError, match="撤回"):
+        app.delete_book({"id": books[0]["id"]})
+    app.dispatch_next_batch()
+    assert not launched
+    snapshot.update(status="needs-review", active=False)
+    app.dispatch_next_batch()
+    assert launched[0]["files"][0]["id"] == other["id"]
+    app.dispatch_next_batch()
+    assert len(launched) == 2
+    retry = launched[1]
+    assert retry["mineru_tier"] == "basic" and retry["book_jobs"] == 2
+    assert [file["retry_of"] for file in retry["files"]] == request["ids"]
+    for previous, current in zip(books, retry["files"]):
+        assert app.retries()[previous["id"]] == current["id"]
+        assert app.source(current).read_bytes() == app.source(previous).read_bytes()
+    assert not app.pending_recoveries()
+    assert app.recover_books(request) == app.state()
+    assert len(launched) == 2
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_recovery_page_check_precedes_optional_single_retry(submitted_books, monkeypatch, fallback):
+    from adapters import repair_mineru_pages
+
+    app, owner, (book, sibling), ((base, _), _), _, _ = submitted_books
+    path = base / server.REPORT
+    report = json.loads(path.read_bytes())
+    report.update(archive_sha256=hashlib.sha256((base / "evidence/raw.zip").read_bytes()).hexdigest(),
+                  physical_page_count=1, selected_pages=[1], failures=[{"code": "suspicious-empty-page", "page": 1}],
+                  checks={"middle_json_physical_sequence": True, "source_sha256_still_matches": True,
+                          "empty_middle_pages_checked_against_source": False})
+    path.write_text(json.dumps(report))
+    repaired = Event()
+    release = Event()
+
+    def check(*, candidate, **kwargs):
+        assert kwargs["task_id"] == book["id"] and kwargs["pages"] == [1]
+        repaired.set()
+        assert release.wait(5)
+        result = candidate / server.REPORT
+        result.parent.mkdir(parents=True)
+        result.write_text(json.dumps(report))
+        return report
+
+    monkeypatch.setattr(repair_mineru_pages, "run_page_repair", check)
+    launched = []
+    monkeypatch.setattr(app, "launch", launched.append)
+    request = {"ids": [book["id"], sibling["id"]], "request_id": "f" * 32, "retry_after_repair": fallback}
+    app.recover_books(request)
+    app.cancel_recovery({**request, "ids": [sibling["id"]]})
+    app.dispatch_next_batch()
+    assert repaired.wait(5)
+    assert app.pending_recoveries()[book["id"]]["phase"] == "repairing"
+    other = app.import_file("next.pdf", io.BytesIO(b"%PDF-next"), 9)["file"]
+    assert app.start({"ids": [other["id"]]})["batches"][-1]["phase"] == "waiting-for-dispatch"
+    assert not launched
+    done = Event()
+    save = app.save_page_repair
+
+    def finished(*args):
+        save(*args)
+        done.set()
+
+    monkeypatch.setattr(app, "save_page_repair", finished)
+    release.set()
+    assert done.wait(5)
+    for _ in range(3):
+        app.dispatch_next_batch()
+    assert len(launched) == 1 + int(fallback)
+    if fallback:
+        assert launched[0]["retry_of"] == book["id"] and launched[0]["mineru_tier"] == "basic"
+    assert launched[-1]["files"][0]["id"] == other["id"]
+    assert not app.pending_recoveries() and sibling["id"] not in app.retries()
+
+
+def test_retry_history_skips_deleted_intermediate_attempt(submitted_books):
+    app, original_batch, (book, _), _, _, _ = submitted_books
+    middle = {**book, "id": "a" * 32}
+    latest = {**book, "id": "b" * 32}
+    middle_batch = {**app.new_batch([middle], 1), "retry_of": book["id"]}
+    latest_batch = {**app.new_batch([latest], 1), "retry_of": middle["id"]}
+    app.save(batches=[original_batch, middle_batch, latest_batch], book_deletions={middle["id"]: None})
+
+    state = app.state()
+    original_task = state["batches"][0]["tasks"][0]
+    assert original_task["superseded_by"] == latest["id"]
+    assert original_task["can_retry"] is False
+    assert app.retry_book({"id": book["id"]}) == state
+
+    app.save(book_deletions={middle["id"]: None, latest["id"]: None})
+    original_task = app.state()["batches"][0]["tasks"][0]
+    assert original_task["superseded_by"] is None
+    assert original_task["can_retry"] is True
+
+
 def test_page_repair_http_deduplicates_and_resumes_the_same_candidate(submitted_books, monkeypatch):
     from adapters import repair_mineru_pages
 
@@ -1153,6 +1405,79 @@ def test_partial_book_delete_is_retryable_and_refuses_replaced_targets(submitted
     moved.rename(log)
     assert restarted.delete_book(request)["cleanup_pending"] is False
     assert not log.exists() and not stage.exists() and not restarted.source(book).exists()
+
+
+def test_reader_revision_pins_download_preview_and_evidence_to_accepted_task(tmp_path, monkeypatch):
+    monkeypatch.setattr(server, "ROOT", tmp_path)
+    app = server.Preview(tmp_path / "state", tmp_path / "output")
+    package = app.output_root / "package"
+    task = {"id": "a" * 32, "name": "Book.pdf", "status": "passed", "report": True, "sha256": "b" * 64, "pages": 380}
+    monkeypatch.setattr(app, "result", lambda _: (task, package, {}))
+    baseline = b"# Original"
+    index = package / server.INDEX
+    index.parent.mkdir(parents=True)
+    index.write_bytes(baseline)
+    report = package / server.REPORT
+    report.parent.mkdir()
+    binding = {"run_id": "run", "id": "repair"}
+    report.write_text(json.dumps({"page_repair": binding, "archive_sha256": "c" * 64,
+                                  "index_sha256": hashlib.sha256(baseline).hexdigest()}))
+    files = {"index.md": b"![cover](images/cover.png)", "images/cover.png": b"cover"}
+    evidence = {
+        "archive_root": "revision", "source_pdf": {"sha256": task["sha256"], "physical_pages": 380},
+        "provenance": {"task_id": task["id"], "run_id": "run", "repair_id": "repair", "raw_zip_sha256": "c" * 64,
+                       "baseline_index_sha256": hashlib.sha256(baseline).hexdigest(),
+                       "report_sha256": hashlib.sha256(report.read_bytes()).hexdigest()},
+        "reader_files_sha256": {key: hashlib.sha256(data).hexdigest() for key, data in files.items()},
+    }
+    archive = tmp_path / "runs/revision.zip"
+    archive.parent.mkdir()
+    registration = app.state_dir / "reader-revisions" / (task["id"] + ".json")
+    registration.parent.mkdir()
+
+    def register():
+        with ZipFile(archive, "w") as bundle:
+            for key, data in files.items():
+                bundle.writestr("revision/reader/" + key, data)
+            bundle.writestr("revision/repair-evidence.json", json.dumps(evidence))
+            bundle.writestr("revision/REPORT.md", b"Scoped review")
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        registration.write_text(json.dumps({"archive": archive.name, "summary": "cover", "sha256": digest}))
+        return digest
+
+    assert server.reader_revision(app.state_dir, task, package) == (None, {})
+    version = register()
+    with running(server.Server(0, app)) as port:
+        url = f"http://127.0.0.1:{port}{server.API}task/{task['id']}/"
+        revised = url + "revision/" + version + "/"
+        for suffix, content in [("markdown", files["index.md"]), ("asset/images/cover.png", b"cover"),
+                                ("zip", archive.read_bytes()), ("report", b"Scoped review")]:
+            with urlopen(revised + suffix, timeout=5) as response:
+                assert response.read() == content
+        for blocked in [revised + "asset/REPORT.md", revised.replace(version, "0" * 64) + "zip"]:
+            with pytest.raises(HTTPError) as error:
+                urlopen(blocked, timeout=5)
+            assert error.value.code == 404
+        archive.write_bytes(b"changed")
+        with pytest.raises(HTTPError) as error:
+            urlopen(revised + "zip", timeout=5)
+        assert error.value.code == 404
+        with urlopen(url + "markdown", timeout=5) as response:
+            assert response.read() == baseline
+
+    def unavailable():
+        assert server.reader_revision(app.state_dir, task, package) == ({"status": "unavailable"}, {})
+
+    archive.unlink()
+    unavailable()
+    for field in ["task_id", "repair_id", "run_id", "raw_zip_sha256", "baseline_index_sha256", "report_sha256"]:
+        with monkeypatch.context() as patch:
+            patch.setitem(evidence["provenance"], field, "different")
+            register()
+            unavailable()
+    files["images/cover.png"] = b"changed"
+    register()
+    unavailable()
 
 
 def test_http_zip_repeated_export_and_disconnect_leave_no_server_copies(tmp_path, monkeypatch):

@@ -19,7 +19,7 @@ from workbench.single_book_server import APIError
 
 
 DEFAULT_DIRECTORY = Path.home() / "Downloads" / "电子书导出"
-PROMPT = Path(__file__).resolve().parents[1] / "prompts" / "ebook-md-电子书格式内容修复-完整版.md"
+PROMPT = Path(__file__).resolve().parents[1] / "prompts" / "ebook-md-电子书统一规范-R3.1.md"
 
 
 @dataclass(frozen=True)

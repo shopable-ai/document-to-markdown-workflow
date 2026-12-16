@@ -7,6 +7,7 @@ import subprocess
 import time
 import zipfile
 from pathlib import Path
+from threading import Barrier
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -258,6 +259,7 @@ def test_mixed_pdf_and_ebook_batch_routes_correctly(tmp_path, monkeypatch):
 
     monkeypatch.setattr(server, "source_facts", fake_pdf_facts)
     app = server.Preview(tmp_path / "state", tmp_path / "output")
+    app.save_storage_settings({"auto_reclaim_sources": False})
     commands = []
     monkeypatch.setattr(app, "command", lambda action, *args: commands.append((action, args)) or {"status": "queued"})
 
@@ -280,6 +282,46 @@ def test_mixed_pdf_and_ebook_batch_routes_correctly(tmp_path, monkeypatch):
 
     eb_records = app.read_ebook_state(batch)
     assert eb_records[txt_file["id"]]["status"] == "passed"
+
+    # The PDF manager has not registered. Retrying dispatch must not restart the ebook worker a second time.
+    launches = []
+    launch_ebooks = app._launch_ebooks
+
+    def record_launch(batch, *, resume=False):
+        launches.append(resume)
+        launch_ebooks(batch, resume=resume)
+
+    monkeypatch.setattr(app, "_launch_ebooks", record_launch)
+    app.control("resume", {"id": batch["id"], "confirmed_ids": [pdf_file["id"], txt_file["id"]]})
+    assert launches == [True] and [command[0] for command in commands] == ["start", "start"]
+    assert app.read_ebook_state(batch) == eb_records
+
+
+def test_explicit_batch_resume_skips_superseded_ebook_and_retries_other_failure(tmp_path):
+    app = server.Preview(tmp_path / "state", tmp_path / "output")
+    for i in range(2):
+        data = f"text {i}".encode()
+        app.import_file(f"{i}.txt", io.BytesIO(data), len(data))
+    books = app.data["pending"]
+    ids = [book["id"] for book in books]
+    original = app.new_batch(books, 1)
+    app.save(pending=[], batches=[original])
+    old = {"status": "failed", "reason": "previous failure"}
+    app.write_ebook_state(original, {key: old for key in ids})
+    app.retry_book({"id": ids[0]})
+    deadline = time.monotonic() + 10
+    while app.active_ebook_batches:
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+    assert app.state()["batches"][1]["tasks"][0]["status"] == "passed"
+    assert app.read_ebook_state(original) == {key: old for key in ids}
+    app.control("resume", {"id": original["id"], "confirmed_ids": ids})
+    while app.active_ebook_batches:
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+    records = app.read_ebook_state(original)
+    assert records[ids[0]] == old
+    assert records[ids[1]]["status"] == "passed"
 
 
 @pytest.mark.parametrize("digest_matches", [True, False], ids=["matching-sha256", "mismatched-sha256"])
@@ -349,6 +391,74 @@ def test_uploaded_markdown_device_change_after_restart(tmp_path, digest_matches)
         assert [task["id"] for task in tasks] == expected_ids
         assert tasks[-1]["status"] == "passed" and tasks[-1]["markdown"]
     assert {path: path.read_bytes() for path in retained} == before
+
+
+def test_five_book_recovery_survives_restart_and_continues_after_failure(tmp_path, monkeypatch):
+    app = server.Preview(tmp_path / "state", tmp_path / "output")
+    app.concurrency_policy.update(max=2)
+    for index in range(5):
+        content = f"# Sample {index}\n\nTest book.\n".encode()
+        app.import_file(f"{index}.md", io.BytesIO(content), len(content))
+    books = app.data["pending"]
+    ids = [book["id"] for book in books]
+    original = app.new_batch(books, 2)
+    app.save(pending=[], batches=[original])
+    app.write_ebook_state(original, {key: {"status": "failed"} for key in ids})
+    payload = {"ids": ids, "request_id": "a" * 32, "book_jobs": 2}
+    with running(server.Server(0, app)) as port:
+        with app.lock:
+            app.active_ebook_batches.add(original["id"])
+        request = Request(f"http://127.0.0.1:{port}{server.API}recover-books", json.dumps(payload).encode(),
+                          headers={"Content-Type": "application/json"})
+        with urlopen(request, timeout=5) as response:
+            tasks = json.load(response)["batches"][0]["tasks"]
+        assert len(tasks) == 5 and all(task["recovery"]["phase"] == "waiting" for task in tasks)
+        assert not app.retries()
+
+    reopened = server.Preview(app.state_dir, app.output_root)
+    reopened.concurrency_policy.update(max=2)
+    assert len(reopened.pending_recoveries()) == 5
+    reopened.source(books[0]).write_bytes(b"changed after submission")
+    convert = ebook_converter.convert_ebook_to_package
+    barrier = Barrier(2, timeout=5)
+
+    def checked_conversion(source, package, **kwargs):
+        barrier.wait()  # Each pair must actually overlap in the converter.
+        if source.name == "2.md":
+            raise ValueError("fixture conversion failed")
+        return convert(source, package, **kwargs)
+
+    monkeypatch.setattr(ebook_converter, "convert_ebook_to_package", checked_conversion)
+    with running(server.Server(0, reopened)):
+        deadline = time.monotonic() + 12
+        while reopened.pending_recoveries() or reopened.active_ebook_batches:
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+    state = reopened.recover_books(payload)
+    assert [len(item["tasks"]) for item in state["batches"]] == [5, 2, 2]
+    blocked = state["batches"][0]["tasks"][0]
+    assert blocked["recovery"]["phase"] == "blocked" and "更改" in blocked["recovery"]["reason"]
+    retried = [task for batch in state["batches"][1:] for task in batch["tasks"]]
+    assert [task["retry_of"] for task in retried] == ids[1:]
+    assert [task["status"] for task in retried] == ["passed", "failed", "passed", "passed"]
+    assert not reopened.data["source_cleanup"] and not reopened.pending_recoveries()
+
+
+def test_automatic_recovery_stops_after_one_retry(tmp_path):
+    app = server.Preview(tmp_path / "state", tmp_path / "output")
+    data = b"# Missing asset\n\n![figure](missing.png)\n"
+    task_id = app.import_file("example.md", io.BytesIO(data), len(data))["file"]["id"]
+    app.start({"ids": [task_id], "auto_recover": True})
+    deadline = time.monotonic() + 10
+    for _ in range(5):
+        while app.active_ebook_batches:
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        app.dispatch_next_batch()
+    original, retry = app.state()["batches"]
+    assert not original["auto_recover"] and not retry["auto_recover"]
+    assert retry["retry_of"] == task_id and retry["tasks"][0]["status"] == "needs-review"
+    assert not app.pending_recoveries()
 
 
 def test_markdown_with_missing_local_image_marks_needs_review(tmp_path):
@@ -428,6 +538,47 @@ def test_additional_formats_html_odt_rtf_doc_pptx_and_md_data_uri(tmp_path):
         assert task["markdown"] is True and task["report"] is True
     md_task = next(t for t in snapshot["batches"][0]["tasks"] if t["name"] == "embedded.md")
     assert md_task["asset_count"] == 1
+
+
+@pytest.mark.skipif(ebook_converter.pandoc_path() is None, reason="requires Pandoc")
+def test_epub_pandoc_accepts_unsigned_zip_data_descriptors(tmp_path):
+    class UnsignedZipStream(io.BytesIO):
+        def seek(self, *args):
+            raise OSError("stream cannot seek")
+
+        def write(self, data):
+            if len(data) == 16 and data.startswith(b"PK\x07\x08"):
+                data = data[4:]
+            return super().write(data)
+
+    original = tmp_path / "standard.epub"
+    make_epub(original)
+    stream = UnsignedZipStream()
+    expected = {}
+    with zipfile.ZipFile(original) as book, zipfile.ZipFile(stream, "w") as streamed:
+        for name in book.namelist():
+            expected[name] = book.read(name)
+            streamed.writestr(name, expected[name], compress_type=zipfile.ZIP_DEFLATED)
+    source = tmp_path / "streamed.epub"
+    payload = stream.getvalue()
+    source.write_bytes(payload)
+    with zipfile.ZipFile(source) as book:
+        assert all(entry.flag_bits & 8 for entry in book.infolist())
+        assert {name: book.read(name) for name in book.namelist()} == expected
+    digest = hashlib.sha256(payload).hexdigest()
+
+    package = tmp_path / "package"
+    report = ebook_converter.convert_ebook_to_package(
+        source, package, format_id="epub", source_sha256=digest,
+        original_name=source.name, unit_count=2, unit_label="章",
+    )
+
+    assert report["adapter"] == "pandoc-epub"
+    assert report["status"] == "passed"
+    assert report["source_sha256"] == digest
+    assert (package / "reader" / "index.md").is_file()
+    assert source.read_bytes() == payload
+    assert not list(tmp_path.glob(".ebook-stage-*"))
 
 
 @pytest.mark.skipif(ebook_converter.pandoc_path() is None, reason="requires Pandoc")

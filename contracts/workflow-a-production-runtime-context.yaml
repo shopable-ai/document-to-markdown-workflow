@@ -1,6 +1,6 @@
 contract: workflow-a-production-runtime-context
 id: workflow-a-production-runtime-context
-version: 1.11.0
+version: 1.12.0
 human_reference: contracts/CONTRACTS.md#contract-workflow-a-production-runtime-context
 lifecycle_status: active
 status: active
@@ -67,7 +67,15 @@ execution:
         dependencies: [pandoc, pdfinfo, pdftotext, pdftoppm]
         parse_profile: {tier: flash, ocr_mode: auto, offline: true}
         tier_override: {flag: '--mineru-tier', choices: [flash, basic], retained_on_resume: true}
-        preview_book_retry: {finding: suspicious-empty-page, tier: basic, ocr_mode: auto, offline: true}
+        preview_book_retry:
+          entrypoint: POST /api/preview/retry-book
+          eligibility: stopped-latest-attempt-with-verified-source-and-failure-or-review-or-unpackaged-interruption-in-multi-book-or-unresumable-batch
+          deduplication: follow-live-successors-across-deleted-intermediate-attempts
+          finding: suspicious-empty-page
+          conversion_error: 'Missing materialized HTML image:'
+          tier: basic
+          ocr_mode: auto
+          offline: true
         model_failure: report-missing-models-or-parse-failure-without-switching-routes
         scan_ocr: may-require-verified-local-models; quality-requires-separate-evidence
       scheduling:
@@ -76,6 +84,29 @@ execution:
         override_scope: managed-mineru-start; retained-on-resume; capped-by-ready-sources
         machine_local_lock: shared-across-managed-mineru-queues
         parallel_lease: one-exclusive-local-pdf-lease-for-the-parallel-queue
+      preview_submission:
+        entrypoint: POST /api/preview/start
+        auto_recover: opt-in-on-start-once-after-terminal-failure-or-review-never-inherited-by-retries
+        while_active: persist-new-batch-and-show-waiting-for-dispatch
+        dispatch: service-side-in-submission-order-after-prior-batch-stops
+        recovery: reload-persisted-waiting-batches-from-the-same-state-directory
+        withdraw: return-undispatched-sources-to-pending
+      preview_resume:
+        entrypoint: POST /api/preview/resume
+        single_source: resume-in-place-by-batch-id
+        multiple_sources: explicit-batch-action-with-id-and-confirmed_ids-matching-the-registered-source-order
+        ebook_worker: skip-superseded-attempts-and-reuse-verified-passed-packages
+        pdf_progress: distinguish-revalidation-of-existing-packages-from-conversion-queue
+      preview_recovery:
+        entrypoint: POST /api/preview/recover-books
+        withdraw: POST /api/preview/cancel-recovery
+        scope: latest-failed-or-needs-review-source-ids
+        persistence: request-id-and-per-source-plan-in-preview-state
+        dispatch: share-submission-order-with-new-batches-and-wait-for-stopped-writers
+        page_checks: parallel-across-distinct-collections-up-to-selected-book-jobs
+        retry_after_repair: optional-single-whole-book-retry-if-independent-result-still-needs-review
+        retries: group-by-engine-and-mineru-tier-up-to-selected-book-jobs
+        history: new-task-id-per-retry-with-link-to-prior-task-and-preserved-reports
       interrupted_stage_cleanup:
         trigger: managed-resume-with-verified-batch-and-attempt-ownership
         requires: collection-lock-and-confirmed-absence-of-residual-conversion-writers
@@ -100,6 +131,13 @@ execution:
         unresolved_content: needs-review
         acceptance: independent-whole-book-validation-of-unchanged-raw-zip-and-reader-projection-with-source-replay
         publish_scope: preview-single-book
+        reader_revision:
+          registration: <state-dir>/reader-revisions/<task-id>.json
+          archive: local-source-reviewed-zip-pinned-by-sha256
+          requires: [passed-page-repair, matching-source-and-pages, matching-task-run-and-repair, matching-raw-zip-report-and-baseline-index, matching-reader-files]
+          resources: GET /api/preview/task/<task-id>/revision/<archive-sha256>/{markdown,asset/<path>,report,zip}
+          evidence_scope: source-reviewed-edits-only
+          unavailable: keep-accepted-reader-and-its-report-accessible
       legacy_routes: explicit-selection-or-resume-existing-id; never-automatic-fallback
     epub:
       default_mode: native-epub

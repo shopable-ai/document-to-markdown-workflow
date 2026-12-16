@@ -22,7 +22,7 @@ from html.parser import HTMLParser
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote
 from xml.etree import ElementTree as ET
-from zipfile import BadZipFile, ZipFile
+from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
 
 try:
     import charset_normalizer
@@ -1103,6 +1103,21 @@ def _has_h1(markdown: str) -> bool:
     return False
 
 
+def _repack_epub_for_pandoc(source: Path, target: Path) -> None:
+    # A seekable ZIP writes sizes into local headers and needs no data descriptors.
+    with ZipFile(source) as original, ZipFile(target, "x", compression=ZIP_DEFLATED) as repacked:
+        check_zip_safety(original)
+        entries = original.infolist()
+        if len({entry.filename for entry in entries}) != len(entries):
+            raise ValueError("EPUB contains duplicate ZIP entry names")
+        repacked.writestr("mimetype", original.read("mimetype"), compress_type=ZIP_STORED)
+        for entry in entries:
+            if entry.filename == "mimetype" or entry.is_dir():
+                continue
+            with original.open(entry) as content, repacked.open(entry.filename, "w") as output:
+                shutil.copyfileobj(content, output)
+
+
 def _convert_via_pandoc_ast(
     input_path: Path,
     from_fmt: str,
@@ -1114,7 +1129,19 @@ def _convert_via_pandoc_ast(
 ) -> tuple[str, list[str]]:
     input_path = input_path.resolve()
     assets_dir = reader_dir / "assets"
-    ast_bytes = _run_pandoc(["--from=" + from_fmt, "--to=json", "--extract-media=media", str(input_path)], cwd=work_dir)
+    args = ["--from=" + from_fmt, "--to=json", "--extract-media=media"]
+    try:
+        ast_bytes = _run_pandoc([*args, str(input_path)], cwd=work_dir)
+    except RuntimeError as exc:
+        if from_fmt != "epub" or "getCompressedData can't find data descriptor signature" not in str(exc):
+            raise
+        repacked = work_dir / "repacked.epub"
+        try:
+            _repack_epub_for_pandoc(input_path, repacked)
+        except (BadZipFile, KeyError, OSError, ValueError) as error:
+            raise RuntimeError(f"{exc}. EPUB repack failed: {error}") from error
+        shutil.rmtree(work_dir / "media", ignore_errors=True)
+        ast_bytes = _run_pandoc([*args, str(repacked)], cwd=work_dir)
     ast = json.loads(ast_bytes)
     by_hash: dict[str, str] = {}
     used: set[str] = set()

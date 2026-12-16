@@ -85,7 +85,7 @@ async function checkDeletion(page, url, originals) {
   assert.equal(siblingBefore.status(), 200);
   const siblingHash = sha256(await siblingBefore.body());
   const deleteButton = page.getByRole('button', {name: '删除 ' + target.name + ' 的转换文件', exact: true});
-  await page.getByRole('button', {name: '查看 ' + sibling.name + ' 的详情', exact: true}).click();
+  await page.getByRole('group', {name: sibling.name, exact: true}).locator('.file-name').click();
   await expect(page.locator('#detailContent')).toContainText(sibling.name);
   await page.screenshot({path: path.join(root, 'before.png')});
   await deleteButton.click();

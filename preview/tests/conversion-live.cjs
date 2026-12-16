@@ -118,7 +118,7 @@ async function gate(page, row, id) {
 
 async function verifyResult(page, task) {
   const row = rowFor(page, task.id);
-  await row.locator('[data-open-row]').click();
+  await row.locator('.file-name').click();
   await expect(row.getByRole('img', {name: '验收通过'})).toBeVisible();
   await expect(row.locator('.page-count')).toHaveText(task.pages + ' / ' + task.pages + ' 页');
   await expect(row.locator('progress')).toHaveCount(0);
@@ -227,7 +227,7 @@ async function main() {
     }
     await page.locator('#startButton').click();
     const row = rowFor(page, scan);
-    await row.locator('[data-open-row]').click();
+    await row.locator('.file-name').click();
     await expect(row).toHaveAttribute('aria-description', '转换中', {timeout});
     const active = await state();
     assert.equal(taskFor(active, native).status, 'queued');
@@ -291,7 +291,7 @@ async function main() {
     assert.equal(taskFor(switched, scan).status, 'passed');
     if (nativeTask.status === 'running' && nativeTask.processed_pages === null) {
       assert.equal(nativeTask.processing_window, null);
-      await nativeRow.locator('[data-open-row]').click();
+      await nativeRow.locator('.file-name').click();
       await expect(nativeRow.locator('.page-count')).toHaveText('— / ' + nativeTask.pages + ' 页');
       await expect(nativeRow.locator('progress, [role=progressbar]')).toHaveCount(0);
       await expect(detail(page, '当前阶段')).toHaveText('正在解析，页段暂缺');

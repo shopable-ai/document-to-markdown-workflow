@@ -29,7 +29,6 @@ const iconPaths = {
   refresh: '<path d="M20 7v5h-5M4 17v-5h5"/><path d="M5.6 9A7 7 0 0 1 18 6l2 6M4 12l2 6a7 7 0 0 0 12.4-3"/>',
   play: '<path d="M7 4.5 19 12 7 19.5Z" fill="currentColor"/>',
   pageRepair: '<path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V10zM13 3v7h7"/><path d="M11 12h2v4h-2zm0 5.5h2v2h-2z" fill="currentColor" stroke="none"/>',
-  latest: '<path d="M4 12h12m-5-5 5 5-5 5m9-12v14"/>',
   info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01"/>'
 };
 function icon(name, size = 18) {
@@ -122,7 +121,7 @@ if (!offlineFile) {
 const icons = {
   brandMark: "fileText", searchIcon: "search", settingsButton: "sliders", uploadIcon: "filePlus",
   exportButton: "download", cleanupButton: "trash", openNewWindowButton: "external", modalClose: "x", settingsClose: "x",
-  pageRepairButton: "pageRepair", detailPageRepairButton: "pageRepair", detailLatestAttemptButton: "latest"
+  pageRepairButton: "pageRepair", detailPageRepairButton: "pageRepair"
 };
 for (const [id, name] of Object.entries(icons)) $("#" + id).innerHTML = icon(name);
 const navIcons = { home: "home", new: "plusSquare", tasks: "layers", outputs: "folder", settings: "settings", help: "help" };
@@ -170,17 +169,14 @@ const checkedFor = (task) => task.status === "pending" ? state.checked : exportC
 const hasResultDirectory = (task) => !!task?.package_path && resultStatuses.has(task.status);
 const canOpenDirectory = (task) => state.online && !state.busy && hasResultDirectory(task);
 const statusText = (status) => labels[status] || labels.unknown;
-const latestAttemptLabel = "查看最新尝试";
-const latestZipLabel = "下载最新通过版 ZIP";
-const supersededReason = "此记录已有后续重转，请查看最新尝试。";
 const resumeHint = "只续跑这本书，沿用原任务和转换设置。";
 const bookRetryHint = (task) => (isPdfTask(task) ? "从第 1 页重新解析整本 PDF。" : "单独重新转换这本书。") +
   (task.report ? "保留原结果和验收报告。" : "新建任务并保留本次记录。");
 const pageRepairFor = (task) => isPdfTask(task) ? task.page_repair : null;
 const pageRepairActive = (repair) => repair?.status === "running" || repair?.status === "validating";
 const recoveryQueued = (task) => ["waiting", "retry", "repairing"].includes(task?.recovery?.phase);
-const canRecover = (task) => state.snapshot.capabilities?.recovery_queue && !recoveryQueued(task)
-  && ["retry", "repair"].includes(task.recovery_action) && taskGroup(task) === "review";
+const canRecover = (task) => state.snapshot.capabilities?.recovery_queue &&
+  ["retry", "repair"].includes(task?.recovery_action) && taskGroup(task) === "review";
 const retryOrigin = (task) => task.retry_of || task.batch?.retry_of;
 const pageRepairAction = (repair) => repair?.status === "interrupted" ? "继续处理异常页" :
   repair?.status === "failed" ? "重试处理异常页" : "处理异常页";
@@ -192,11 +188,10 @@ function pageRepairBlockReason(task) {
   const repair = pageRepairFor(task);
   if (!state.online) return "请等待本机服务恢复连接。";
   if (state.busy) return "正在处理请求。";
-  if (task?.superseded_by) return supersededReason;
   if (!repair) return "所选记录没有可核查的异常页范围。";
   if (pageRepairActive(repair)) return pageRepairLabels[repair.status] + "。";
-  if (state.tasks.some(recoveryQueued)) return "异常处理已排队。";
-  if (state.snapshot.batches.some(batch => activeStatuses.has(batch.status))) return "批次运行中，可用「处理异常」加入队列。";
+  if (state.tasks.some(recoveryQueued)) return "修复任务已排队，可在「进行中」查看。";
+  if (state.snapshot.batches.some(batch => activeStatuses.has(batch.status))) return "批次运行中，结束后可手动核查。";
   if (state.snapshot.page_repair_active) return "已有异常页正在核查，请等待完成或停止。";
   if (!repair.can_start || !repair.pages.length) return repair.reason || "当前记录暂不可提交异常页处理。";
   return "";
@@ -223,20 +218,22 @@ function renderPageRepairButton(button, hidden, repair, reason) {
 
 function renderPageRepair(task) {
   const repair = pageRepairFor(task);
-  const history = canPreview(latestAttempt(task));
   const active = pageRepairActive(repair);
   const reason = pageRepairBlockReason(task);
   const top = $("#pageRepairButton");
-  renderPageRepairButton(top, offlineFile || history || (repair ? repair.status === "passed" : !(isPdfTask(task) && task.report && task.status !== "passed")), repair, reason);
+  const queued = recoveryQueued(task);
+  const hideManual = queued || (canRecover(task) && !!reason);
+  const showTop = repair ? repair.status !== "passed" : isPdfTask(task) && task.report && task.status !== "passed";
+  renderPageRepairButton(top, offlineFile || hideManual || !showTop, repair, reason);
   $("#pageRepairBlockReason").hidden = top.hidden || !reason;
   setText("#pageRepairBlockReason", reason);
 
-  $("#pageRepairDetails").hidden = !repair || history;
+  $("#pageRepairDetails").hidden = !repair;
   const report = $("#pageRepairReportLink");
   report.hidden = !state.online || !repair?.report || repair.status === "passed";
   if (report.hidden) report.removeAttribute("href");
   else report.href = taskUrl(task, "page-repair-report");
-  renderPageRepairButton($("#detailPageRepairButton"), !repair?.can_start || active, repair, reason);
+  renderPageRepairButton($("#detailPageRepairButton"), hideManual || !repair?.can_start || active, repair, reason);
   if (!repair) return;
   setText("#pageRepairProgress", pageRepairLabels[repair.status] + " · " + pageRepairProgress(repair));
   setText("#pageRepairScope", pageRepairScope(repair));
@@ -252,7 +249,7 @@ function renderPageRepair(task) {
   setText("#pageRepairResolved", "已处理的物理页 " + otherResolved.join("、"));
   $("#pageRepairId").hidden = !repair.id;
   setText("#pageRepairId", "异常页处理记录 " + (repair.id || ""));
-  const detailReason = repair.reason || (!active && !repair.can_start && repair.status !== "passed" ? reason : "");
+  const detailReason = repair.reason || (!active && !hideManual && !repair.can_start && repair.status !== "passed" ? reason : "");
   $("#pageRepairReason").hidden = !detailReason;
   setText("#pageRepairReason", detailReason);
   $("#stopPageRepairButton").hidden = !active;
@@ -268,11 +265,8 @@ function recoveryAction(task) {
 
 function recoveryBlockReason() {
   if (!state.online) return "请等待本机服务恢复连接。";
-  if (state.tasks.some(recoveryQueued)) return "异常处理已排队。";
+  if (state.tasks.some(recoveryQueued)) return "修复任务已排队，可在「进行中」查看。";
   if (state.snapshot.page_repair_active) return "正在核查异常页，请等待完成或停止。";
-  if (state.snapshot.capabilities?.recovery_queue && state.snapshot.batches.some(batch => activeStatuses.has(batch.status))) {
-    return "批次运行中，可用「处理异常」加入队列。";
-  }
   if (state.snapshot.batches.some((batch) => activeStatuses.has(batch.status))) return "已有批次在运行或排队，请等待结束。";
   return state.busy ? "正在处理请求。" : "";
 }
@@ -283,12 +277,11 @@ function taskRecoveryWaiting(task) {
 }
 
 const taskRecoveryWaitingNote = "原批次仍在运行，结束后可恢复。";
-const recoveryWaitingNote = (task) => canRecover(task) ? "可先加入异常处理队列，原批次结束后自动开始。" : taskRecoveryWaitingNote;
+const recoveryWaitingNote = (task) => canRecover(task) ? "可先加入修复队列，原批次结束后自动开始。" : taskRecoveryWaitingNote;
 
 function batchResumeBlockReason(task, recoveryBlocked = recoveryBlockReason()) {
   const batch = task?.batch;
   if (batch?.resume_blocked_by_deletion) return "该批次已启动单本文件清理，无法续跑";
-  if (task?.superseded_by) return supersededReason;
   if (recoveryBlocked) return recoveryBlocked;
   if (!batch) return "选择可续跑批次中的文件。";
   return batch.can_resume ? "" : "原批次当前无法续跑。";
@@ -300,7 +293,7 @@ function renderDetailRecovery(task, blocked) {
   const waiting = taskRecoveryWaiting(task);
   const reason = waiting && state.online ? recoveryWaitingNote(task) : (action || waiting) ? blocked : "";
   const button = $("#detailRecoveryButton");
-  $("#detailRecovery").hidden = !hint && !reason;
+  $("#detailRecovery").hidden = (!hint && !reason) || (!!reason && canRecover(task));
   setIconHidden(button, !action);
   button.disabled = !action || !!reason;
   if (action === "retry" && isPdfTask(task)) button.setAttribute("aria-haspopup", "dialog");
@@ -371,44 +364,23 @@ function renderDeletionDialog() {
 }
 
 function taskGroup(task) {
-  if (task.history_cleared || task.superseded_by) return "hidden";
+  if (task.history_cleared) return "hidden";
   if (task.status === "pending") return "pending";
   if (recoveryQueued(task)) return "processing";
   if (task.status === "passed") return "completed";
   return activeStatuses.has(task.status) || task.status === "awaiting-validation" ? "processing" : "review";
 }
 
-function latestAttempt(task) {
-  if (!task?.superseded_by) return null;
-  const source = task.sha256;
-  const visited = new Set();
-  while (task?.superseded_by) {
-    if (visited.has(task.id)) return null;
-    visited.add(task.id);
-    task = state.tasks.find((item) => item.id === task.superseded_by);
-    if (source && task?.sha256 !== source) return null;
-  }
-  return task || null;
-}
-
-function zipTaskFor(task) {
-  const latest = latestAttempt(task);
-  if (canPreview(latest)) return latest;
-  return canPreview(task) ? task : null;
-}
-
 function taskStatusLabel(task) {
+  if (recoveryQueued(task)) return pageRepairActive(pageRepairFor(task)) ? "核查中" : "排队中";
   if (task.stage === "pending-revalidation") return "待复验";
   if (task.stage === "revalidating") return "复验中";
   return statusText(task.status);
 }
 
 function statusBadge(task) {
-  if (canPreview(latestAttempt(task))) return '<span class="status-pill status-idle">历史</span>';
-  if (recoveryQueued(task)) return '<span class="status-pill status-processing">' +
-    (pageRepairActive(pageRepairFor(task)) ? "核查中" : "排队中") + '</span>';
-  const kind = { pending: "idle", failed: "failed", passed: "accepted" }[task.status]
-    || (taskGroup(task) === "processing" ? "processing" : "review");
+  const kind = taskGroup(task) === "processing" ? "processing" :
+    { pending: "idle", failed: "failed", passed: "accepted" }[task.status] || "review";
   const glyph = kind === "failed" || kind === "review" ? icon("alert", 12) : "";
   return '<span class="status-pill status-' + kind + '">' + glyph + taskStatusLabel(task) + "</span>";
 }
@@ -666,8 +638,7 @@ const recoverDialog = $("#recoverBooksDialog");
 const workbenchTitle = document.title;
 let recoveryPlan = [];
 
-function recoveryTargets() {
-  const visible = visibleTasks().filter(canRecover);
+function recoveryTargets(visible) {
   if (!exportChecked.size && !state.checked.size) return visible;
   return visible.filter(task => exportChecked.has(task.id));
 }
@@ -699,13 +670,13 @@ function renderRecoverySummary(enabled) {
   const passed = tasks.filter(task => task.status === "passed").length;
   const cancelled = tasks.filter(task => task.recovery.phase === "cancelled" || task.status === "cancelled").length;
   const remaining = tasks.length - active.length - passed - cancelled;
-  const summary = [active.length ? "异常处理" : "上次异常处理已结束", "通过 " + passed + " / " + tasks.length + " 本"];
+  const summary = [active.length ? "一次性修复" : "上次修复已结束", "通过 " + passed + " / " + tasks.length + " 本"];
   if (active.length > waiting.length) summary.push("处理中 " + (active.length - waiting.length) + " 本");
   if (waiting.length) summary.push("排队 " + waiting.length + " 本");
-  if (remaining) summary.push("仍异常 " + remaining + " 本");
+  if (remaining) summary.push("仍异常 " + remaining + " 本，请到「异常」查看");
   if (cancelled) summary.push("已撤回或停止 " + cancelled + " 本");
   setText("#recoveryStatus", summary.join(" · "));
-  const title = active.length ? "异常处理剩余 " + active.length + " 本" : "异常处理结束，已通过 " + passed + "/" + tasks.length;
+  const title = active.length ? "修复剩余 " + active.length + " 本" : "修复结束，已通过 " + passed + "/" + tasks.length;
   document.title = title + " · " + workbenchTitle;
   const withdraw = $("#cancelRecovery");
   withdraw.hidden = !waiting.includes(selectedTask());
@@ -718,16 +689,19 @@ function recoveryScope(task) {
 
 function renderRecoveryControls(enabled) {
   const supported = state.snapshot.capabilities?.recovery_queue;
-  const targets = supported ? recoveryTargets() : [];
+  const visible = supported ? visibleTasks().filter(canRecover) : [];
+  const targets = recoveryTargets(visible);
   const button = $("#recoverBooksButton");
-  button.hidden = !targets.length;
-  button.disabled = !enabled;
+  button.hidden = !visible.length;
+  button.disabled = !enabled || !targets.length;
   const selected = targets.some(task => exportChecked.has(task.id));
-  setText("#recoverBooksButton", "处理异常 · " + (selected ? "已选 " : "列表内 ") + targets.length + " 本");
+  const scope = targets.length ? (selected ? "已选 " : "列表内 ") + targets.length + " 本" : "请勾选异常书目";
+  setText("#recoverBooksButton", "一次性修复 · " + scope);
+  for (const action of $$("[data-recover-row]", $("#taskRows"))) action.disabled = !enabled;
   $("#autoRecoverOption").hidden = !supported || !state.snapshot.pending.length;
   $("#autoRecover").disabled = !enabled;
   if (recoverDialog.open) {
-    const current = new Set(targets.map(recoveryScope));
+    const current = new Set(visible.map(recoveryScope));
     const changed = recoveryPlan.some(task => !current.has(recoveryScope(task)));
     $("#recoveryChanged").hidden = !changed;
     $("#confirmRecoverBooks").disabled = !enabled || changed;
@@ -735,13 +709,16 @@ function renderRecoveryControls(enabled) {
   renderRecoverySummary(enabled);
 }
 
-$("#recoverBooksButton").addEventListener("click", () => {
-  recoveryPlan = recoveryTargets();
+function requestRecovery(taskId) {
+  if (!state.online || state.busy) return;
+  const visible = visibleTasks().filter(canRecover);
+  recoveryPlan = taskId ? visible.filter(task => task.id === taskId) : recoveryTargets(visible);
   if (!recoveryPlan.length) return;
   const count = recoveryPlan.filter(task => task.recovery_action === "repair").length;
   const limit = Number(bookJobs.value) || 1;
   const scope = recoveryPlan.some(task => exportChecked.has(task.id)) ? "已勾选" : "当前列表可处理";
-  setText("#recoverBooksScope", scope + " " + recoveryPlan.length + " 本，核查异常页 " + count + " 本，直接重转 " +
+  setText("#recoverBooksTitle", taskId ? (count ? "修复这本书" : "重转这本书") : "一次性修复");
+  setText("#recoverBooksScope", taskId ? "只处理下方这本书。" : scope + " " + recoveryPlan.length + " 本，核查异常页 " + count + " 本，直接重转 " +
     (recoveryPlan.length - count) + " 本。最多同时处理 " + Math.min(limit, recoveryPlan.length) + " 本。");
   $("#recoverBooksList").innerHTML = recoveryPlan.map(task => {
     const action = task.recovery_action === "repair" ? "核查第 " + task.page_repair.pages.join("、") + " 页"
@@ -751,10 +728,12 @@ $("#recoverBooksButton").addEventListener("click", () => {
   $("#retryAfterRepairOption").hidden = !count;
   recoverDialog.showModal();
   renderRecoveryControls(state.online && !state.busy);
-});
+}
+
+$("#recoverBooksButton").addEventListener("click", () => requestRecovery());
 
 $("#confirmRecoverBooks").addEventListener("click", () => {
-  if (!recoverDialog.open || !state.online || state.busy) return;
+  if (!recoverDialog.open || $("#confirmRecoverBooks").disabled || !state.online || state.busy) return;
   const ids = recoveryPlan.map(task => task.id);
   const policy = concurrencyPolicy();
   const requestId = crypto.randomUUID().replaceAll("-", "");
@@ -768,7 +747,7 @@ $("#confirmRecoverBooks").addEventListener("click", () => {
     if (state.filter === "review") state.filter = "all";
     sync(result, accepted[0]?.id);
     const skipped = ids.length - accepted.length;
-    toast("已加入异常处理队列 " + accepted.length + " 本。" + (skipped ? "状态已变化，跳过 " + skipped + " 本。" : ""), skipped > 0);
+    toast("已加入修复队列 " + accepted.length + " 本，可在「进行中」查看。" + (skipped ? "状态已变化，跳过 " + skipped + " 本。" : ""), skipped > 0);
   });
 });
 
@@ -784,8 +763,6 @@ $("#cancelRecovery").addEventListener("click", () => {
 
 function renderControls() {
   const task = selectedTask();
-  const zipTask = zipTaskFor(task);
-  const latestZip = zipTask && zipTask !== task;
   const active = activeBatch();
   const waitingBatches = state.snapshot.batches.filter(waitingForDispatch);
   const waitingCount = waitingBatches.reduce((count, batch) => count + batch.tasks.length, 0);
@@ -824,7 +801,7 @@ function renderControls() {
     ? "将 " + (selectedCount || pendingCount) + " 个文件加入队列"
     : "提交 " + (selectedCount || pendingCount) + " 个文件";
   setText("#startButton", enqueue ? "加入队列" : "开始转换");
-  if (onlyRecoveries) startButton.title = "请勾选待提交文件。异常书目可用「处理异常」。";
+  if (onlyRecoveries) startButton.title = "请勾选待提交文件。异常书目可用「一次性修复」。";
   renderBookConcurrency(!enabled || !!checkingPages || (enqueue && pendingCount === 0 && !state.tasks.some(canRecover)));
   const cancellable = cancellableBatch();
   $("#cancelButton").disabled = !enabled || !cancellable?.can_cancel;
@@ -843,7 +820,8 @@ function renderControls() {
   if (resumeBlocked) resume.title = resumeBlocked;
   else resume.removeAttribute("title");
   setIconLabel(resume, label, batchSize > 1 ? "查看原批次书单并确认续跑" : resumeHint);
-  $("#resumeBlockReason").hidden = !batch || !resumeBlocked;
+  $("#resumeBlockReason").hidden = !batch || !resumeBlocked || recoveryQueued(task) ||
+    (canRecover(task) && !batch.resume_blocked_by_deletion);
   setText("#resumeBlockReason", resumeBlocked);
   $$("[data-resume-row], [data-retry-row]", $("#taskRows")).forEach((button) => {
     button.disabled = !!recoveryBlocked;
@@ -883,11 +861,10 @@ function renderControls() {
   const checkedCount = chosenNonPending().length;
   setText("#exportCount", checkedCount ? "已选 " + checkedCount + " 本" : "");
   $("#openNewWindowButton").disabled = !state.online || !canPreview(task);
-  $("#downloadZipButton").disabled = !state.online || !zipTask;
-  setText("#zipLabel", latestZip ? latestZipLabel : task?.reader_revision ? "导出通过版 ZIP" : "导出 ZIP");
-  $("#downloadZipButton").classList.toggle("primary", !!latestZip || !exportAvailable());
-  if (latestZip) setText("#resultNote", "通过版 ZIP 来自这本书的最新尝试。");
-  else if (task?.reader_revision) setText("#resultNote", "结果目录和批量导出使用通过版。");
+  $("#downloadZipButton").disabled = !state.online || !canPreview(task);
+  setText("#zipLabel", task?.reader_revision ? "导出通过版 ZIP" : "导出 ZIP");
+  $("#downloadZipButton").classList.toggle("primary", !exportAvailable());
+  if (task?.reader_revision) setText("#resultNote", "结果目录和批量导出使用通过版。");
   else if (!offlineFile) setText("#resultNote", exportAvailable()
     ? "勾选已验收的电子书，即可从列表批量导出。" : "独立验收通过后即可预览 Markdown 和导出读者 ZIP。");
   $("#openDirectoryButton").disabled = !canOpenDirectory(task);
@@ -920,7 +897,7 @@ function renderControls() {
     const phase = repeatedPhase ? "" : phases[batchPhase] || batchPhase;
     const waiting = pendingCount ? " · 另有 " + pendingCount + " 本待提交" : "";
     const resumeNote = displayedBatch.resume_blocked_by_deletion ? "原批次无法续跑" : "";
-    const batchLabel = (active || waitingForDispatch(displayedBatch) ? "当前批次" : task?.superseded_by ? "历史批次" : "所选批次") + " " +
+    const batchLabel = (active || waitingForDispatch(displayedBatch) ? "当前批次" : "所选批次") + " " +
       (repairedBatchPassed ? "通过" : statusText(displayedBatch.status));
     const concurrency = state.online ? batchConcurrencyText(active?.concurrency) : "";
     const runningTask = active?.tasks?.find((item) => item.status === "running" || item.status === "awaiting-validation");
@@ -943,7 +920,7 @@ function preserveRowFocus(updateRows) {
   const focus = document.activeElement;
   const row = focus?.closest("[data-row-id]");
   const selector = row && ["[data-select-id]", "[data-resume-row]", "[data-retry-row]",
-    "[data-page-repair-row]", "[data-latest-attempt-row]", "[data-restore-hidden]", "[data-download-row]",
+    "[data-page-repair-row]", "[data-recover-row]", "[data-restore-hidden]", "[data-download-row]",
     "[data-open-folder]", "[data-delete-book]"].find((item) => focus.matches(item));
   updateRows();
   if (!row) return;
@@ -971,6 +948,16 @@ function attemptSummary(task) {
   return parts.join(" · ");
 }
 
+function emptyTaskMessage() {
+  if (state.search) return "<strong>没有找到匹配的任务</strong>可调整筛选或搜索条件。";
+  if (state.filter === "review") {
+    const active = state.tasks.filter(task => task.recovery && taskGroup(task) === "processing");
+    const note = active.length ? active.length + " 本已提交修复，可在「进行中」查看进度。" : "";
+    return "<strong>当前没有待处理的异常</strong>" + note;
+  }
+  return state.tasks.length ? "<strong>当前筛选下暂无任务</strong>可调整筛选或搜索条件。" : "<strong>暂无任务</strong>";
+}
+
 function renderRows() {
   const tasks = visibleTasks();
   const counts = { all: 0, pending: 0, processing: 0, completed: 0, review: 0, hidden: 0 };
@@ -980,7 +967,7 @@ function renderRows() {
     const key = button.dataset.filter;
     button.setAttribute("aria-pressed", String(state.filter === key));
     button.textContent = filters[key] + " " + counts[key];
-    if (key === "hidden") button.hidden = !counts.hidden && state.filter !== key;
+    if (key === "hidden") button.hidden = !counts[key] && state.filter !== key;
   });
   setText("#navTaskCount", String(counts.all));
   preserveRowFocus(() => {
@@ -1003,7 +990,8 @@ function renderRows() {
         pending ? "移除待提交文件 " + name : cleanupLabel + " " + name + " 的转换文件";
       const remove = '<button type="button" class="row-icon delete-action" data-delete-book="' + id + '" data-delete-ready="' + ready +
         '" title="' + deleteTitle + '" aria-haspopup="dialog" aria-label="' + deleteLabel + '"' + (state.busy ? ' disabled' : '') + '>' + icon("trash", 18) + '</button>';
-      const review = taskGroup(task) === "review";
+      const group = taskGroup(task);
+      const review = group === "review";
       const activeRunning = task.status === "running" || task.status === "awaiting-validation";
       const progressClass = task.status === "passed" ? " progress-accepted"
         : review ? " progress-review"
@@ -1015,20 +1003,22 @@ function renderRows() {
       const formatLabel = formatLabels[formatStatus];
       const repair = pageRepairFor(task);
       const repairStatus = repair && !["ready", "passed"].includes(repair.status) ? pageRepairLabels[repair.status] : "";
-      const latestPassed = canPreview(latestAttempt(task));
-      const historyNote = latestPassed ? "最新尝试已通过" : task.superseded_by ? "历史尝试 · 已有后续重转" : "";
+      const recoverable = canRecover(task);
       const recovery = recoveryAction(task);
       const recoveryReason = state.online && taskRecoveryWaiting(task) ? recoveryWaitingNote(task) : "";
       const recoveryNoteText = recoveryTaskNote(task);
-      const description = latestPassed ? historyNote + " · 历史记录，当时" + statusText(task.status)
-        : [taskStatusLabel(task), historyNote, repairStatus, formatLabel, recoveryReason, recoveryNoteText].filter(Boolean).join(' · ');
-      const noteText = historyNote || recoveryNoteText || (repairStatus ? repairStatus + " · " + pageRepairProgress(repair) : review ? rowFailureReason(task) :
-        isPdfTask(task) && retryOrigin(task) && taskGroup(task) === "processing" ? "整本重转 · 本次进度" : "");
-      const note = formatLabel && !historyNote ? '<span class="row-file-note format-status" data-status="' + escapeHtml(formatStatus) + '">' + formatLabel + '</span>' :
-        noteText ? '<span class="row-file-note' + (latestPassed ? ' latest-passed' : '') + '" title="' + escapeHtml(noteText) + '">' + escapeHtml(noteText) + '</span>' : '';
+      const description = [taskStatusLabel(task), repairStatus, formatLabel, recoveryReason, recoveryNoteText].filter(Boolean).join(' · ');
+      const noteText = recoveryNoteText || (repairStatus ? repairStatus + " · " + pageRepairProgress(repair) : review ? rowFailureReason(task) :
+        isPdfTask(task) && retryOrigin(task) && group === "processing" ? "整本重转 · 本次进度" : "");
+      const note = formatLabel ? '<span class="row-file-note format-status" data-status="' + escapeHtml(formatStatus) + '">' + formatLabel + '</span>' :
+        noteText ? '<span class="row-file-note" title="' + escapeHtml(noteText) + '">' + escapeHtml(noteText) + '</span>' : '';
       const recoveryNote = recoveryReason ? '<span class="row-file-note row-recovery-note">' + escapeHtml(recoveryReason) + '</span>' : '';
       let recoveryButton = "";
-      if (recovery === "retry") {
+      if (recoverable) {
+        const action = task.recovery_action === "repair" ? "修复" : "重转";
+        recoveryButton = '<button type="button" class="row-icon recovery-action" data-recover-row="' + id +
+          '" aria-haspopup="dialog" aria-label="' + action + ' ' + name + '">' + action + '</button>';
+      } else if (recovery === "retry") {
         const pdf = isPdfTask(task);
         const popup = pdf ? ' aria-haspopup="dialog"' : '';
         recoveryButton = rowIconTooltip("recovery-tooltip", '<button type="button" class="row-icon recovery-action" data-retry-row="' + id +
@@ -1038,25 +1028,21 @@ function renderRows() {
         recoveryButton = rowIconTooltip("recovery-tooltip", '<button type="button" class="row-icon recovery-action" data-resume-row="' + id +
           '" aria-label="续跑 ' + name + '">' + icon("play", 17) + '</button>', "续跑这本书");
       }
-      const repairAction = !task.superseded_by && repair && repair.status !== "passed" ? rowIconTooltip("",
+      const repairAction = !recoverable && !recoveryQueued(task) && repair && repair.status !== "passed" ? rowIconTooltip("",
         '<button type="button" class="row-icon page-repair-action" data-page-repair-row="' + id + '">' + icon("pageRepair", 17) + '</button>') : '';
-      const latestAction = historyNote ? rowIconTooltip("",
-        '<button type="button" class="row-icon latest-attempt-action" data-latest-attempt-row="' + id +
-        '" aria-label="' + latestAttemptLabel + '" aria-controls="taskRows detailCard outputsCard">' + icon("latest", 17) + '</button>', latestAttemptLabel) : '';
-      const restore = task.history_cleared && !task.superseded_by ? rowIconTooltip("",
+      const restore = group === "hidden" ? rowIconTooltip("",
         '<button type="button" class="row-icon recovery-action" data-restore-hidden="' + id +
         '" aria-label="恢复显示">' + icon("eye", 17) + '</button>', "恢复显示") : '';
-      const downloadLabel = latestPassed ? latestZipLabel : "下载通过版 ZIP";
-      const download = state.online && taskGroup(task) === "hidden" && (latestPassed || canPreview(task)) ? rowIconTooltip("",
-        '<button type="button" class="row-icon" data-download-row="' + id + '" aria-label="' + downloadLabel + '">' +
-        icon("download", 17) + '</button>', downloadLabel) : '';
+      const download = state.online && group === "hidden" && canPreview(task) ? rowIconTooltip("",
+        '<button type="button" class="row-icon" data-download-row="' + id + '" aria-label="下载通过版 ZIP">' +
+        icon("download", 17) + '</button>', "下载通过版 ZIP") : '';
       return '<div class="task-row' + (selected ? ' is-active' : '') + '" data-row-id="' + id + '" tabindex="0" role="group" aria-controls="detailCard" aria-label="' + name + '" aria-description="' + escapeHtml(description) + '">' +
         '<div class="cell check-cell">' + check + '</div><div class="cell file-cell">' + fileBadge(task) + '<div class="row-file-text"><div class="row-file-title"><strong class="file-name" title="' + name + '">' + name + '</strong>' + (task.status === "passed" ? acceptedIcon() : "") + '</div>' + note + recoveryNote + '</div></div>' +
         '<div class="cell progress-cell' + progressClass + '"' + progressTitle + '>' + pageProgress(task) + '</div>' +
         '<div class="cell elapsed-cell">' + elapsed + '</div>' +
         '<div class="cell completion-cell' + (completedIso ? '' : ' is-unknown') + '">' + completion + '</div>' +
-        '<div class="cell row-actions">' + recoveryButton + repairAction + latestAction + restore + download + folder + remove + '</div></div>';
-    }).join("") : '<div class="empty-state"><div><strong>' + (state.search ? "没有找到匹配的任务" : state.tasks.length ? "当前筛选下暂无任务" : "暂无任务") + '</strong>' + (state.tasks.length ? "可调整筛选或搜索条件。" : "") + '</div></div>';
+        '<div class="cell row-actions">' + recoveryButton + repairAction + restore + download + folder + remove + '</div></div>';
+    }).join("") : '<div class="empty-state"><div>' + emptyTaskMessage() + '</div></div>';
   });
 }
 
@@ -1064,13 +1050,7 @@ function renderDetails() {
   const task = selectedTask();
   const fields = $("#detailFields");
   fields.hidden = !task;
-  $("#attemptHistory").hidden = !task?.superseded_by;
-  const latest = latestAttempt(task);
-  const history = canPreview(latest);
-  $("#attemptHistoryStatus").classList.toggle("latest-passed", !!history);
-  const latestStatus = history && ["最新尝试已通过", parsedPageCount(latest)].filter(Boolean).join(" · ");
-  setText("#attemptHistoryStatus", latestStatus || "已有后续重转。下方是本次历史尝试的详情和输出。");
-  setText("#outputHeading", task?.superseded_by ? "历史输出文件" : task?.reader_revision ? "通过版与历史报告" : "输出文件");
+  setText("#outputHeading", task?.reader_revision ? "通过版与历史报告" : "输出文件");
   if (!task) {
     $("#detailFile").innerHTML = '<p class="card-note">选择文件查看详情。</p>';
     fields.replaceChildren();
@@ -1089,15 +1069,17 @@ function renderDetails() {
     : task.source_mode === "copy"
       ? (task.source_reclaimed ? "拖拽上传（过验已释放源副本）" : "工作台导入副本")
       : null;
+  const previous = task.previousAttempts?.[0];
   const details = [
     ["文件格式", fileFormatInfo(task).label],
     ["来源方式", sourceModeLabel],
     ["原文件路径", task.source_mode === "reference" ? task.source_path : null],
     ["转换引擎", task.adapter],
-    ["尝试记录", task.superseded_by ? "历史记录 · 当时" + statusText(task.status) : retryOrigin(task) ? "整本重转" : null],
+    ["尝试记录", retryOrigin(task) ? "整本重转" : null],
+    ["上次结果", previous && [statusText(previous.status), parsedPageCount(previous)].filter(Boolean).join(" · ")],
     ["本批记录", attemptSummary(task)],
     ["异常处理", recoveryTaskNote(task)],
-    ["解析范围", !history && isPdfTask(task) && task.status === "needs-review" && task.report && parsedPageCount(task) && task.processed_pages === task.pages
+    ["解析范围", isPdfTask(task) && task.status === "needs-review" && task.report && parsedPageCount(task) && task.processed_pages === task.pages
       ? "整本已解析，验收仍待复核" : null],
     [state.online || offlineFile ? "当前阶段" : "上次阶段", stage || (state.online ? null : statusText(task.status))],
     ["当前步骤", sub],
@@ -1107,7 +1089,7 @@ function renderDetails() {
     ...taskTimes(task),
     eventField("加入时间", task.imported_at),
     ["来源指纹", task.sha256],
-    ["任务 ID", task.batch?.run_id], ["结果目录", task.package_path], [history ? "当时原因" : "状态说明", task.reason],
+    ["任务 ID", task.batch?.run_id], ["结果目录", task.package_path], ["状态说明", task.reason],
     ["格式化", formatLabels[task.formatting?.status]], ["格式化说明", task.formatting?.message]
   ];
   const name = escapeHtml(task.name);
@@ -1129,9 +1111,12 @@ function renderDetails() {
     outputs.push(["fileText", task.reader_revision ? "通过版 · 独立验收通过" : "validation-result.json", "修复后独立验收报告", "page-repair-report"]);
   }
   if (canPreview(task) && task.asset_count > 0) outputs.push(["folder", "引用资产", task.asset_count + (exportAvailable() ? " 个文件，随完整书导出" : " 个文件，随 ZIP 导出")]);
-  if (task.report) outputs.push(["fileText", history || task.reader_revision ? "历史 · 修复前" : "validation-result.json", pageRepairFor(task) ? "原独立验收报告" : "独立验收报告", "report"]);
-  const previous = retryOrigin(task) && state.tasks.find(item => item.id === retryOrigin(task));
-  if (previous?.report && isPdfTask(task)) outputs.push(["fileText", task.reader_revision ? "历史 · 上次尝试" : "validation-result.json", "上次独立验收报告", "report", previous]);
+  if (task.report) outputs.push(["fileText", task.reader_revision ? "历史 · 修复前" : "validation-result.json", pageRepairFor(task) ? "原独立验收报告" : "独立验收报告", "report"]);
+  task.previousAttempts?.forEach((attempt, index) => {
+    if (!attempt.report) return;
+    const label = index ? "更早的" : "上次";
+    outputs.push(["fileText", "重转前 · " + statusText(attempt.status), label + "独立验收报告", "report", attempt]);
+  });
   if (task.formatting?.run) outputs.push(["folder", "格式化结果", "副本与校验报告", "formatted"]);
   setText("#outputCount", outputs.length ? "（" + outputs.length + "）" : "");
   $("#outputList").innerHTML = outputs.length ? outputs.map(([glyph, name, note, kind, sourceTask = task]) => {
@@ -1279,9 +1264,7 @@ function renderReaderVersions(task) {
 function renderView() {
   const task = selectedTask();
   const hasContent = canPreview(task);
-  const completedAttempt = state.online && !hasContent && canPreview(latestAttempt(task));
-  $("#completedAttemptNotice").hidden = !completedAttempt;
-  $("#markdownPreview").hidden = completedAttempt || (state.view !== "preview" && !!hasContent);
+  $("#markdownPreview").hidden = state.view !== "preview" && !!hasContent;
   $("#markdownSource").hidden = state.view !== "source" || !hasContent;
   $$('[data-view]').forEach((button) => {
     button.disabled = !hasContent;
@@ -1303,6 +1286,15 @@ async function renderPreview() {
   if (key === state.previewKey && key) return;
   state.previewKey = key;
   if (!available) {
+    if (state.online && canRecover(task)) {
+      const action = task.recovery_action === "repair" ? "点「修复」核查异常页" : "点「重转」重新转换整本书";
+      previewMessage("在「异常」列表中" + action + "。" + (task.report ? "可在「输出文件」查看验收报告。" : ""));
+      return;
+    }
+    if (state.online && recoveryQueued(task)) {
+      previewMessage(recoveryTaskNote(task) || pageRepairLabels[pageRepairFor(task)?.status] || "正在修复。");
+      return;
+    }
     const unavailable = state.online && task?.report && resultStatuses.has(task.status) && task.status !== "passed";
     previewMessage(unavailable ? "在「输出文件」打开独立验收报告，查看异常详情。" :
       state.online || offlineFile ? "独立验收通过后可预览 Markdown。" : "连接本机服务后可预览 Markdown。");
@@ -1336,6 +1328,27 @@ function render() {
   void renderPreview();
 }
 
+function currentTasks(snapshot) {
+  const tasks = snapshot.pending.map(task => ({...task, status: "pending"}));
+  const previousBySuccessor = new Map();
+  for (const batch of snapshot.batches) {
+    for (const task of batch.tasks) {
+      if (task.superseded_by) previousBySuccessor.set(task.superseded_by, task);
+      else tasks.push({...task, batch});
+    }
+  }
+  // The service links surviving attempts even when an intermediate run was deleted.
+  for (const task of tasks) {
+    let previous = previousBySuccessor.get(task.id);
+    while (previous && previous.sha256 === task.sha256) {
+      task.previousAttempts ??= [];
+      task.previousAttempts.push(previous);
+      previous = previousBySuccessor.get(previous.id);
+    }
+  }
+  return tasks;
+}
+
 function sync(snapshot, preferredId) {
   const refresh = JSON.stringify(snapshot) !== JSON.stringify(state.snapshot) || !state.online;
   const previousTask = selectedTask();
@@ -1344,15 +1357,12 @@ function sync(snapshot, preferredId) {
   state.online = !offlineFile;
   state.connecting = false;
   if (!refresh && !preferredId) return;
-  state.tasks = [
-    ...snapshot.pending.map((task) => ({ ...task, status: "pending" })),
-    ...snapshot.batches.flatMap((batch) => batch.tasks.map((task) => ({ ...task, batch })))
-  ];
+  state.tasks = currentTasks(snapshot);
   const staged = new Set(snapshot.pending.map((item) => item.id));
   state.checked = new Set([...state.checked].filter((id) => staged.has(id)));
   const selectableNonPending = new Set(state.tasks.filter(canSelectNonPending).map((item) => item.id));
   for (const id of exportChecked) if (!selectableNonPending.has(id)) exportChecked.delete(id);
-  const successor = state.filter !== "hidden" && latestAttempt(selectedTask())?.id;
+  const successor = previousTask && state.tasks.find(task => task.previousAttempts?.some(item => item.id === previousTask.id));
   if (!previousTask && state.revisionTask) {
     const linked = state.tasks.find(task => task.id === state.revisionTask && canPreview(task));
     if (linked) {
@@ -1361,7 +1371,7 @@ function sync(snapshot, preferredId) {
     }
   }
   if (successor && state.filter === "review") state.filter = "all";
-  preferredId ||= successor;
+  preferredId ||= successor?.id;
   const preferred = preferredId && state.tasks.find((task) => task.id === preferredId || task.batch?.id === preferredId);
   const selectable = (item) => item && (taskGroup(item) !== "hidden" || state.filter === "hidden");
   state.selected = (selectable(preferred) ? preferred.id : null) ||
@@ -2044,20 +2054,6 @@ function changeTask(id) {
   render();
 }
 
-function showLatestAttempt(task) {
-  const latest = latestAttempt(task);
-  if (!latest) {
-    toast("无法找到最新尝试。仍可查看此记录的详情。", true);
-    return;
-  }
-  state.filter = taskGroup(latest);
-  if (!latest.name.toLocaleLowerCase().includes(state.search.trim().toLocaleLowerCase())) {
-    state.search = $("#globalSearch").value = "";
-  }
-  changeTask(latest.id);
-  taskRow(latest.id)?.focus();
-}
-
 function focusTaskDetails() {
   $("#detailHeading").focus({ preventScroll: true });
   $("#detailCard").scrollIntoView({ block: "nearest" });
@@ -2314,7 +2310,7 @@ $("#visionTest").addEventListener("click", (event) => void updateVision("test", 
 visionClear.addEventListener("click", (event) => void updateVision("clear", event.currentTarget));
 
 function help() {
-  showPanel("使用帮助", '<p>推荐点击「选取本机文件 / 选取本机文件夹 / 输入路径」直接引用本机路径（零复制，不占额外硬盘副本）。也可直接拖入文件或文件夹；拖拽上传前会自动比对内容指纹跳过重复，并在转换验收通过后自动释放导入源副本。</p><p>拖入已转换完成、待提交或历史异常的重复文件时，会按实际状态分类提示并支持一键定位、恢复隐藏或显式重新导入。</p><p>在「设置 → 存储与缓存管理」中可随时查看副本占用并一键释放已通过书目的源副本和空批次残留，不影响 Markdown 预览与导出。</p><p>在「异常」筛选中，书目右侧的播放三角用于续跑原批次，圆形箭头用于单独重新转换这本书。</p><p>筛选栏旁的垃圾桶用于批量永久删除已勾选或已通过的转换文件，单行垃圾桶用于删除单本书；路径直引的本机原文件始终保留。</p><p><a href="./pdf-to-markdown-workbench-r2.html" target="_blank" rel="noopener">R2 交互演示</a> · <a href="./ebook-md-workbench.html" target="_blank" rel="noopener">多格式电子书演示</a></p>');
+  showPanel("使用帮助", '<p>推荐点击「选取本机文件 / 选取本机文件夹 / 输入路径」直接引用本机路径（零复制，不占额外硬盘副本）。也可直接拖入文件或文件夹；拖拽上传前会自动比对内容指纹跳过重复，并在转换验收通过后自动释放导入源副本。</p><p>拖入已转换完成、待提交或历史异常的重复文件时，会按实际状态分类提示并支持一键定位、恢复隐藏或显式重新导入。</p><p>在「设置 → 存储与缓存管理」中可随时查看副本占用并一键释放已通过书目的源副本和空批次残留，不影响 Markdown 预览与导出。</p><p>在「异常」中，点书名右侧的「修复」或「重转」处理这一本。点「一次性修复」处理列表中可修复的书，也可先勾选要处理的书。已提交的书可在「进行中」查看，重转前的报告在该书的「输出文件」中。</p><p>筛选栏旁的垃圾桶用于批量永久删除已勾选或已通过的转换文件，单行垃圾桶用于删除单本书；路径直引的本机原文件始终保留。</p><p><a href="./pdf-to-markdown-workbench-r2.html" target="_blank" rel="noopener">R2 交互演示</a> · <a href="./ebook-md-workbench.html" target="_blank" rel="noopener">多格式电子书演示</a></p>');
 }
 
 function saveBookJobsPreference(jobs) {
@@ -2472,7 +2468,7 @@ async function retryBook(task) {
     sync(snapshot, batch?.tasks[0]?.id);
     if (batch?.run_id) {
       const submitted = task.retry_tier === "basic" ? "已提交这本书用 MinerU Basic 重转。" : "已提交这本书重转。";
-      toast(submitted + (task.report ? "原报告可从「已隐藏」查看。" : "原记录可从「已隐藏」查看。"));
+      toast(submitted + (task.report ? "原报告可在这本书的「输出文件」查看。" : "文件详情中可查看上次结果。"));
     }
     else toast(batch?.reason || "重转任务尚未登记。", true);
   });
@@ -2497,7 +2493,7 @@ function requestBookRetry(task, trigger) {
   setText("#retryBookScope", "将从第 1 页重新解析整本 PDF" + count + "。");
   $("#retryBookTier").hidden = task.retry_tier !== "basic";
   setText("#retryBookRetention", "重转会生成独立任务。" + (task.report
-    ? "上次的结果和验收报告会保留。" : "原尝试可从「已隐藏」查看。"));
+    ? "上次的结果和验收报告会保留。原报告可在这本书的「输出文件」查看。" : "文件详情中可查看上次结果。"));
   retryBookDialog.returnValue = "";
   renderBookRetryDialog();
   retryBookDialog.showModal();
@@ -2577,11 +2573,6 @@ $("#confirmPageRepair").addEventListener("click", () => {
 for (const id of ["#pageRepairButton", "#detailPageRepairButton"]) {
   $(id).addEventListener("click", (event) => requestPageRepair(selectedTask(), event.currentTarget));
 }
-$("#detailLatestAttemptButton").addEventListener("click", () => showLatestAttempt(selectedTask()));
-$("#openCompletedAttempt").addEventListener("click", () => {
-  state.view = "preview";
-  showLatestAttempt(selectedTask());
-});
 $("#stopPageRepairButton").addEventListener("click", () => {
   const task = selectedTask();
   if (!pageRepairActive(pageRepairFor(task)) || !state.online || state.busy) return;
@@ -2751,7 +2742,7 @@ deleteBookDialog.addEventListener("close", () => {
 function finishBookDeletion(snapshot, id, pending = false) {
   if (pending) {
     state.filter = "review";
-  } else if (state.filter === "hidden" && !snapshot.batches.some((batch) => batch.tasks.some((task) => taskGroup(task) === "hidden"))) {
+  } else if (state.filter === "hidden" && !snapshot.batches.some((batch) => batch.tasks.some((task) => !task.superseded_by && task.history_cleared))) {
     state.filter = "all";
   }
   sync(snapshot, pending ? id : null);
@@ -2803,9 +2794,8 @@ $("#showBaseline").addEventListener("click", () => {
   void renderPreview();
 });
 $("#openNewWindowButton").addEventListener("click", () => window.open(readerUrl(selectedTask()) + "markdown", "_blank", "noopener"));
-function downloadReaderZip(task) {
-  const target = zipTaskFor(task);
-  if (!state.online || !target) return;
+function downloadReaderZip(target) {
+  if (!state.online || !canPreview(target)) return;
   const anchor = document.createElement("a");
   anchor.href = taskUrl(target, "zip");
   anchor.download = target.name.replace(/\.[^.]+$/, "") + ".zip";
@@ -2876,6 +2866,10 @@ $("#filterGroup").addEventListener("click", (event) => {
   const button = event.target.closest("[data-filter]");
   if (!button) return;
   state.filter = button.dataset.filter;
+  if (state.filter === "review" || state.filter === "processing") {
+    const tasks = visibleTasks();
+    if (!tasks.includes(selectedTask())) return changeTask(tasks[0]?.id ?? null);
+  }
   renderRows();
   renderControls();
 });
@@ -2902,9 +2896,9 @@ $("#taskRows").addEventListener("click", (event) => {
     downloadReaderZip(state.tasks.find((task) => task.id === download.dataset.downloadRow));
     return;
   }
-  const latest = event.target.closest("[data-latest-attempt-row]");
-  if (latest) {
-    showLatestAttempt(state.tasks.find((task) => task.id === latest.dataset.latestAttemptRow));
+  const recover = event.target.closest("[data-recover-row]");
+  if (recover) {
+    requestRecovery(recover.dataset.recoverRow);
     return;
   }
   const repair = event.target.closest("[data-page-repair-row]");

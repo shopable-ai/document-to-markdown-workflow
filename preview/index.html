@@ -294,7 +294,7 @@
       width: max-content; max-width: 176px; white-space: normal; overflow-wrap: anywhere;
       pointer-events: none;
     }
-    .queue-secondary .icon-tooltip-label, .detail-recovery .icon-tooltip-label, .attempt-history .icon-tooltip-label {
+    .queue-secondary .icon-tooltip-label, .detail-recovery .icon-tooltip-label {
       inset-inline: 0 auto;
     }
     .recovery-tooltip:has(button:disabled) .icon-tooltip-label { visibility: hidden; }
@@ -354,7 +354,6 @@
     .row-file-title { display: flex; align-items: center; gap: 6px; min-width: 0; }
     .row-file-note { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #697488; font-size: 10px; }
     .row-recovery-note { white-space: normal; }
-    .row-file-note.latest-passed, #attemptHistoryStatus.latest-passed { color: var(--success); font-weight: 650; }
     .pdf-badge {
       width: 28px; height: 31px; flex: 0 0 auto;
       display: grid; place-items: center;
@@ -424,10 +423,14 @@
     .row-icon:enabled:hover { color: var(--accent); background: #edf2ff; }
     .delete-action[data-delete-ready="true"]:enabled:hover { color: #85232d; background: #ffe4e7; }
     .row-icon svg { width: 17px; height: 17px; }
-    .recovery-action, .latest-attempt-action {
+    .recovery-action {
       border: 1px solid #d3dcfa; color: var(--accent); background: #f2f5ff;
     }
-    .recovery-action:enabled:hover, .latest-attempt-action:enabled:hover { border-color: #a8bbf7; background: #e5edff; }
+    .recovery-action:enabled:hover { border-color: #a8bbf7; background: #e5edff; }
+    .row-actions [data-recover-row] {
+      width: calc(2 * var(--row-action-size) + var(--row-action-gap));
+      font-size: 12px; font-weight: 650;
+    }
     .page-repair-action { border: 1px solid #f1dcc1; color: var(--warning); background: var(--warning-bg); }
     .page-repair-action:enabled:hover { border-color: #e5c29b; color: var(--warning); background: #fff0db; }
     .empty-state { min-height: 116px; padding: 20px; display: grid; place-items: center; color: #8993a5; text-align: center; font-size: 12px; }
@@ -504,8 +507,6 @@
     .detail-file-text strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #202b40; font-size: 13px; font-weight: 750; }
     .detail-file-size { color: #667188; font-size: 11px; }
     .detail-file-title .status-pill { flex: 0 0 auto; }
-    .attempt-history { display: flex; align-items: center; gap: 9px; margin-top: 11px; }
-    .attempt-history p { margin: 0; color: var(--ink-2); font-size: 12px; }
     .detail-recovery { display: grid; justify-items: start; gap: 7px; margin-top: 11px; padding: 10px; border-radius: 9px; background: var(--surface-soft); }
     .detail-recovery p { margin: 0; color: var(--ink-2); font-size: 12px; line-height: 1.5; }
     .detail-recovery .button { min-height: 36px; }
@@ -818,7 +819,7 @@
                 </div>
               </div>
             </div>
-            <button class="button" id="recoverBooksButton" type="button" aria-haspopup="dialog" hidden>处理异常</button>
+            <button class="button" id="recoverBooksButton" type="button" aria-haspopup="dialog" hidden>一次性修复</button>
             <div class="queue-secondary">
               <button class="button" id="cancelButton" disabled>取消批次</button>
               <div class="icon-tooltip action-tooltip recovery-tooltip">
@@ -868,7 +869,7 @@
                 <button class="segment" data-filter="processing" aria-pressed="false">进行中 0</button>
                 <button class="segment" data-filter="completed" aria-pressed="false">通过 0</button>
                 <button class="segment" data-filter="review" aria-pressed="false">异常 0</button>
-                <button class="segment" data-filter="hidden" aria-pressed="false" hidden>已隐藏 0</button>
+                <button class="segment" data-filter="hidden" aria-pressed="false" title="手动隐藏的已通过记录" hidden>已隐藏 0</button>
               </div>
               <button class="button small" id="formatButton" type="button" title="在本机生成格式化副本" hidden disabled>格式化</button>
               <div class="icon-tooltip" id="exportControl" hidden>
@@ -913,10 +914,6 @@
             <p id="revisionNotice" role="status"></p>
           </div>
           <div class="preview-body" id="previewBody">
-            <div class="preview-empty" id="completedAttemptNotice" hidden>
-              <p>最新尝试已通过独立验收，可以阅读整本 Markdown。</p>
-              <button class="button" id="openCompletedAttempt" type="button">打开已通过的 Markdown</button>
-            </div>
             <article class="markdown-content" id="markdownPreview"></article>
             <pre class="source-code" id="markdownSource" hidden></pre>
           </div>
@@ -928,13 +925,6 @@
           <h2 id="detailHeading" tabindex="-1">文件详情</h2>
           <div id="detailContent">
             <div id="detailFile"></div>
-            <div class="attempt-history" id="attemptHistory" hidden>
-              <div class="icon-tooltip action-tooltip">
-                <button class="icon-button latest-attempt-action" id="detailLatestAttemptButton" type="button" aria-label="查看最新尝试" aria-controls="taskRows detailCard outputsCard"></button>
-                <span class="icon-tooltip-label" aria-hidden="true">查看最新尝试</span>
-              </div>
-              <p id="attemptHistoryStatus"></p>
-            </div>
             <div class="detail-recovery" id="detailRecovery" hidden>
               <div class="icon-tooltip action-tooltip" hidden>
                 <button class="icon-button recovery-action" type="button" id="detailRecoveryButton" aria-describedby="detailRecoveryHint detailRecoveryStatus" hidden></button>
@@ -1042,12 +1032,12 @@
     </form>
   </dialog>
   <dialog class="modal" id="recoverBooksDialog" aria-labelledby="recoverBooksTitle" aria-describedby="recoverBooksScope">
-    <div class="modal-head"><h2 id="recoverBooksTitle">批量处理异常</h2></div>
+    <div class="modal-head"><h2 id="recoverBooksTitle">一次性修复</h2></div>
     <div class="modal-content">
       <p id="recoverBooksScope"></p>
       <ul class="book-plan" id="recoverBooksList"></ul>
       <label class="recovery-option" id="retryAfterRepairOption"><input id="retryAfterRepair" type="checkbox" checked>核查后仍待复核时，用 MinerU Basic 整本重转一次</label>
-      <p>整本重转从头开始，保留原结果和报告。保持本机服务运行，关闭页面后也会继续处理。</p>
+      <p>整本重转从头开始。原报告可在这本书的「输出文件」查看。保持本机服务运行，关闭页面后也会继续处理。</p>
       <p class="cleanup-feedback" id="recoveryChanged" role="status" hidden>任务状态已更新，请关闭后重新选择。</p>
     </div>
     <form method="dialog" class="confirm-actions">

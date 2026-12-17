@@ -48,7 +48,7 @@ jobs:
           name: pdf-preview-evidence
           path: |
             产品方案/交互预览/evidence/
-            产品方案/交互预览/preview-test-report.md
+            docs/products/pdf-to-markdown/交互预览/preview-test-report.md
           if-no-files-found: warn
           retention-days: 30
 
@@ -57,7 +57,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A "产品方案/交互预览/evidence" "产品方案/交互预览/preview-test-report.md" 2>/dev/null || true
+          git add -A "产品方案/交互预览/evidence" "docs/products/pdf-to-markdown/交互预览/preview-test-report.md" 2>/dev/null || true
           if git diff --cached --quiet; then
             echo "No screenshot evidence to commit."
             exit 0

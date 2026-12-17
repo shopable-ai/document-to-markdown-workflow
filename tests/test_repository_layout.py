@@ -6,7 +6,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 TEMP_PROMPT_ROOT = ROOT / ".prompt"
-MANUAL_PROMPT_ROOT = ROOT / "prompts"
+MANUAL_PROMPT_ROOT = ROOT / "docs/prompts"
 PROMPT_HISTORY_ROOT = ROOT / "archive/prompt-history"
 
 
@@ -16,16 +16,19 @@ def test_manual_ebook_prompts_are_directly_accessible_from_the_homepage():
     homepage = (ROOT / "README.md").read_text(encoding="utf-8")
     assert not list(TEMP_PROMPT_ROOT.glob("ebook-md-*.md"))
     assert not list((ROOT / "提示词").glob("ebook-md-*.md"))
-    for edition in ("简版", "完整版"):
-        name = f"ebook-md-电子书格式内容修复-{edition}.md"
-        prompt = MANUAL_PROMPT_ROOT / name
+    for name in (
+        "ebook-md-电子书格式内容修复-简版.md",
+        "ebook-md-电子书格式内容修复-多语言.md",
+        "ebook-md-电子书统一规范-R3.1.md",
+    ):
+        prompt = MANUAL_PROMPT_ROOT / "ebook-md" / name
         assert prompt.is_file()
-        assert f"]({name})" in index
+        assert f"](ebook-md/{name})" in index
         assert f"]({prompt.relative_to(ROOT).as_posix()})" in homepage
     relative_index = index_path.relative_to(ROOT).as_posix()
     assert f"]({relative_index})" in homepage
-    project_overview = (ROOT / "项目说明.md").read_text(encoding="utf-8")
-    assert f"]({relative_index})" in project_overview
+    project_overview = (ROOT / "docs/project/项目说明.md").read_text(encoding="utf-8")
+    assert "](../prompts/README.md)" in project_overview
     temporary_index = (TEMP_PROMPT_ROOT / "README.zh.md").read_text(encoding="utf-8")
     assert f"](../{relative_index})" in temporary_index
 
@@ -34,7 +37,7 @@ def test_manual_prompts_are_excluded_from_default_production_context():
     contract_path = ROOT / "contracts/workflow-a-production-runtime-context.yaml"
     contract = yaml.safe_load(contract_path.read_text(encoding="utf-8"))
     exclusions = contract["default_context"]["do_not_load_by_default"]
-    assert f"{MANUAL_PROMPT_ROOT.name}/**" in exclusions
+    assert {"prompts/**", "docs/prompts/**"} <= set(exclusions)
 
 
 def test_archived_prompts_are_indexed_without_temporary_copies():

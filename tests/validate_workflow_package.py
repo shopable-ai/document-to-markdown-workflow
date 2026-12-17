@@ -237,7 +237,7 @@ def main() -> int:
             ]
             assert page_unit_execution["gates"]["full_batch"]["pages"] == "6-total_pages"
             lifecycle_reference = (workflow_path.parent / workflow["figure_asset_lifecycle_reference"]).resolve()
-            assert lifecycle_reference == ROOT / "references/figure-asset-lifecycle.zh.md"
+            assert lifecycle_reference == ROOT / "docs/references/figure-asset-lifecycle.zh.md"
             assert lifecycle_reference.is_file()
             post_merge = workflow["page_unit_execution"]["post_merge_formatting"]
             for field in (

@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const previewDir = path.resolve(here, "..");
 const evidenceDir = path.join(previewDir, "evidence");
-const reportPath = path.join(previewDir, "preview-test-report.md");
+const reportPath = path.resolve(previewDir, "../../docs/products/pdf-to-markdown/交互预览/preview-test-report.md");
 const files = {
   platform: path.join(previewDir, "opendesk-platform-entry.html"),
   desktop: path.join(previewDir, "pdf-to-markdown-desktop.html"),

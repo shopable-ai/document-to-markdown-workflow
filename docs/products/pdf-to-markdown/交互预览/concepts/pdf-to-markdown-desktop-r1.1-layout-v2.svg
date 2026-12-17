@@ -1,0 +1,212 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="900" viewBox="0 0 1440 900" role="img" aria-labelledby="title desc">
+<title id="title">PDF → Markdown 桌面工作台 R1.1 布局候选 V2</title>
+<desc id="desc">1440×900 桌面应用三栏工作台布局候选：左侧导航、中间任务队列与 Markdown 预览、右侧任务属性检查器。</desc>
+<defs>
+  <style>
+    text{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;fill:#263544}
+    .muted{fill:#7b8794}.soft{fill:#98a2b3}.green{fill:#0e8f4b}.strong{font-weight:700}.medium{font-weight:600}
+    .tiny{font-size:9px}.small{font-size:10px}.body{font-size:12px}.label{font-size:13px}.heading{font-size:17px;font-weight:700}
+    .line{stroke:#e6ebef;stroke-width:1}.icon{fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+  </style>
+  <filter id="softShadow" x="-20%" y="-20%" width="140%" height="150%">
+    <feDropShadow dx="0" dy="2" stdDeviation="5" flood-color="#1d2c3b" flood-opacity=".06"/>
+  </filter>
+</defs>
+<!-- Window shell -->
+<rect width="1440" height="900" fill="#f7f8f8"/>
+<rect x="0" y="0" width="1440" height="64" fill="#fff"/>
+<path d="M0 63.5H1440" stroke="#e5e9ed"/>
+<rect x="0" y="64" width="224" height="836" fill="#fafbfb"/>
+<path d="M223.5 64V900M1119.5 64V900" stroke="#e5e9ed"/>
+<rect x="224" y="64" width="896" height="836" fill="#fff"/>
+<rect x="1120" y="64" width="320" height="836" fill="#fcfdfd"/>
+
+<!-- Top bar -->
+<rect x="22" y="15" width="32" height="32" rx="9" fill="#0e8f4b"/>
+<path d="M31 22.5h12l4 4v14H31zM43 22.5v4h4M34 31h10M34 35h10" fill="none" stroke="#fff" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="66" y="29" font-size="16" font-weight="700">PDF → Markdown</text>
+<text x="67" y="44" class="tiny muted" letter-spacing=".8">OPENDESK · DESKTOP APP</text>
+<rect x="1062" y="16" width="178" height="31" rx="9" fill="#f5f7f8" stroke="#e7ebee"/>
+<circle cx="1080" cy="31.5" r="4" fill="#aab3ba"/>
+<text x="1093" y="35" class="small medium">引擎状态 · 待检测</text>
+<circle cx="1293" cy="32" r="9" fill="none" stroke="#64748b" stroke-width="1.5"/>
+<text x="1290" y="36" font-size="11" font-weight="700" fill="#64748b">?</text>
+<text x="1310" y="36" class="body medium">帮助</text>
+<path d="M1394 23l2-2 2 2 3 1 1 3 2 2-2 2-1 3-3 1-2 2-2-2-3-1-1-3-2-2 2-2 1-3zM1396 28h0M1396 30v4" fill="none" stroke="#64748b" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="1410" y="36" class="body medium">设置</text>
+
+<!-- Left navigation -->
+<text x="24" y="104" class="small soft strong">工作空间</text>
+<rect x="14" y="135" width="196" height="51" rx="9" fill="#eaf5ee"/>
+<rect x="14" y="146" width="3" height="29" rx="1.5" fill="#0e8f4b"/>
+<path d="M34 150h13l4 4v19H34zM47 150v4h4M38 160h9M38 165h9" fill="none" stroke="#0e8f4b" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="64" y="166" class="label green strong">新建转换</text>
+<path d="M34 210l9-5 9 5-9 5zM34 215l9 5 9-5M34 220l9 5 9-5" fill="none" stroke="#73808d" stroke-width="1.6" stroke-linejoin="round"/>
+<text x="64" y="221" class="label">任务队列</text>
+<rect x="174" y="201" width="28" height="22" rx="7" fill="#edf2ef"/>
+<text x="188" y="216" text-anchor="middle" class="small green strong">3</text>
+<circle cx="43" cy="264" r="9" fill="none" stroke="#73808d" stroke-width="1.7"/>
+<path d="M43 259v6l4 2" fill="none" stroke="#73808d" stroke-width="1.7" stroke-linecap="round"/>
+<text x="64" y="268" class="label">历史记录</text>
+<path d="M22 301H204" class="line"/>
+<text x="24" y="331" class="small soft strong">管理</text>
+<path d="M34 366l9-5 9 5v11l-9 5-9-5zM43 361v10M34 366l9 5 9-5" fill="none" stroke="#73808d" stroke-width="1.6" stroke-linejoin="round"/>
+<text x="64" y="379" class="label">引擎管理</text>
+<rect x="34" y="415" width="18" height="18" rx="4" fill="none" stroke="#73808d" stroke-width="1.6"/>
+<path d="M40 415v-4h6v4M40 433v4h6v-4M34 421h-4v6h4M52 421h4v6h-4" fill="none" stroke="#73808d" stroke-width="1.6" stroke-linejoin="round"/>
+<text x="64" y="430" class="label">应用扩展</text>
+
+<!-- Local-first footer card -->
+<rect x="13" y="772" width="198" height="101" rx="10" fill="#fff" stroke="#e4e9ed"/>
+<circle cx="36" cy="795" r="11" fill="#eaf5ee"/>
+<path d="M36 787l6 3v6l-6 5-6-5v-6zM33 795l2 2 4-5" fill="none" stroke="#168f4d" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="55" y="799" class="body strong">本地优先</text>
+<text x="25" y="827" class="small muted">PDF 默认保留在本机，不会自动上传。</text>
+<text x="25" y="849" class="tiny soft">引擎安装或模型下载可能需要联网。</text>
+
+<!-- Center workspace heading -->
+<text x="252" y="107" font-size="24" font-weight="700">新建转换</text>
+<text x="253" y="137" class="body muted">添加 PDF，按任务查看处理状态与 Markdown 结果。</text>
+<rect x="952" y="91" width="140" height="28" rx="7" fill="#f7f9fa" stroke="#e8edf0"/>
+<text x="1022" y="109" text-anchor="middle" class="small muted medium">本机工作区</text>
+
+<!-- Drop area -->
+<rect x="252" y="170" width="840" height="84" rx="10" fill="#f8fbf9" stroke="#d5e8dc" stroke-dasharray="5 4"/>
+<circle cx="301" cy="212" r="25" fill="#eaf5ee"/>
+<path d="M301 223v-23m-8 8 8-8 8 8M290 222h22" fill="none" stroke="#0e8f4b" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M340 187v50" stroke="#e1ebe4"/>
+<text x="365" y="207" class="label strong">拖放 PDF 文件到这里</text>
+<text x="365" y="229" class="small muted">支持多个文件 · 默认仅在本机处理</text>
+<rect x="906" y="188" width="164" height="48" rx="8" fill="#0e8f4b"/>
+<path d="M926 206h13l4 4v13h-17zM939 206v4h4" fill="none" stroke="#fff" stroke-width="1.5" stroke-linejoin="round"/>
+<text x="986" y="218" text-anchor="middle" font-size="13" font-weight="700" fill="#fff">选择 PDF</text>
+
+<!-- Task list -->
+<text x="252" y="294" class="heading">任务队列</text>
+<text x="330" y="294" class="body muted">3 个文件 · 每个文件独立任务</text>
+<text x="1016" y="294" text-anchor="end" class="body green strong">查看全部  ›</text>
+<rect x="252" y="319" width="840" height="35" rx="6" fill="#f7f9fa"/>
+<text x="270" y="342" class="small soft strong">文件名</text>
+<text x="578" y="342" class="small soft strong">文件信息</text>
+<text x="918" y="342" class="small soft strong">任务状态</text>
+
+<!-- Row 1 selected -->
+<rect x="252" y="354" width="840" height="60" fill="#f1f8f3"/>
+<rect x="252" y="354" width="3" height="60" fill="#0e8f4b"/>
+<rect x="270" y="367" width="28" height="34" rx="5" fill="#fff0ef" stroke="#f2d7d4"/>
+<text x="284" y="388" text-anchor="middle" font-size="8" font-weight="700" fill="#c64b43">PDF</text>
+<text x="312" y="381" class="body strong">产品设计手册.pdf</text>
+<text x="312" y="399" class="tiny soft">本机文件</text>
+<text x="578" y="390" class="small muted">86 页 · 24.8 MB</text>
+<rect x="916" y="373" width="88" height="24" rx="7" fill="#e5f3e9"/>
+<circle cx="930" cy="385" r="5" fill="#16834b"/>
+<path d="M927 385l2 2 4-4" fill="none" stroke="#fff" stroke-width="1.2"/>
+<text x="960" y="389" text-anchor="middle" class="small green strong">已完成</text>
+<circle cx="1060" cy="384" r="1.7" fill="#687685"/><circle cx="1067" cy="384" r="1.7" fill="#687685"/><circle cx="1074" cy="384" r="1.7" fill="#687685"/>
+<path d="M252 414H1092" class="line"/>
+
+<!-- Row 2 -->
+<rect x="270" y="426" width="28" height="34" rx="5" fill="#fff0ef" stroke="#f2d7d4"/>
+<text x="284" y="447" text-anchor="middle" font-size="8" font-weight="700" fill="#c64b43">PDF</text>
+<text x="312" y="440" class="body strong">年度研究报告.pdf</text>
+<text x="312" y="458" class="tiny soft">本机文件</text>
+<text x="578" y="449" class="small muted">142 页 · 38.2 MB · 正在检查本机依赖</text>
+<rect x="916" y="432" width="88" height="24" rx="7" fill="#edf4fb"/>
+<circle cx="930" cy="444" r="5" fill="none" stroke="#4d8dc7" stroke-width="1.4"/>
+<path d="M930 441v4l2 1" fill="none" stroke="#4d8dc7" stroke-width="1.2"/>
+<text x="960" y="448" text-anchor="middle" class="small" fill="#356d9c" font-weight="700">准备中</text>
+<circle cx="1060" cy="444" r="1.7" fill="#687685"/><circle cx="1067" cy="444" r="1.7" fill="#687685"/><circle cx="1074" cy="444" r="1.7" fill="#687685"/>
+<path d="M252 474H1092" class="line"/>
+
+<!-- Row 3 -->
+<rect x="270" y="486" width="28" height="34" rx="5" fill="#fff0ef" stroke="#f2d7d4"/>
+<text x="284" y="507" text-anchor="middle" font-size="8" font-weight="700" fill="#c64b43">PDF</text>
+<text x="312" y="500" class="body strong">扫描版用户指南.pdf</text>
+<text x="312" y="518" class="tiny soft">本机文件</text>
+<text x="578" y="509" class="small muted">64 页 · 18.6 MB · 2 页需要复核</text>
+<rect x="916" y="492" width="88" height="24" rx="7" fill="#fff4e4"/>
+<circle cx="930" cy="504" r="5" fill="none" stroke="#a56a0b" stroke-width="1.4"/>
+<path d="M930 501v4m0 2v.2" stroke="#a56a0b" stroke-width="1.2" stroke-linecap="round"/>
+<text x="960" y="508" text-anchor="middle" class="small" fill="#9a650f" font-weight="700">需复核</text>
+<circle cx="1060" cy="504" r="1.7" fill="#687685"/><circle cx="1067" cy="504" r="1.7" fill="#687685"/><circle cx="1074" cy="504" r="1.7" fill="#687685"/>
+<path d="M252 534H1092" class="line"/>
+
+<!-- Preview heading and tabs -->
+<text x="252" y="573" class="heading">结果预览</text>
+<text x="324" y="573" class="small muted">产品设计手册.pdf</text>
+<rect x="252" y="593" width="840" height="273" rx="9" fill="#fff" stroke="#e4e9ed"/>
+<rect x="253" y="594" width="838" height="41" rx="8" fill="#fbfcfc"/>
+<path d="M253 635H1091" class="line"/>
+<rect x="266" y="600" width="145" height="30" rx="7" fill="#eaf5ee"/>
+<path d="M281 607h11l4 4v13h-15zM292 607v4h4" fill="none" stroke="#0e8f4b" stroke-width="1.3"/>
+<text x="328" y="620" text-anchor="middle" class="body green strong">Markdown</text>
+<text x="449" y="620" class="body muted">▱ 文件清单</text>
+<text x="558" y="620" class="body muted">◇ 验收报告</text>
+<text x="953" y="620" class="small muted">index.md</text>
+<path d="M1030 608v15m-5-5 5 5 5-5M1021 623h18" fill="none" stroke="#0e8f4b" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+
+<!-- Preview split -->
+<rect x="266" y="647" width="190" height="219" fill="#fafbfb"/>
+<path d="M456 647V866" class="line"/>
+<text x="286" y="672" class="small muted strong">目录</text>
+<rect x="278" y="685" width="164" height="29" rx="6" fill="#eaf5ee"/>
+<text x="291" y="704" class="small green strong">产品概览</text>
+<text x="291" y="739" class="small">核心流程</text>
+<text x="291" y="770" class="small">输出与验收</text>
+<text x="486" y="679" font-size="22" font-weight="700">产品设计手册</text>
+<text x="486" y="715" font-size="17" font-weight="700">1. 产品概览</text>
+<text x="486" y="742" class="small">本文档介绍该产品的设计目标、核心能力与主要使用场景，作为产品设计、研发</text>
+<text x="486" y="760" class="small">与验收的参考依据。</text>
+<circle cx="495" cy="786" r="2.2" fill="#0e8f4b"/>
+<text x="507" y="790" class="small">产品定位：将 PDF 文档高质量转换为结构化的 Markdown 内容。</text>
+<circle cx="495" cy="809" r="2.2" fill="#0e8f4b"/>
+<text x="507" y="813" class="small">核心价值：保留文档结构与语义，便于后续编辑、发布与协作。</text>
+<circle cx="495" cy="832" r="2.2" fill="#0e8f4b"/>
+<text x="507" y="836" class="small">适用场景：技术文档整理、产品资料归档、研究报告结构化等。</text>
+
+<!-- Right inspector -->
+<text x="1144" y="108" class="heading">任务属性</text>
+<text x="1144" y="133" class="tiny soft strong">当前选中任务</text>
+<rect x="1144" y="153" width="32" height="38" rx="6" fill="#fff0ef" stroke="#f2d7d4"/>
+<text x="1160" y="176" text-anchor="middle" font-size="8" font-weight="700" fill="#c64b43">PDF</text>
+<text x="1186" y="169" class="body strong">产品设计手册.pdf</text>
+<text x="1186" y="189" class="small muted">PDF · 86 页 · 24.8 MB</text>
+<rect x="1350" y="157" width="70" height="25" rx="7" fill="#e5f3e9"/>
+<text x="1385" y="174" text-anchor="middle" class="small green strong">已完成</text>
+<path d="M1144 211H1416" class="line"/>
+
+<text x="1144" y="240" class="label strong">文件信息</text>
+<text x="1144" y="270" class="small muted">页数</text>
+<text x="1416" y="270" text-anchor="end" class="body strong">86 页</text>
+<path d="M1144 284H1416" class="line"/>
+<text x="1144" y="309" class="small muted">文件大小</text>
+<text x="1416" y="309" text-anchor="end" class="body strong">24.8 MB</text>
+<path d="M1144 323H1416" class="line"/>
+<text x="1144" y="348" class="small muted">来源</text>
+<text x="1416" y="348" text-anchor="end" class="body strong">本机文件</text>
+<path d="M1144 374H1416" class="line"/>
+
+<text x="1144" y="405" class="label strong">质量验收</text>
+<circle cx="1155" cy="432" r="8" fill="#168f4d"/>
+<path d="M1151 432l3 3 5-6" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round"/>
+<text x="1174" y="436" class="body">独立 Validator</text>
+<text x="1416" y="436" text-anchor="end" class="small green strong">通过</text>
+<circle cx="1155" cy="466" r="8" fill="#168f4d"/>
+<path d="M1151 466l3 3 5-6" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round"/>
+<text x="1174" y="470" class="body">结果包完整性</text>
+<text x="1416" y="470" text-anchor="end" class="small green strong">通过</text>
+<path d="M1144 494H1416" class="line"/>
+
+<text x="1144" y="527" class="label strong">结果交付</text>
+<text x="1144" y="552" class="small muted">Markdown 主文档与图片资源</text>
+<rect x="1144" y="576" width="272" height="46" rx="8" fill="#0e8f4b"/>
+<path d="M1280 589v15m-5-5 5 5 5-5M1272 605h16" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="1300" y="604" text-anchor="middle" font-size="13" font-weight="700" fill="#fff">导出 ZIP</text>
+<rect x="1144" y="637" width="272" height="43" rx="8" fill="#fff" stroke="#d9e0e5"/>
+<path d="M1257 651h13l4 4v12h-17zM1270 651v4h4" fill="none" stroke="#344054" stroke-width="1.4" stroke-linejoin="round"/>
+<text x="1300" y="664" text-anchor="middle" class="body strong">打开结果目录</text>
+<rect x="1144" y="704" width="272" height="46" rx="8" fill="#f5f7f8"/>
+<circle cx="1162" cy="727" r="7" fill="none" stroke="#64748b" stroke-width="1.3"/>
+<text x="1162" y="730" text-anchor="middle" font-size="9" fill="#64748b">i</text>
+<text x="1176" y="731" class="small muted">结果可离线阅读 · 不依赖在线账号</text>
+</svg>

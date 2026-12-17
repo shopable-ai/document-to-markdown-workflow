@@ -27,6 +27,7 @@ default_context:
   do_not_load_by_default:
     - .prompt/**
     - prompts/**
+    - docs/prompts/**
     - requirements/PROJECT-GOAL-AND-SCOPE.md
     - requirements/REQUIREMENT-TREE.md
     - execution/ENGINEERING-TASK-TREE.md

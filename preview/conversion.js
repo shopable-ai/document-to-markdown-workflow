@@ -637,6 +637,7 @@ function batchConcurrencyText(concurrency) {
 const recoverDialog = $("#recoverBooksDialog");
 const workbenchTitle = document.title;
 let recoveryPlan = [];
+let recoveryDialogTaskId = null;
 
 function recoveryTargets(visible) {
   if (!exportChecked.size && !state.checked.size) return visible;
@@ -726,11 +727,20 @@ function requestRecovery(taskId) {
     return "<li><strong>" + escapeHtml(task.name) + "</strong><span>" + escapeHtml(action) + "</span></li>";
   }).join("");
   $("#retryAfterRepairOption").hidden = !count;
+  recoveryDialogTaskId = taskId ?? null;
+  recoverDialog.returnValue = "";
   recoverDialog.showModal();
   renderRecoveryControls(state.online && !state.busy);
 }
 
 $("#recoverBooksButton").addEventListener("click", () => requestRecovery());
+
+recoverDialog.addEventListener("close", () => {
+  if (recoverDialog.open || recoverDialog.returnValue === "submit") return;
+  const row = recoveryDialogTaskId === null ? null : taskRow(recoveryDialogTaskId);
+  const trigger = recoveryDialogTaskId === null ? $("#recoverBooksButton") : row?.querySelector("[data-recover-row]");
+  (trigger && !trigger.hidden && !trigger.disabled ? trigger : row || $("#detailHeading")).focus({ preventScroll: true });
+});
 
 $("#confirmRecoverBooks").addEventListener("click", () => {
   if (!recoverDialog.open || $("#confirmRecoverBooks").disabled || !state.online || state.busy) return;
@@ -739,7 +749,8 @@ $("#confirmRecoverBooks").addEventListener("click", () => {
   const requestId = crypto.randomUUID().replaceAll("-", "");
   const payload = {ids, request_id: requestId, book_jobs: policy ? preferredBookJobs(policy) : null,
     retry_after_repair: !$("#retryAfterRepairOption").hidden && $("#retryAfterRepair").checked};
-  recoverDialog.close();
+  recoverDialog.close("submit");
+  $("#detailHeading").focus({ preventScroll: true });
   void mutate(async () => {
     const result = await post("recover-books", payload);
     const accepted = result.batches.flatMap(batch => batch.tasks).filter(task => task.recovery?.request_id === requestId);
@@ -1015,9 +1026,12 @@ function renderRows() {
       const recoveryNote = recoveryReason ? '<span class="row-file-note row-recovery-note">' + escapeHtml(recoveryReason) + '</span>' : '';
       let recoveryButton = "";
       if (recoverable) {
-        const action = task.recovery_action === "repair" ? "修复" : "重转";
-        recoveryButton = '<button type="button" class="row-icon recovery-action" data-recover-row="' + id +
-          '" aria-haspopup="dialog" aria-label="' + action + ' ' + name + '">' + action + '</button>';
+        const repairPages = task.recovery_action === "repair";
+        const label = repairPages ? "处理异常页" : isPdfTask(task) ? "整本重转" : "重新转换这本书";
+        const style = repairPages ? "page-repair-action" : "recovery-action";
+        recoveryButton = rowIconTooltip("recovery-tooltip", '<button type="button" class="row-icon ' + style +
+          '" data-recover-row="' + id + '" aria-haspopup="dialog" aria-label="' + label + ' ' + name + '">' +
+          icon(repairPages ? "pageRepair" : "refresh", 17) + '</button>', label);
       } else if (recovery === "retry") {
         const pdf = isPdfTask(task);
         const popup = pdf ? ' aria-haspopup="dialog"' : '';
@@ -1287,7 +1301,7 @@ async function renderPreview() {
   state.previewKey = key;
   if (!available) {
     if (state.online && canRecover(task)) {
-      const action = task.recovery_action === "repair" ? "点「修复」核查异常页" : "点「重转」重新转换整本书";
+      const action = task.recovery_action === "repair" ? "点修复图标核查异常页" : "点重转图标重新转换整本书";
       previewMessage("在「异常」列表中" + action + "。" + (task.report ? "可在「输出文件」查看验收报告。" : ""));
       return;
     }
@@ -2929,7 +2943,7 @@ $("#taskRows").addEventListener("click", (event) => {
   const row = event.target.closest("[data-row-id]");
   if (!row || event.target.matches("input")) return;
   changeTask(row.dataset.rowId);
-  if (event.target.closest(".file-name") || row.querySelector(".recovery-action")) focusTaskDetails();
+  if (event.target.closest(".file-name") || row.querySelector("[data-recover-row], .recovery-action")) focusTaskDetails();
 });
 $("#taskRows").addEventListener("keydown", (event) => {
   if (event.target.matches("[data-row-id]") && (event.key === "Enter" || event.key === " ")) {

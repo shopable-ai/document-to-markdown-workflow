@@ -1504,6 +1504,13 @@ async function checkRecoveryQueue(page, fixture, origin, width, scope) {
     const before = posts().length;
     await openPlan(books, button);
     assert.equal(posts().length, before);
+    const refreshWhileOpen = button && width === desktop.width && scope === 'checked';
+    if (refreshWhileOpen) {
+      const oldButton = await button.elementHandle();
+      running.processed_pages = 2;
+      await expect.poll(() => oldButton.evaluate(control => control.isConnected)).toBe(false);
+      await oldButton.dispose();
+    }
     const [response] = await Promise.all([
       page.waitForResponse(checkResponse('/recover-books', 'POST')),
       button && width === desktop.width ? confirm.evaluate(control => { control.click(); control.click(); }) : activate(confirm),
@@ -1511,6 +1518,7 @@ async function checkRecoveryQueue(page, fixture, origin, width, scope) {
     assert.ok(response.ok());
     await expect(dialog).toBeHidden();
     await expect(status).toBeVisible();
+    if (refreshWhileOpen) await expect(page.locator('#detailHeading')).toBeFocused();
     for (const book of books) {
       await expect(row(page, book.id)).toBeVisible();
       await expect(recoverRow(book)).toHaveCount(0);
@@ -1525,10 +1533,45 @@ async function checkRecoveryQueue(page, fixture, origin, width, scope) {
   await expect(trigger).toHaveText('一次性修复 · 列表内 5 本');
   await expect(page.locator('[data-recover-row]')).toHaveCount(targets.length);
   for (const book of targets) {
-    await expect(recoverRow(book)).toHaveText(book.recovery_action === 'repair' ? '修复' : '重转');
-    await expect(recoverRow(book)).toBeEnabled();
+    const button = recoverRow(book);
+    const label = book.recovery_action === 'repair' ? '处理异常页' : book.format === 'epub' ? '重新转换这本书' : '整本重转';
+    await expect(button).toHaveText('');
+    await expect(button.locator('svg[aria-hidden="true"]')).toBeVisible();
+    await expect(button).toHaveAccessibleName(label + ' ' + book.name);
+    await expect(button).toBeEnabled();
     await assertRowActionsFit(row(page, book.id), book.package_path ? 3 : 2);
   }
+  const repairButton = recoverRow(repairs[0]);
+  const repairTooltip = row(page, repairs[0].id).locator('.recovery-tooltip .icon-tooltip-label');
+  await expect(repairTooltip).toBeHidden();
+  await activate(row(page, repairs[0].id).locator('.elapsed-cell'));
+  await expect(page.locator('#detailHeading')).toBeFocused();
+  if (width === desktop.width) {
+    await repairButton.hover();
+    await expect(repairTooltip).toBeVisible();
+    await page.mouse.move(0, 0);
+    await expect(repairTooltip).toBeHidden();
+    await repairButton.focus();
+    await expect(repairTooltip).toBeVisible();
+    await expect(repairTooltip).toHaveText('处理异常页');
+    await page.keyboard.press('Enter');
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByRole('button', {name: '取消'})).toBeFocused();
+    await expect(dialog.locator('#recoverBooksList li')).toHaveCount(1);
+    await expect(dialog.locator('#recoverBooksList li')).toContainText(repairs[0].name);
+    const oldButton = await repairButton.elementHandle();
+    running.processed_pages = 1;
+    await expect.poll(() => oldButton.evaluate(button => button.isConnected)).toBe(false);
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeHidden();
+    await expect(repairButton).toBeFocused();
+    await oldButton.dispose();
+  } else {
+    await openPlan([repairs[0]], repairButton);
+    await dialog.getByRole('button', {name: '取消'}).tap();
+    await expect(dialog).toBeHidden();
+  }
+  assert.deepEqual(posts(), []);
   if (scope === 'all') {
     const search = page.locator('#globalSearch');
     await row(page, 'passed').getByRole('checkbox').check();
@@ -1550,7 +1593,7 @@ async function checkRecoveryQueue(page, fixture, origin, width, scope) {
   await filter(page, 'review').click();
   await expect(trigger).toBeVisible();
   await selectFile(page, repairs[0]);
-  await expect(page.locator('#markdownPreview')).toContainText('点「修复」核查异常页');
+  await expect(page.locator('#markdownPreview')).toContainText('点修复图标核查异常页');
   await expect(page.locator('#pageRepairBlockReason')).toBeHidden();
   const expected = scope === 'checked' ? [repairs[0], epub] : targets;
   if (scope === 'checked') {
@@ -1621,7 +1664,7 @@ async function checkRecoveryQueue(page, fixture, origin, width, scope) {
   await expect(status).not.toContainText(/排队\s*[1-9]/);
   assert.equal(posts().length, 1);
   await expect(trigger).toHaveText('一次性修复 · 列表内 1 本');
-  await expect(recoverRow(successor)).toHaveText('重转');
+  await expect(recoverRow(successor)).toHaveAccessibleName('整本重转 ' + successor.name);
   await submitPlan([successor], recoverRow(successor));
   await expect(status).toContainText(/排队\s*1\s*本/);
   await expect(trigger).toBeHidden();

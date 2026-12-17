@@ -2047,14 +2047,15 @@ def _repeated_boundary_lines(page_texts: dict[int, str]) -> tuple[set[str], set[
     footer_counts: Counter[str] = Counter()
     for text in page_texts.values():
         lines = text.splitlines()
-        for index in _boundary_nonempty_indices(lines, first=True):
-            value = lines[index].strip()
-            if len(value) <= 80 and not PROTECTED_BOUNDARY_RE.match(value):
-                header_counts[value] += 1
-        for index in _boundary_nonempty_indices(lines, first=False):
-            value = lines[index].strip()
-            if len(value) <= 80 and not PROTECTED_BOUNDARY_RE.match(value):
-                footer_counts[value] += 1
+        for first, counts in ((True, header_counts), (False, footer_counts)):
+            candidates = {
+                lines[index].strip()
+                for index in _boundary_nonempty_indices(lines, first=first)
+            }
+            counts.update(
+                value for value in candidates
+                if len(value) <= 80 and not PROTECTED_BOUNDARY_RE.match(value)
+            )
     threshold = max(3, math.ceil(len(page_texts) * 0.1))
     return (
         {value for value, count in header_counts.items() if count >= threshold},

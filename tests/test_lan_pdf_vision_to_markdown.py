@@ -247,6 +247,44 @@ def test_run_page_cleanup_preserves_page_image_references(tmp_path: Path):
         assert saved["page_state"] == "cleaned"
 
 
+def test_page_cleanup_counts_repeated_boundary_lines_by_distinct_page(tmp_path: Path):
+    run_root = tmp_path / "run"
+    repeated_body = "我们要调整自己到一个创造者心态。"
+    shared_header = "本书固定页眉"
+    shared_footer = "本书固定页脚"
+    for page in (1, 2, 3):
+        body = [shared_header, f"第 {page} 页正文。"]
+        if page == 1:
+            body.extend([repeated_body] * 3)
+        body.append(shared_footer)
+        write_page(run_root, page, page_text(page, f"标题 {page}", "\n\n".join(body)))
+        write_page_result(run_root, page, "omit")
+
+    result = vision.run_page_cleanup(run_root=run_root, pages=[1, 2, 3])
+
+    assert result["status"] == "passed"
+    for page in (1, 2, 3):
+        text = (run_root / "page-units" / f"p{page:03d}.md").read_text(encoding="utf-8")
+        assert shared_header not in text
+        assert shared_footer not in text
+        assert text.count(repeated_body) == (3 if page == 1 else 0)
+
+
+def test_repeated_headers_require_occurrences_on_distinct_pages():
+    repeated_body = "正文在同一页重复。"
+    shared_header = "本书固定页眉"
+    page_texts = {}
+    for page in (1, 2, 3, 4):
+        first_lines = [repeated_body] * 3 if page == 1 else [shared_header]
+        body = [f"第 {page} 页第 {line} 行正文。" for line in range(1, 6)]
+        page_texts[page] = page_text(page, f"标题 {page}", "\n\n".join(first_lines + body))
+
+    headers, footers = vision._repeated_boundary_lines(page_texts)
+
+    assert headers == {shared_header}
+    assert not footers
+
+
 def test_heading_repair_preserves_projected_image_reference(tmp_path: Path):
     run_root = tmp_path / "run"
     write_page(

@@ -17,9 +17,10 @@ from contextlib import contextmanager
 from pathlib import Path
 from zipfile import ZipFile
 
-from . import mineru_front_matter, mineru_press_blank, validate_mineru_pdf
-from .mineru_front_matter import FrontMatterRecovery, front_matter_recovery
+from . import mineru_front_matter, mineru_press_blank, mineru_reviewed_pages, validate_mineru_pdf
+from .mineru_front_matter import TAIL_PAGE_PROOF, FrontMatterRecovery, front_matter_recovery, tail_page_recovery
 from .mineru_press_blank import press_blank_proof
+from .mineru_reviewed_pages import REVIEWED_PAGE_PROOF, bound_reviews, reviewed_image_recovery, reviewed_page
 from .validate_mineru_pdf import (
     PAGE_REPAIR_EVIDENCE,
     PAGE_REPAIR_VERSION,
@@ -118,7 +119,7 @@ def _json_digest(value: object) -> str:
 # Bind the fingerprint to the loaded detector generation. Changing files on disk
 # must not re-enable attempts while a service still holds the old modules.
 _RULES_SHA256 = _json_digest([_digest(Path(module.__file__)) for module in
-                             (mineru_front_matter, mineru_press_blank, validate_mineru_pdf)])
+                             (mineru_front_matter, mineru_press_blank, mineru_reviewed_pages, validate_mineru_pdf)])
 
 
 def checkpoint_rules() -> str:
@@ -136,11 +137,25 @@ def repair_stage(stage: str, page: int | None = None):
         raise
 
 
-def _checkpoint_context(binding: dict) -> dict:
+def _replay_terminal_report(
+    report_path: Path, candidate: Path, source: Path, review_receipt: dict | None, *, allow_needs_review: bool,
+) -> dict | None:
+    try:
+        _require_kind(report_path, stat.S_ISREG, "page repair validation report")
+        saved = _json_object(report_path.read_bytes())
+    except (OSError, ValueError):
+        return None
+    if saved.get("status") != "passed" and not (allow_needs_review and saved.get("status") == "needs-review"):
+        return None
+    replayed = validate_package(candidate, source, "all", page_repair=True, review_receipt=review_receipt)
+    return saved if _json_digest(replayed) == _json_digest(saved) else None
+
+
+def _checkpoint_context(binding: dict, reviews: dict) -> dict:
     # Detector changes can make a previously unresolved page eligible or change the
     # proof format. The worker checkpoint version covers this module's own policy.
     return {"version": _CHECKPOINT_VERSION, "binding_sha256": _json_digest(binding),
-            "rules_sha256": checkpoint_rules()}
+            "rules_sha256": checkpoint_rules(), "reviews_sha256": _json_digest(reviews)}
 
 
 def _save_page_checkpoint(
@@ -155,6 +170,7 @@ def _save_page_checkpoint(
 
 def _load_page_checkpoint(
     path: Path, context: dict, page: int, proof: object, binding: dict, original: bytes, pair: tuple[int, ...],
+    review: dict | None,
 ) -> tuple[bool, FrontMatterRecovery | None]:
     try:
         _require_kind(path, stat.S_ISREG, "repair page checkpoint")
@@ -162,6 +178,17 @@ def _load_page_checkpoint(
         expected = {**context, "page": page, "proof_sha256": _json_digest(proof), "retry": False}
         if _json_digest({key: record.get(key) for key in expected}) != _json_digest(expected):
             return False, None
+        if review is not None:
+            reviewed = {"kind": REVIEWED_PAGE_PROOF, "page": page, **review}
+            if _json_digest(proof) != _json_digest(reviewed):
+                return False, None
+            if review["action"] == "omit-noncontent":
+                return True, None
+            png = base64.b64decode(record["png"], validate=True)
+            recovery = reviewed_image_recovery(original, reviewed, png)
+            if recovery.fragment != base64.b64decode(record["fragment"], validate=True):
+                return False, None
+            return True, recovery
         if proof is None or proof == WILEY_WATERMARK_PROOF:
             return True, None
         if not isinstance(proof, dict) or type(proof.get("page")) is not int or proof["page"] != page:
@@ -169,7 +196,7 @@ def _load_page_checkpoint(
         kind = proof.get("kind")
         if kind == "press-trim-blank":
             return proof.get("source_sha256") == binding["source_sha256"], None
-        if not ((kind == "front-matter-source-page" and page in (1, 2))
+        if not (kind == TAIL_PAGE_PROOF or (kind == "front-matter-source-page" and page in (1, 2))
                 or (page in pair and kind == ILLUSTRATION_SEQUENCE_KIND and proof.get("pages") == list(pair))):
             return False, None
         asset = f"repairs/page-{page:06d}.png"
@@ -178,6 +205,7 @@ def _load_page_checkpoint(
             return False, None
         offset = anchor.get("offset")
         if (type(offset) is not int or not 0 <= offset <= len(original)
+                or (kind == TAIL_PAGE_PROOF and offset != len(original))
                 or anchor.get("markdown_sha256") != binding["index_sha256"]):
             return False, None
         png = base64.b64decode(record["png"], validate=True)
@@ -190,14 +218,17 @@ def _load_page_checkpoint(
         return False, None
 
 
-def _linked_pages(pages: list[int]) -> tuple[int, ...]:
+def _linked_pages(pages: list[int], reviews: dict) -> tuple[int, ...]:
     return (ILLUSTRATION_SEQUENCE_PAGES if illustration_sequence_recovery is not None
-            and set(ILLUSTRATION_SEQUENCE_PAGES) <= set(pages) else ())
+            and set(ILLUSTRATION_SEQUENCE_PAGES) <= set(pages)
+            and not any(str(page) in reviews for page in ILLUSTRATION_SEQUENCE_PAGES) else ())
 
 
-def _restore_checkpoints(receipts: Path, manifest: dict | None, binding: dict, original: bytes, pair: tuple[int, ...]):
+def _restore_checkpoints(
+    receipts: Path, manifest: dict | None, binding: dict, original: bytes, pair: tuple[int, ...], reviews: dict,
+):
     pages = binding["target_pages"]
-    context = _checkpoint_context(binding)
+    context = _checkpoint_context(binding, reviews)
     proofs: dict[str, dict | None] = {}
     restored: dict[int, FrontMatterRecovery] = {}
     previous = manifest.get("page_proofs") if manifest and manifest.get("version") in PAGE_REPAIR_VERSIONS else None
@@ -210,7 +241,7 @@ def _restore_checkpoints(receipts: Path, manifest: dict | None, binding: dict, o
             proof = previous[key]
             if manifest["version"] == PAGE_REPAIR_VERSION:
                 reuse, recovery = _load_page_checkpoint(
-                    receipts / f"{page}.json", context, page, proof, binding, original, pair,
+                    receipts / f"{page}.json", context, page, proof, binding, original, pair, reviews.get(key),
                 )
                 if reuse:
                     proofs[key] = proof
@@ -219,7 +250,7 @@ def _restore_checkpoints(receipts: Path, manifest: dict | None, binding: dict, o
                     continue
             # The legacy watermark proof is a fixed positive disposition. A
             # legacy null provides no distinction between no match and failure.
-            if legacy and page not in pair and proof == WILEY_WATERMARK_PROOF:
+            if legacy and page not in pair and key not in reviews and proof == WILEY_WATERMARK_PROOF:
                 proofs[key] = WILEY_WATERMARK_PROOF.copy()
 
         sequence = [page for page in pair if isinstance(previous.get(str(page)), dict)
@@ -232,7 +263,9 @@ def _restore_checkpoints(receipts: Path, manifest: dict | None, binding: dict, o
     return proofs, restored
 
 
-def inspect_page_checkpoints(candidate: Path, base: Path, registered: dict) -> tuple[list[int], list[int], str]:
+def inspect_page_checkpoints(
+    candidate: Path, base: Path, registered: dict, *, review_receipt: dict | None = None,
+) -> tuple[list[int], list[int], str]:
     """Read exactly the evidence the worker can reuse, without running page probes."""
     evidence = candidate / "evidence"
     path = evidence / PAGE_REPAIR_EVIDENCE
@@ -249,15 +282,17 @@ def inspect_page_checkpoints(candidate: Path, base: Path, registered: dict) -> t
         original = reader.read_bytes()
         if not isinstance(binding, dict) or binding != {**registered, "index_sha256": hashlib.sha256(original).hexdigest()}:
             return [], [], "identity"
+        reviews = bound_reviews(review_receipt, binding, original)
         receipts = evidence / _CHECKPOINT_DIRECTORY
         if os.path.lexists(receipts):
             _require_kind(receipts, stat.S_ISDIR, "repair checkpoint directory")
-        proofs, _ = _restore_checkpoints(receipts, manifest, binding, original, _linked_pages(binding["target_pages"]))
+        pair = _linked_pages(binding["target_pages"], reviews)
+        proofs, _ = _restore_checkpoints(receipts, manifest, binding, original, pair, reviews)
         listed = manifest.get("page_proofs")
         invalid = not isinstance(listed, dict) or bool(listed.keys() - proofs.keys())
         reason = "invalid" if invalid else "saved" if proofs else "missing"
         return sorted(map(int, proofs)), sorted(int(k) for k, proof in proofs.items() if proof is not None), reason
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError):
         return [], [], "identity"
 
 
@@ -265,7 +300,7 @@ def run_page_repair(
     *, source: Path, base: Path, candidate: Path, pages: list[int], source_sha256: str,
     repair_id: str, task_id: str, run_id: str, cancelled: Callable[[], bool],
     progress: Callable[[str, list[int], list[int]], None],
-    base_archive_sha256: str | None = None,
+    base_archive_sha256: str | None = None, review_receipt: dict | None = None,
 ) -> dict | None:
     """Checkpoint each target and report progress as (status, checked pages, resolved pages)."""
     if not valid_repair_pages(pages):
@@ -296,12 +331,13 @@ def run_page_repair(
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if cancelled():
             return None
-        return _repair_locked(source, base, root, registered, cancelled, progress, base_archive_sha256)
+        return _repair_locked(source, base, root, registered, cancelled, progress, base_archive_sha256, review_receipt)
 
 
 def _repair_locked(
     source: Path, base: Path, candidate: Path, registered: dict, cancelled: Callable[[], bool],
     progress: Callable[[str, list[int], list[int]], None], base_archive_sha256: str | None,
+    review_receipt: dict | None,
 ) -> dict | None:
     evidence, reports = candidate / "evidence", candidate / "reports"
     for directory in (evidence, reports):
@@ -351,16 +387,35 @@ def _repair_locked(
         middle_document = _json_object(archive.read("middle_json.json"))
     if hashlib.sha256(original).hexdigest() != binding["index_sha256"]:
         raise ValueError("page repair base archive Markdown does not match the reader fingerprint")
+    reviews = bound_reviews(review_receipt, binding, original)
 
     receipts = evidence / _CHECKPOINT_DIRECTORY
+    if os.path.lexists(receipts):
+        _require_kind(receipts, stat.S_ISDIR, "repair checkpoint directory")
+    context = _checkpoint_context(binding, reviews)
+    pair = _linked_pages(pages, reviews)
+    proofs, restored = _restore_checkpoints(receipts, manifest, binding, original, pair, reviews)
+    if cancelled():
+        return None
+    if manifest is not None and manifest.get("version") in PAGE_REPAIR_VERSIONS:
+        # A needs-review report cannot attest that all probes finished under the
+        # current rules. Require reusable checkpoints before replaying it.
+        allow_needs_review = manifest["version"] == PAGE_REPAIR_VERSION and len(proofs) == len(pages)
+        with repair_stage("validation"):
+            saved = _replay_terminal_report(
+                report_path, candidate, source, review_receipt, allow_needs_review=allow_needs_review,
+            )
+        if cancelled():
+            return None
+        if saved is not None:
+            progress("validating", pages.copy(), saved["page_repair"]["resolved_pages"].copy())
+            return None if cancelled() else saved
+
+    with repair_stage("report"):
+        report_path.unlink(missing_ok=True)
     receipts.mkdir(mode=0o700, exist_ok=True)
     _require_kind(receipts, stat.S_ISDIR, "repair checkpoint directory")
     _sync_directory(evidence)
-    context = _checkpoint_context(binding)
-    pair = _linked_pages(pages)
-    proofs, restored = _restore_checkpoints(receipts, manifest, binding, original, pair)
-    if cancelled():
-        return None
 
     updated = {"version": PAGE_REPAIR_VERSION, "binding": binding, "page_proofs": proofs}
     if manifest != updated:
@@ -391,6 +446,12 @@ def _repair_locked(
         if key in proofs:
             continue
         with repair_stage("probe", page):
+            if key in reviews:
+                proof, recovery = reviewed_page(source, page, original, reviews[key])
+                if cancelled():
+                    return None
+                commit([(page, proof, recovery)])
+                continue
             if try_sequence and page == pair[0]:
                 sequence = illustration_sequence_recovery(
                     source, original, middle_document, source_sha256=baseline["source_sha256"],
@@ -404,7 +465,9 @@ def _repair_locked(
             recovery = None
             if proof is None:
                 try:
-                    if recovery := front_matter_recovery(source, page, original, middle_document):
+                    recovery = (front_matter_recovery(source, page, original, middle_document)
+                                or tail_page_recovery(source, page, original, middle_document, reviews))
+                    if recovery is not None:
                         proof, error = recovery.proof, None
                 except _PROBE_ERRORS as exc:
                     error = error or exc
@@ -423,7 +486,7 @@ def _repair_locked(
     if cancelled():
         return None
     with repair_stage("validation"):
-        report = validate_package(candidate, source, "all", page_repair=True)
+        report = validate_package(candidate, source, "all", page_repair=True, review_receipt=review_receipt)
     if cancelled():
         return None
     report.setdefault("index_sha256", None)

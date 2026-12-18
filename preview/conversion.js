@@ -192,7 +192,9 @@ const canRecover = (task) => !!task && state.snapshot.capabilities?.recovery_que
     hasRepairTargetPages(pageRepairFor(task)) && !pageRepairActive(pageRepairFor(task)) && !pageRepairPaused(pageRepairFor(task)) : task.recovery_action === "retry");
 const retryOrigin = (task) => task.retry_of || task.batch?.retry_of;
 const conversionSubmitted = (task) => ["queued", "starting"].includes(task.status);
-const pageRepairAction = (repair) => repair?.status === "interrupted" ? "继续处理异常页" :
+const canContinuePageRepair = (repair) => repair?.status === "interrupted" ||
+  (repair?.status === "needs-review" && !!repair.review_receipt_sha256);
+const pageRepairAction = (repair) => canContinuePageRepair(repair) ? "继续处理异常页" :
   repair?.status === "failed" ? "重试处理异常页" : "处理异常页";
 const pageRepairCount = (repair, pages) => new Set((pages ?? []).filter(page => repair.pages.includes(page))).size;
 const pageRepairChecked = (repair) => pageRepairCount(repair, repair.checked_pages);
@@ -213,8 +215,11 @@ function pageRepairScope(repair) {
   return [target + reader + reused + recheck, checkpoint.reason].filter(Boolean).join(" ");
 }
 
-const pageRepairConfirmationScope = (repair) => [pageRepairScope(repair), repair.reason].filter(Boolean).join(" ");
-const pageRepairScopeKey = (repair) => JSON.stringify([repair.id, repair.status, pageRepairConfirmationScope(repair)]);
+const pageRepairConfirmationScope = (repair) => [pageRepairScope(repair), repair.reason,
+  repair.review_receipt_sha256 && "将使用已登记的原页复核结果。"].filter(Boolean).join(" ");
+const pageRepairScopeKey = (repair) => JSON.stringify([
+  repair.id, repair.status, pageRepairConfirmationScope(repair), repair.review_receipt_sha256,
+]);
 
 function pageRepairFailureText(failure) {
   if (!failure) return "";
@@ -238,6 +243,7 @@ function pageRepairNextStep(task, unavailable) {
     return cause + (task.can_retry ? "当前服务支持大文件，可在详情单独确认「整本重转」。" :
       "请核对原 PDF 和服务状态后再尝试整本转换。") + "若仍超限，可按页拆成较小的分册分别转换和验收。" + exportNote;
   }
+  if (pageRepairFor(task)?.review_path && !pageRepairPaused(pageRepairFor(task))) return "";
   if (task.report || pageRepairFor(task)?.report) {
     return "请打开现有验收报告，核对原 PDF 和报告列出的物理页。" + exportNote;
   }
@@ -327,6 +333,9 @@ function renderPageRepair(task) {
   setText("#pageRepairBlanks", "已确认空白或仅含印刷标记的物理页 " + blanks.join("、"));
   $("#pageRepairResolved").hidden = !otherResolved.length;
   setText("#pageRepairResolved", "已处理的物理页 " + otherResolved.join("、"));
+  const unresolved = repair?.unresolved_pages ?? [];
+  $("#pageRepairUnresolved").hidden = !unresolved.length;
+  setText("#pageRepairUnresolved", "待复核的原 PDF 物理页 " + unresolved.join("、"));
   $("#pageRepairId").hidden = !repair?.id;
   setText("#pageRepairId", "异常页处理记录 " + (repair?.id || ""));
   const detailReason = [pageRepairPauseReason(repair) || unavailable || repair?.reason ||
@@ -337,6 +346,9 @@ function renderPageRepair(task) {
   const nextStep = pageRepairNextStep(task, unavailable);
   $("#pageRepairNextStep").hidden = !nextStep;
   setText("#pageRepairNextStep", nextStep);
+  const reviewPath = repair?.review_path;
+  $("#pageRepairReviewPath").hidden = !reviewPath;
+  setText("#pageRepairReviewPath", reviewPath ? "核对原 PDF 后，将复核结果登记到 " + reviewPath + "。刷新后可查看是否能继续处理。" : "");
   $("#stopPageRepairButton").hidden = !active;
   const stopping = active && stopRequested.has(task.id);
   $("#stopPageRepairButton").disabled = !state.online || state.busy || stopping;
@@ -2861,7 +2873,7 @@ function requestPageRepair(task, trigger) {
   pageRepairTarget = { id: task.id, scope: pageRepairScopeKey(repair), trigger };
   setText("#pageRepairName", task.name);
   setText("#pageRepairDialogScope", pageRepairConfirmationScope(repair));
-  setText("#confirmPageRepair", repair.status === "interrupted" ? "继续处理" : repair.status === "failed" ? "重试处理" : "开始处理");
+  setText("#confirmPageRepair", canContinuePageRepair(repair) ? "继续处理" : repair.status === "failed" ? "重试处理" : "开始处理");
   pageRepairDialog.returnValue = "";
   renderPageRepairDialog();
   pageRepairDialog.showModal();

@@ -1619,7 +1619,6 @@ async function checkMixedBatchRecovery(page, fixture, origin, width) {
   await expect(rows(page)).toHaveCount(4);
   const pdfRow = row(page, pdf.id), epubRow = row(page, epub.id);
   const resume = pdfRow.locator('[data-resume-row]');
-  const retryPdf = pdfRow.locator('[data-retry-row]');
   const retry = epubRow.getByRole('button', {name: '重新转换 ' + epub.name});
   await expect(pdfRow.getByText('MinerU 输出缺少图片 fig3.png')).toBeVisible();
   await expect(epubRow.getByText(epubFallback)).toBeVisible();
@@ -1643,7 +1642,7 @@ async function checkMixedBatchRecovery(page, fixture, origin, width) {
   Object.assign(running, {status: 'passed'});
   epub.can_retry = true;
   Object.assign(pdf, {can_retry: true, retry_tier: 'basic', attempt_counts: {converted: 3, failed: 3, revalidated: 0}});
-  await expect(retryPdf).toHaveCount(0);
+  await expect(pdfRow.locator('[data-retry-row]')).toHaveCount(0);
   await expect(resume).toHaveCount(0);
   await selectFile(page, pdf);
   await expect(detailField(page, '本批记录')).toHaveText('转换 3 次 · 失败 3 次');
@@ -2037,7 +2036,8 @@ async function checkCompletedUnresolvedPageRepair(page, fixture, origin, width) 
     recovery: {request_id: 'a'.repeat(32), phase: 'done', action: 'repair', order: 1},
     page_recovery_block_reason: '核查结束，缺失内容仍待复核。' + nextStep,
     page_repair: {id: 'b'.repeat(32), status: 'needs-review', can_start: false, pages: [physicalPage],
-      checked_pages: [physicalPage], resolved_pages: [], reused_pages: 202, report: true},
+      checked_pages: [physicalPage], resolved_pages: [], reused_pages: 202, report: true,
+      unresolved_pages: [physicalPage], review_path: '/controlled-fixture/state/page-reviews/completed-unresolved.json'},
   });
   fixture.state.capabilities = {recovery_queue: true, pdf_page_recovery_only: true};
   fixture.state.batches.push(batch('completed-unresolved-batch', 'needs-review', [book]));
@@ -2057,6 +2057,8 @@ async function checkCompletedUnresolvedPageRepair(page, fixture, origin, width) 
   await expect(scope).toContainText('PDF 物理页 ' + physicalPage + '）');
   await expect(page.locator('#pageRepairReason')).toBeVisible();
   await expect(page.locator('#pageRepairReason')).toContainText(nextStep);
+  await expect(page.locator('#pageRepairUnresolved')).toHaveText('待复核的原 PDF 物理页 ' + physicalPage);
+  await expect(page.locator('#pageRepairReviewPath')).toContainText(book.page_repair.review_path);
 
   const original = page.getByRole('link', {name: '打开原独立验收报告', exact: true});
   const candidate = page.getByRole('link', {name: '打开候选结果独立验收报告', exact: true});
@@ -2072,6 +2074,48 @@ async function checkCompletedUnresolvedPageRepair(page, fixture, origin, width) 
   for (const id of ['pageRepairButton', 'detailPageRepairButton', 'detailRecoveryButton', 'recoverBooksButton']) {
     await expect(page.locator('#' + id)).toBeHidden();
   }
+
+  // A saved review receipt makes this same attempt eligible for a manual continuation.
+  const repair = book.page_repair;
+  delete book.page_recovery_block_reason;
+  book.recovery_action = 'repair';
+  Object.assign(repair, {can_start: true, review_receipt_sha256: '1'.repeat(64)});
+  const direct = page.locator('#detailPageRepairButton');
+  await expect(direct).toHaveAccessibleName('继续处理异常页');
+  await direct.click();
+  const directDialog = page.locator('#pageRepairDialog');
+  const directConfirm = directDialog.locator('#confirmPageRepair');
+  await expect(directConfirm).toHaveText('继续处理');
+  await expect(directDialog.locator('#pageRepairDialogScope')).toContainText('将使用已登记的原页复核结果');
+  repair.review_receipt_sha256 = '2'.repeat(64);
+  await expect(directConfirm).toBeDisabled();
+  await expect(directDialog.locator('#pageRepairDialogBlock')).toContainText('处理范围或任务状态已更新');
+  await page.keyboard.press('Escape');
+  await expect(directDialog).toBeHidden();
+
+  const queued = bookRow.getByRole('button', {name: '继续处理异常页 ' + book.name, exact: true});
+  await queued.click();
+  const queueDialog = page.locator('#recoverBooksDialog');
+  const queueConfirm = queueDialog.locator('#confirmRecoverBooks');
+  await expect(queueDialog.locator('#recoverBooksList')).toContainText('将使用已登记的原页复核结果');
+  repair.review_receipt_sha256 = '3'.repeat(64);
+  await expect(queueConfirm).toBeDisabled();
+  await expect(queueDialog.locator('#recoveryChanged')).toBeVisible();
+  assert.deepEqual(fixture.calls.filter(call => call.method === 'POST'), []);
+  await page.keyboard.press('Escape');
+  await expect(queueDialog).toBeHidden();
+  await queued.click();
+  const [submitted] = await Promise.all([
+    page.waitForResponse(checkResponse('/recover-books', 'POST')),
+    queueConfirm.click(),
+  ]);
+  assert.ok(submitted.ok());
+  const posts = fixture.calls.filter(call => call.method === 'POST');
+  assert.deepEqual(posts.map(call => call.endpoint), ['/recover-books']);
+  assert.deepEqual(posts[0].body.ids, [book.id]);
+  assert.equal(posts[0].body.retry_after_repair, false);
+  await expect(page.locator('#recoveryStatus')).toContainText('排队 1 本');
+  await expect(zipButton(page)).toBeDisabled();
 }
 
 async function checkPassedPageRepairHistory(page, fixture, origin) {

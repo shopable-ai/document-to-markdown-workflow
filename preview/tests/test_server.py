@@ -1304,6 +1304,58 @@ def test_auto_recovery_skips_deterministic_and_unknown_ebook_failures(staged_app
     assert app.state()["batches"][-1]["tasks"][0]["conversion_attempt_count"] == 2
 
 
+def test_recovery_receipt_changes_and_delayed_duplicates_survive_restart(submitted_books, monkeypatch):
+    app, _, (book, _), ((base, _), _), _, _ = submitted_books
+    task_id = book["id"]
+    path = base / server.REPORT
+    report = json.loads(path.read_bytes())
+    archive_hash = hashlib.sha256((base / "evidence/raw.zip").read_bytes()).hexdigest()
+    report.update(archive_sha256=archive_hash, physical_page_count=1, selected_pages=[1],
+                  failures=[{"code": "suspicious-empty-page", "page": 1}],
+                  checks={"middle_json_physical_sequence": True, "source_sha256_still_matches": True,
+                          "empty_middle_pages_checked_against_source": False})
+    path.write_text(json.dumps(report))
+    review_path = app.state_dir / "page-reviews" / f"{task_id}.json"
+    review_path.parent.mkdir()
+    receipt = {"method": "visual-inspection", "source_sha256": book["sha256"], "archive_sha256": archive_hash,
+               "index_sha256": hashlib.sha256((base / server.INDEX).read_bytes()).hexdigest(), "pages": {
+                   "1": {"action": "omit-noncontent", "note": "Reviewed mark.", "png_sha256": "1" * 64}}}
+    first = {"ids": [task_id], "request_id": "a" * 32}
+    second = {"ids": [task_id], "request_id": "b" * 32}
+    app.recover_books(first)
+    review_path.write_text(json.dumps(receipt))
+    started = []
+    monkeypatch.setattr(app, "launch_page_repair", lambda *args: started.append(args))
+    app.dispatch_next_batch()
+    assert not started and app.data["recoveries"][task_id]["phase"] == "blocked"
+    assert "复核记录已更改" in app.data["recoveries"][task_id]["reason"]
+
+    review_path.write_text("invalid")
+    task = app.state()["batches"][0]["tasks"][0]
+    assert not task["page_repair"]["can_start"]
+    assert task["page_repair"]["review_path"] == str(review_path)
+    assert "无法核验本机复核记录" in task["page_recovery_block_reason"]
+    with monkeypatch.context() as patch:
+        def unreadable(*_args):
+            raise PermissionError
+
+        patch.setattr(app, "page_review_bytes", unreadable)
+        assert len(app.state()["batches"][0]["tasks"]) == 2
+        with pytest.raises(server.APIError, match="无法核验本机复核记录"):
+            app.recover_books(second)
+
+    review_path.write_text(json.dumps(receipt))
+    app.recover_books(second)
+    app.dispatch_next_batch()
+    assert len(started) == 1
+    latest = app.data["recoveries"][task_id]
+    app.save(recoveries={task_id: {**latest, "phase": "blocked"}})
+    restarted = server.Preview(app.state_dir, app.output_root)
+    assert restarted.recover_books(first) == restarted.state()
+    assert restarted.data["recoveries"][task_id]["request_id"] == second["request_id"]
+    assert not restarted.pending_recoveries()
+
+
 def test_retry_history_skips_deleted_intermediate_attempt(submitted_books):
     app, original_batch, (book, _), _, _, _ = submitted_books
     middle = {**book, "id": "a" * 32}
@@ -1391,7 +1443,7 @@ def test_http_reader_uses_latest_accepted_attempt_and_keeps_prior_report(tmp_pat
     assert current["status"] == "passed" and current["markdown"]
 
 
-@pytest.mark.parametrize("change", ["revision", "tool"])
+@pytest.mark.parametrize("change", ["revision", "tool", "receipt"])
 def test_finished_page_review_retries_only_after_new_evidence(submitted_books, monkeypatch, change):
     from adapters import repair_mineru_pages
 
@@ -1403,8 +1455,9 @@ def test_finished_page_review_retries_only_after_new_evidence(submitted_books, m
     tools = {name: [name, 1] for name in server.PDF_PAGE_EVIDENCE_TOOLS}
     monkeypatch.setattr(server, "repair_tool_facts", tools.get)
 
-    def worker(*, candidate, repair_id, task_id, run_id, pages, progress, **_):
+    def worker(*, candidate, repair_id, task_id, run_id, pages, progress, review_receipt, **_):
         assert (task_id, run_id, pages) == (book["id"], batch["run_id"], [1])
+        assert (review_receipt is not None) == (change == "receipt" and bool(records))
         progress("validating", pages, [])
         result = {**report, "page_repair": {"id": repair_id, "task_id": task_id, "run_id": run_id,
                                            "target_pages": pages, "resolved_pages": []}}
@@ -1439,8 +1492,17 @@ def test_finished_page_review_retries_only_after_new_evidence(submitted_books, m
 
     if change == "revision":
         monkeypatch.setattr(server, "PDF_PAGE_REPAIR_REVISION", server.PDF_PAGE_REPAIR_REVISION + 1)
-    else:
+    elif change == "tool":
         tools["pdftotext"] = ["pdftotext", 2]
+    else:
+        review_path = Path(task()["page_repair"]["review_path"])
+        review_path.parent.mkdir()
+        review_path.write_text(json.dumps({
+            "method": "visual-inspection", "source_sha256": book["sha256"],
+            "archive_sha256": report["archive_sha256"],
+            "index_sha256": hashlib.sha256((base / server.INDEX).read_bytes()).hexdigest(),
+            "pages": {"1": {"action": "omit-noncontent", "note": "Reviewed mark.", "png_sha256": "1" * 64}},
+        }))
     assert task()["recovery_action"] == "repair" and not task()["recovery_automatic"]
     assert "可重新核查 PDF 物理页 1" in task()["page_repair"]["reason"]
     completed.clear()
@@ -1545,7 +1607,9 @@ def test_page_repair_http_deduplicates_and_resumes_the_same_candidate(submitted_
     runs = []
     finished = Event()
 
-    def worker(*, source, base, candidate, pages, source_sha256, repair_id, task_id, run_id, cancelled, progress, base_archive_sha256):
+    def worker(*, source, base, candidate, pages, source_sha256, repair_id, task_id, run_id, cancelled, progress,
+               base_archive_sha256, review_receipt):
+        assert review_receipt is None
         runs.append((repair_id, candidate, pages, task_id, run_id))
         progress("running", pages, pages)
         checked.set()
@@ -1605,6 +1669,9 @@ def test_page_repair_http_deduplicates_and_resumes_the_same_candidate(submitted_
             post("retry-book")
         assert blocked.value.code == 409
         post("cancel-page-repair")
+        restarted = server.Preview(app.state_dir, app.output_root)
+        assert restarted.page_repair_record(book["id"])["stop_requested"] is True
+        assert repair_task(restarted.state())["page_repair"]["status"] == "interrupted"
         stop_requested.set()
         assert finished.wait(5)
         assert repair_task(app.state())["page_repair"]["status"] == "interrupted"

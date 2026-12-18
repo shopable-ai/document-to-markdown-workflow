@@ -39,6 +39,7 @@ from adapters.lan_pdf_markdown_batch import (  # noqa: E402
     _child_log_root, _registered_mineru_attempts, run_root_for_entry,
 )
 from adapters.mineru_pdf_runtime import MAX_BOOK_JOBS, conversion_stage_prefix  # noqa: E402
+from adapters.mineru_reviewed_pages import InvalidPageReview, bound_reviews  # noqa: E402
 from adapters.pdf_background_task import _process_group_members, status_task as manager_status_task  # noqa: E402
 from preview import book_export, book_format, ebook_converter  # noqa: E402
 from workbench.single_book_server import (  # noqa: E402
@@ -1137,6 +1138,7 @@ class Preview:
             cleared_history = self.data.get("cleared_history", [])
             book_deletions = self.data.get("book_deletions", {})
             conversion_history = self.data.get("conversion_history", [])
+            recovery_requests = self.data.get("recovery_requests", [])
             auto_reclaim = self.data.get("auto_reclaim_sources", True)
             if (self.data.get("version") != 1 or not isinstance(self.data.get("batches"), list)
                     or not isinstance(self.data.get("pending"), list)
@@ -1145,6 +1147,8 @@ class Preview:
                     or not isinstance(self.data.get("recoveries", {}), dict)
                     or any(not ID.fullmatch(key) or not isinstance(record, dict)
                            for key, record in self.data.get("recoveries", {}).items())
+                    or not isinstance(recovery_requests, list)
+                    or any(not isinstance(value, str) or not ID.fullmatch(value) for value in recovery_requests)
                     or not isinstance(cleared_history, list)
                     or any(not isinstance(value, str) or not ID.fullmatch(value) for value in cleared_history)
                     or not isinstance(book_deletions, dict)
@@ -1723,16 +1727,23 @@ class Preview:
                 if entry["phase"] in {"waiting", "repairing", "retry"}}
 
     def enqueue_recoveries(self, tasks: list[dict], request_id: str, jobs: int, **updates) -> None:
+        if not tasks:
+            if updates:
+                self.save(**updates)
+            return
         order = self.data.get("queue_order", 0) + 1
         recoveries = self.data.get("recoveries", {}).copy()
+        requests = set(self.data.get("recovery_requests", []))
+        requests.update(item["request_id"] for item in recoveries.values())
         for task in tasks:
             recoveries[task["id"]] = {
                 "request_id": request_id, "order": order, "book_jobs": jobs,
                 "action": task["recovery_action"], "phase": "waiting",
                 "retry_after_repair": False,
                 "pages": task.get("page_repair", {}).get("pages"), "tier": task.get("retry_tier"),
+                "review_receipt_sha256": task.get("page_repair", {}).get("review_receipt_sha256"),
             }
-        self.save(queue_order=order, recoveries=recoveries, **updates)
+        self.save(queue_order=order, recoveries=recoveries, recovery_requests=sorted(requests | {request_id}), **updates)
 
     def recover_books(self, body: dict) -> dict:
         ids = selected_ids(body, "ids")
@@ -1743,7 +1754,8 @@ class Preview:
         jobs = self.book_jobs(body)
         with self.lock:
             state = self.state()
-            if (any(item["request_id"] == request_id for item in self.data.get("recoveries", {}).values())
+            if (request_id in self.data.get("recovery_requests", [])
+                    or any(item["request_id"] == request_id for item in self.data.get("recoveries", {}).values())
                     or any(request_id in item.get("request_ids", []) for item in self.data.get("page_repairs", {}).values()
                            if isinstance(item, dict))):
                 return state
@@ -1824,8 +1836,11 @@ class Preview:
                         raise APIError(409, "stale_task", "原记录已删除或已有后续尝试。")
                     task, base, _ = self.result(key)
                     if repairs:
-                        if task.get("page_repair", {}).get("pages") != entry["pages"]:
+                        repair = task.get("page_repair", {})
+                        if repair.get("pages") != entry["pages"]:
                             raise APIError(409, "changed_pages", "需核查的页码已变更，请重新确认。")
+                        if "review_receipt_sha256" in entry and repair.get("review_receipt_sha256") != entry["review_receipt_sha256"]:
+                            raise APIError(409, "changed_page_review", "排队期间复核记录已更改，请重新确认处理范围。")
                         self.launch_page_repair(task, base)
                         owners.add(owner["id"])
                     else:
@@ -1970,6 +1985,8 @@ class Preview:
                 record = self.page_repair_record(member["id"])
                 if (owner.get("mineru_tier") == "basic" and record.get("status") == "needs-review"
                         and self.page_review_change(record) is None
+                        and not (repair.get("can_start") and repair.get("review_receipt_sha256")
+                                 and repair["review_receipt_sha256"] != record.get("review_receipt_sha256"))
                         and record.get("pages") == record.get("checked_pages") == repair["pages"]
                         and self.page_repair_report(owner, member["id"], record)[0] is not None):
                     exhausted_pdf = True
@@ -1988,7 +2005,7 @@ class Preview:
                 "reason": "当前转换程序仍无法核验 EPUB 的图片和引用，已停止重复处理。",
                 "next_step": "请查看失败原因和验收报告（如有），修复图片引用或更换 EPUB 后重新导入。",
             }
-        task["recovery_automatic"] = bool((repair.get("can_start") and repair.get("status") != "needs-review")
+        task["recovery_automatic"] = bool((repair.get("can_start") and repair.get("status") in {"ready", "failed", "interrupted"})
                                          if ebook_converter.is_pdf_file(file)
                                          else task.get("transient_failure")) and "recovery_hold" not in task
         if task.get("recovery_hold") and repair:
@@ -2011,6 +2028,32 @@ class Preview:
 
     def page_repair_root(self, batch: dict, task_id: str) -> Path:
         return self.output_root / batch["id"] / "page-repairs" / task_id
+
+    def page_review_bytes(self, task_id: str) -> bytes | None:
+        path = fixed_path(self.state_dir, f"page-reviews/{task_id}.json")
+        if path is None:
+            return None
+        with path.open("rb") as stream:
+            return stream.read(65_537)
+
+    def page_review(self, task_id: str, base: Path, original: dict, pages: list[int]) -> tuple[dict | None, str | None]:
+        try:
+            raw = self.page_review_bytes(task_id)
+            if raw is None:
+                return None, None
+            index = fixed_path(base, INDEX)
+            if len(raw) > 65_536 or index is None:
+                raise ValueError("missing base reader or oversized review")
+            receipt = json.loads(raw)
+            if not isinstance(receipt, dict):
+                raise ValueError("review must be an object")
+            original_reader = index.read_bytes()
+            bound_reviews(receipt, {**original, "target_pages": pages,
+                                     "index_sha256": hashlib.sha256(original_reader).hexdigest()},
+                          original_reader)
+        except (OSError, ValueError, RecursionError) as exc:
+            raise APIError(409, "invalid_page_review", "无法核验本机复核记录。请检查文件权限、原转换包指纹和异常页登记。") from exc
+        return receipt, hashlib.sha256(raw).hexdigest()
 
     def page_repair_report(self, batch: dict, task_id: str, record: dict) -> tuple[Path | None, dict]:
         report_id = record.get("id", "")
@@ -2060,7 +2103,9 @@ class Preview:
                 return f"本机 {name} 已恢复或更新"
         return None
 
-    def page_repair_checkpoints(self, batch: dict, file: dict, base: Path, record: dict):
+    def page_repair_checkpoints(
+        self, batch: dict, file: dict, base: Path, record: dict, *, review_receipt: dict | None = None,
+    ):
         candidate = self.page_repair_root(batch, file["id"]) / record["id"]
         try:
             from adapters.repair_mineru_pages import inspect_page_checkpoints
@@ -2075,7 +2120,7 @@ class Preview:
             "id": record["id"], "task_id": file["id"], "run_id": batch["run_id"],
             "source_sha256": file["sha256"], "archive_sha256": record["base_archive_sha256"],
             "target_pages": record["pages"],
-        })
+        }, review_receipt=review_receipt)
 
     def page_repair_recovery_change(self, failure: dict, candidate: Path, checked: list[int]) -> str | None:
         if set(checked) - set(failure["checked_pages"]):
@@ -2117,32 +2162,15 @@ class Preview:
         reason = record.get("reason")
         active = task_id in self.page_repair_events
         if status in {"running", "validating"} and not active:
-            status, reason = "interrupted", "服务已停止本次处理。继续时会核对已保存的页面证据。"
+            status = "interrupted"
+            reason = ("已停止。继续时会核对已保存的页面证据。" if record.get("stop_requested")
+                      else "服务已停止本次处理。继续时会核对已保存的页面证据。")
         report_path, report = self.page_repair_report(batch, task_id, record)
         candidate = self.page_repair_root(batch, task_id) / record["id"] if record else None
         assets = None
         checked, resolved = record.get("checked_pages", []), record.get("resolved_pages", [])
         checkpoint = None
         failure = record.get("last_failure")
-        if not active and status in {"interrupted", "failed", "paused"}:
-            if (record.get("base_identity") is not None
-                    and self.page_repair_base_identity(base) != record["base_identity"]):
-                self.block_page_repair(batch, task, record, "原转换包文件身份已变更。已保留处理报告，请人工复核。")
-                return base, None
-            if file.get("source_reclaimed_at") or not self.source_intact(file):
-                self.block_page_repair(batch, task, record, "无法核验原 PDF。已保留处理报告，请检查本机文件。")
-                return base, None
-            checked, resolved, disposition = self.page_repair_checkpoints(batch, file, base, record)
-            if disposition in {"identity", "unavailable"}:
-                self.block_page_repair(batch, task, record, "页核查依赖不可用，请检查服务环境。" if disposition == "unavailable"
-                                       else "检查点与原件、原包或处理记录不匹配。已保留证据，请人工复核。")
-                return base, None
-            checkpoint = {"reused_pages": checked, "recheck_pages": sorted(set(pages) - set(checked)),
-                          "reason": {"saved": "继续时复用已核验的检查点。", "missing": "尚无已提交的有效检查点。",
-                                     "invalid": "部分或全部检查点已失效。"}[disposition]}
-            if status == "paused" and failure:
-                if change := self.page_repair_recovery_change(failure, candidate, checked):
-                    status, reason = "failed", f"{repair_failure_reason(failure)}{change}，可按剩余目标页重试一次。"
         if status == "passed":
             checks = report.get("checks")
             binding = report.get("page_repair")
@@ -2165,16 +2193,53 @@ class Preview:
                 task.update(status="passed", reason=None, completed_at=record.get("finished_at"),
                             progress_fraction=1.0, estimated_pages=file["pages"], markdown=True,
                             asset_count=len(assets), package_path=str(candidate))
+        previous_review_digest = record.get("review_receipt_sha256")
+        review_receipt, review_digest, review_error = None, previous_review_digest, None
+        if not active and status != "passed":
+            try:
+                review_receipt, review_digest = self.page_review(task_id, base, original, pages)
+            except APIError as exc:
+                review_error = str(exc)
+        if not active and not review_error and status in {"interrupted", "failed", "paused"}:
+            if (record.get("base_identity") is not None
+                    and self.page_repair_base_identity(base) != record["base_identity"]):
+                self.block_page_repair(batch, task, record, "原转换包文件身份已变更。已保留处理报告，请人工复核。")
+                return base, None
+            if file.get("source_reclaimed_at") or not self.source_intact(file):
+                self.block_page_repair(batch, task, record, "无法核验原 PDF。已保留处理报告，请检查本机文件。")
+                return base, None
+            if review_digest != previous_review_digest:
+                checked, resolved, disposition = [], [], "new-review"
+            else:
+                checked, resolved, disposition = self.page_repair_checkpoints(
+                    batch, file, base, record, review_receipt=review_receipt,
+                )
+            if disposition in {"identity", "unavailable"}:
+                self.block_page_repair(batch, task, record, "页核查依赖不可用，请检查服务环境。" if disposition == "unavailable"
+                                       else "检查点与原件、原包或处理记录不匹配。已保留证据，请人工复核。")
+                return base, None
+            checkpoint = {"reused_pages": checked, "recheck_pages": sorted(set(pages) - set(checked)),
+                          "reason": {"saved": "继续时复用已核验的检查点。", "missing": "尚无已提交的有效检查点。",
+                                     "invalid": "部分或全部检查点已失效。",
+                                     "new-review": "本机复核记录已变更，将创建新候选。"}[disposition]}
+            if status == "paused" and failure:
+                if change := self.page_repair_recovery_change(failure, candidate, checked):
+                    status, reason = "failed", f"{repair_failure_reason(failure)}{change}，可按剩余目标页重试一次。"
+        review_changed = review_digest is not None and review_digest != previous_review_digest
         change = self.page_review_change(record) if status == "needs-review" else None
+        if review_changed and status == "needs-review":
+            change = "已核验新的本机复核记录"
         if status == "needs-review":
             outstanding = "、".join(map(str, sorted(set(pages) - set(resolved)) or pages))
             if change:
                 reason = f"{change}，可重新核查 PDF 物理页 {outstanding}。原包和上次报告会保留。"
-            else:
+            elif report_path is not None or not reason:
                 reason = (f"PDF 物理页 {outstanding} 尚无可独立验收的恢复结果。"
-                          "请对照原 PDF 与原独立验收、异常页核查报告，记录缺失内容和前后页位置供人工复核。"
-                          "策略或相关本机工具更新后，可再次按页核查。相同条件下不会重复排队。")
+                          "请对照原 PDF 与原独立验收、异常页核查报告，登记本机复核记录。"
+                          "策略或相关本机工具更新后，也可再次按页核查。相同条件下不会重复排队。")
         can_start = not active and (status in {"ready", "failed", "interrupted"} or change is not None)
+        if review_error:
+            reason, can_start = review_error, False
         if can_start and record.get("report_sha256") and report_path is None:
             reason = "上次异常页报告缺失或摘要不符。请从备份恢复报告；无法恢复时，保留原件和候选包供人工复核。"
             can_start = False
@@ -2187,6 +2252,7 @@ class Preview:
             "id": record.get("id"), "pages": pages, "reused_pages": file["pages"] - len(pages),
             "status": status, "can_start": can_start, "checked_pages": checked,
             "resolved_pages": resolved, "reason": reason, "report": report_path is not None,
+            "review_receipt_sha256": review_digest,
         }
         if checkpoint is not None:
             task["page_repair"]["checkpoint"] = checkpoint
@@ -2195,8 +2261,10 @@ class Preview:
         if failure and status in {"failed", "paused"}:
             task["page_repair"]["failure"] = {**failure["signature"], "count": failure["count"],
                                                "limit": PDF_PAGE_REPAIR_FAILURE_LIMIT}
+        if status == "needs-review" or review_error:
+            task["page_repair"]["review_path"] = str(self.state_dir / "page-reviews" / f"{task_id}.json")
         if binding := report.get("page_repair"):
-            for key in ("blank_pages", "restored_pages"):
+            for key in ("blank_pages", "restored_pages", "unresolved_pages"):
                 if key in binding:
                     task["page_repair"][key] = binding[key]
         return (candidate, assets) if assets is not None else (base, None)
@@ -2207,10 +2275,10 @@ class Preview:
         if entry and entry["phase"] in {"waiting", "repairing"} and entry["action"] == "repair":
             status = record["status"]
             phase = "done"
-            if status in {"running", "validating"}:
-                phase = "repairing"
-            elif status == "interrupted":
+            if status == "interrupted" or record.get("stop_requested"):
                 phase = "cancelled"
+            elif status in {"running", "validating"}:
+                phase = "repairing"
             updates["recoveries"] = {**self.data["recoveries"], task_id: {**entry, "phase": phase, "retry_after_repair": False}}
         self.save(**updates)
 
@@ -2245,11 +2313,15 @@ class Preview:
             raise APIError(409, "page_repair_unavailable", "原批次仍有写入者或无法核验，请检查批次状态。")
         report = read_record(base, REPORT)
         record = self.page_repair_record(task_id) if info.get("id") else {}
+        review_receipt, review_digest = self.page_review(task_id, base, report, info["pages"])
+        if review_digest != info.get("review_receipt_sha256"):
+            raise APIError(409, "changed_page_review", "本机复核记录已更改，请刷新后重新确认。")
         request_ids = record.get("request_ids", [])
         base_identity = self.page_repair_base_identity(base)
         if base_identity is None or (record.get("base_identity") is not None and base_identity != record["base_identity"]):
             raise APIError(409, "page_repair_unavailable", "无法核验原转换包文件身份，请人工复核。")
-        if record.get("status") == "needs-review" and self.page_review_change(record):
+        if (review_digest != record.get("review_receipt_sha256")
+                or (record.get("status") == "needs-review" and self.page_review_change(record))):
             history = record.get("report_history", [])
             if record.get("report_sha256"):
                 history = [{"id": record["id"], "report_sha256": record["report_sha256"]}, *history]
@@ -2263,11 +2335,12 @@ class Preview:
         if entry and entry["action"] == "repair" and entry["request_id"] not in request_ids:
             request_ids = [*request_ids, entry["request_id"]]
         record = {**record, "id": record.get("id") or uuid.uuid4().hex,
+                  "review_receipt_sha256": review_digest,
                   "base_archive_sha256": report["archive_sha256"], "base_package": str(base),
                   "base_identity": base_identity, "pages": info["pages"], "recovery_revision": PDF_PAGE_REPAIR_REVISION,
                   "evidence_tools": {name: repair_tool_facts(name) for name in PDF_PAGE_EVIDENCE_TOOLS},
                   "retry_after_pause": record.get("status") == "paused", "request_ids": request_ids,
-                  "status": "running", "reason": None}
+                  "status": "running", "reason": None, "stop_requested": False}
         destination = root / record["id"]
         if destination.resolve() != destination:
             raise APIError(409, "page_repair_unavailable", "无法核验异常页的输出目录。")
@@ -2275,7 +2348,8 @@ class Preview:
         self.save_page_repair(task_id, record.copy())
         self.page_repair_events[task_id] = event
         try:
-            threading.Thread(target=self.run_page_repair, args=(batch, file, base, destination, record, event),
+            threading.Thread(target=self.run_page_repair,
+                             args=(batch, file, base, destination, record, event, review_receipt),
                              daemon=True, name=f"page-repair-{task_id[:8]}").start()
         except RuntimeError:
             del self.page_repair_events[task_id]
@@ -2287,6 +2361,8 @@ class Preview:
         task_id, = selected_ids(body, "id")
         with self.lock:
             if event := self.page_repair_events.get(task_id):
+                record = self.page_repair_record(task_id)
+                self.save_page_repair(task_id, {**record, "stop_requested": True})
                 event.set()
             elif not self.page_repair_record(task_id):
                 raise APIError(404, "page_repair_unavailable", "找不到这本书的异常页处理记录。")
@@ -2319,13 +2395,15 @@ class Preview:
 
     def run_page_repair(
         self, batch: dict, file: dict, base: Path, destination: Path, record: dict, event: threading.Event,
+        review_receipt: dict | None = None,
     ) -> None:
         task_id = file["id"]
 
         def progress(status: str, checked: list[int], resolved: list[int]) -> None:
             with self.lock:
                 record.setdefault("initial_checked_pages", list(checked))
-                record.update(status=status, checked_pages=list(checked), resolved_pages=list(resolved))
+                record.update(status=status, checked_pages=list(checked), resolved_pages=list(resolved),
+                              stop_requested=event.is_set())
                 self.save_page_repair(task_id, record.copy())
 
         record.pop("initial_checked_pages", None)
@@ -2339,6 +2417,7 @@ class Preview:
                     source=self.source(file), base=base, candidate=destination, pages=record["pages"],
                     source_sha256=file["sha256"], repair_id=record["id"], task_id=task_id, run_id=batch["run_id"],
                     cancelled=event.is_set, progress=progress, base_archive_sha256=record["base_archive_sha256"],
+                    review_receipt=review_receipt,
                 )
                 if report is None:
                     result = {"status": "interrupted", "reason": "已停止。继续时会核对已保存的页面证据。"}
@@ -2353,6 +2432,8 @@ class Preview:
                         codes = [item.get("code") for item in report.get("failures", [])]
                         failure = {"stage": "baseline" if "page_repair_base" in codes else "validation",
                                    "code": "evidence", "checks": codes}
+        except InvalidPageReview as exc:
+            result = {"status": "needs-review", "reason": f"复核记录与原页不符。请更正登记后继续。{exc}"}
         except Exception as exc:
             if event.is_set():
                 result = {"status": "interrupted", "reason": "已停止。继续时会核对已保存的页面证据。"}
@@ -2363,10 +2444,12 @@ class Preview:
             with self.lock:
                 self.page_repair_events.pop(task_id, None)
                 if failure:
-                    checked, resolved, _ = self.page_repair_checkpoints(batch, file, base, record)
+                    checked, resolved, _ = self.page_repair_checkpoints(
+                        batch, file, base, record, review_receipt=review_receipt,
+                    )
                     result.update(self.page_repair_failure(destination, record, failure, checked),
                                   checked_pages=checked, resolved_pages=resolved)
-                self.save_page_repair(task_id, {**record, **result})
+                self.save_page_repair(task_id, {**record, **result, "stop_requested": event.is_set()})
 
     def stage_retry(self, file: dict) -> dict:
         if file.get("source_reclaimed_at") or not self.source_intact(file):

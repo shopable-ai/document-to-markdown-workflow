@@ -1,6 +1,6 @@
 contract: workflow-a-production-runtime-context
 id: workflow-a-production-runtime-context
-version: 1.14.0
+version: 1.15.0
 human_reference: contracts/CONTRACTS.md#contract-workflow-a-production-runtime-context
 lifecycle_status: active
 status: active
@@ -68,7 +68,7 @@ execution:
         dependencies: [pandoc, pdfinfo, pdftotext, pdftoppm]
         parse_profile: {tier: flash, ocr_mode: auto, offline: true}
         large_pdf_metadata:
-          trigger: 'MinerU 4.3.0 rejects PDF metadata input over 512 MiB with resource_limit'
+          trigger: 'MinerU 4.3.0 resource_limit: Metadata input exceeds 512 MiB'
           handling: read-properties-with-PDFium-in-the-pinned-MinerU-process-when-its-python-is-available
           preserves: [original-source-bytes, physical-page-selection, parse-profile, independent-acceptance]
           preview: explain-missing-page-evidence-and-offer-only-explicit-single-book-retry-or-separate-volumes
@@ -107,7 +107,8 @@ execution:
         entrypoint: POST /api/preview/recover-books
         withdraw: POST /api/preview/cancel-recovery
         scope: latest-failed-or-needs-review-source-ids-with-an-eligible-action
-        persistence: request-id-and-per-source-plan-in-preview-state
+        persistence: durable-request-id-history-and-per-source-plan-in-preview-state
+        confirmation: bind-reported-physical-pages-and-local-review-receipt-digest-if-present; require-reconfirmation-on-change-before-dispatch
         dispatch: share-submission-order-with-new-batches-and-wait-for-stopped-writers
         page_checks: parallel-across-distinct-collections-up-to-selected-book-jobs
         pdf_scope: verified-physical-page-findings-only-reuse-existing-package-or-report-blocker
@@ -121,11 +122,11 @@ execution:
           repeat: same-stage-page-error-rules-and-relevant-tools-without-a-new-verified-page-checkpoint
           persistence: retain-failure-attempts-and-reports-across-service-restart; no-budget-charge-for-cancel-or-request-replay
           retry: one-scoped-attempt-after-a-verified-checkpoint-rules-relevant-tool-or-disk-recovery-change
-        pdf_full_retry: separate-explicit-action-only-never-dispatch-from-recovery-including-legacy-queued-fallbacks
+        pdf_full_retry: separate-explicit-action-only-in-single-book-detail-never-dispatch-from-recovery-including-legacy-queued-fallbacks
         automatic: opt-in-on-original-batch-only-for-checkable-pages-or-recorded-transient-non-pdf-ebook-failure
         repeated_findings: keep-verified-reports-and-hold-same-page-scope-after-basic-and-current-page-check
         epub_asset_findings: hold-confirmed-cover-or-image-failures-on-current-converter-revision
-        queued_retries: non-pdf-only-up-to-selected-book-jobs
+        queued_retries: eligible-non-pdf-only-grouped-by-engine-up-to-selected-book-jobs
         history: new-task-id-per-retry-with-link-to-prior-task-and-preserved-reports
         current_book_projection: latest-surviving-task-in-each-registered-attempt-chain; keep-original-batch-history-separate
       preview_reader_delivery:
@@ -148,16 +149,33 @@ execution:
         eligibility: stopped-latest-attempt-with-verified-whole-book-base-and-live-source
         ownership: [source-sha256, base-task-id, base-run-id, base-archive-sha256, repair-id]
         checkpoints: atomic-per-page-with-verified-source-evidence
-        resume_reports: archive-current-verified-report-before-reusing-candidate-id; retain-checkpoints-and-addressable-digest-bound-history
+        resume_reports: archive-current-verified-report-before-reusing-candidate-id-for-a-rewrite; retain-checkpoints-and-addressable-digest-bound-history
+        restart: persist-stop-before-acknowledgment; independently-revalidate-intact-terminal-candidate-if-binding-still-matches-before-rebuilding
         candidate: <preview-batch-output>/page-repairs/<task-id>/<repair-id>
         supported_dispositions:
           - verified-wiley-download-watermark
           - press-blank-with-matching-interior-crop-and-trim-boxes
           - source-render-and-native-text-with-verified-front-matter-insertion
           - source-pinned-contiguous-illustration-sequence-with-replayed-boundary-and-page-order
+          - source-image-at-verified-standalone-markdown-tail
+          - local-visual-review-of-noncontent-or-source-image-insertion
+        automatic_tail_source_image:
+          precedence: apply-bound-local-visual-review-first; use-automatic-proof-only-for-pages-without-a-bound-review-decision
+          requires: [suspicious-empty-page, complete-matching-physical-sequence, page-after-last-middle-block, visible-source-render]
+          placement: append-at-original-archive-markdown-eof-in-physical-page-order-without-conflicting-with-other-verified-insertions
+          markdown_guard: [pandoc-gfm-structure-preserves-base-blocks-and-adds-only-a-standalone-image, refuse-raw-markup]
+          independent_replay: recheck-physical-anchor-source-render-and-ordered-standalone-image-suffix-in-final-projection
+          outcome: retain-source-image-only-without-blank-classification-or-text-recovery
+        proof_compatibility: retain-read-compatibility-for-v1-and-v2-with-independent-replay
+        visual_review_receipt:
+          registration: <state-dir>/page-reviews/<task-id>.json
+          binding: [source-sha256, base-archive-sha256, base-index-sha256, physical-page, source-render-sha256]
+          confirmation: explicit-page-repair-uses-new-candidate-for-a-changed-verified-receipt
+          validation: require-local-receipt-and-replay-source-render-and-reader-projection
+          placement: nondecreasing-markdown-offsets-in-physical-page-order-with-shared-boundaries-allowed
         unresolved_content: needs-review
         completed_unresolved:
-          repeat: manual-only-after-page-recovery-revision-or-local-source-evidence-tool-change
+          repeat: manual-only-after-page-recovery-revision-or-local-source-evidence-tool-change-or-new-verified-review-for-the-affected-pages
           unchanged: show-physical-pages-and-review-next-step-without-queueing
           previous_reports: digest-bound-to-original-task-and-attempt
         acceptance: independent-whole-book-validation-of-unchanged-raw-zip-and-reader-projection-with-source-replay

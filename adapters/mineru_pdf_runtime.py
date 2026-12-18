@@ -10,7 +10,6 @@ import sys
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
-
 VERSION = "4.3.0"
 KIT_ENV = "WORKFLOW_MINERU_KIT"
 MAX_BOOK_JOBS = 4
@@ -21,9 +20,21 @@ PDF_METADATA_INPUT_LIMIT = 512 * 1024 * 1024
 
 def local_parse_command(kit: str, source: Path) -> list[str]:
     executable = Path(kit).absolute()
-    python = executable.with_name("python")
-    if source.stat().st_size > PDF_METADATA_INPUT_LIMIT and shutil.which(python):
-        return [str(python), str(Path(__file__).resolve()), str(executable)]
+    if source.stat().st_size > PDF_METADATA_INPUT_LIMIT:
+        # Only wrap a Python entry point owned by this kit's environment.
+        try:
+            with executable.open("rb") as stream:
+                shebang = stream.readline(4096)
+        except OSError:
+            return [str(executable)]
+        if shebang.startswith(b"#!"):
+            python = Path(os.fsdecode(shebang[2:].strip()))
+            if (
+                python.parent == executable.parent
+                and re.fullmatch(r"python(?:\d+(?:\.\d+)?)?", python.name)
+                and shutil.which(python)
+            ):
+                return [str(python), str(Path(__file__).resolve()), str(executable)]
     return [str(executable)]
 
 
@@ -36,6 +47,7 @@ def _run_large_pdf_cli() -> None:
     if installed != VERSION:
         os.execv(sys.argv[0], sys.argv)
 
+    sys.path[0] = str(Path(sys.argv[0]).resolve().parent)
     # In the pinned CLI, _prepare_input reads properties before selecting PDF pages.
     # Keep this fallback inside the converter process and preserve the original bytes.
     from docvortex.document.pdf import PDFDocument

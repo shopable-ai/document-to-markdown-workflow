@@ -316,6 +316,7 @@
     .segment:hover:not([aria-pressed="true"]) { color: var(--accent); background: #eaf0ff; }
     .table-card {
       min-width: 0; overflow: visible;
+      container: task-table / inline-size;
       border: 1px solid var(--line); border-radius: 12px; background: #fff;
     }
     .task-table-head, .task-row {
@@ -350,10 +351,10 @@
       accent-color: var(--accent); cursor: pointer;
     }
     .file-cell { gap: 9px; }
-    .row-file-text { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1px; min-width: 0; }
+    .row-file-text { flex: 1; display: grid; grid-template-columns: minmax(0, 1fr); gap: 1px; min-width: 0; }
     .row-file-title { display: flex; align-items: center; gap: 6px; min-width: 0; }
     .row-file-note { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #697488; font-size: 10px; }
-    .row-recovery-note { white-space: normal; }
+    .row-hold-note { color: var(--warning); }
     .pdf-badge {
       width: 28px; height: 31px; flex: 0 0 auto;
       display: grid; place-items: center;
@@ -454,6 +455,36 @@
       border-radius: 2px 2px 0 0; background: var(--accent);
     }
     .toolbar-spacer { flex: 1; }
+    .reader-quick-actions, .reader-dialog-head {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 6px 9px;
+      padding: 7px 12px; border-bottom: 1px solid var(--line); background: #fcfcfe;
+    }
+    .reader-book-name {
+      min-width: 0; flex: 1 1 110px; overflow: hidden; text-overflow: ellipsis;
+      white-space: nowrap; margin: 0; color: var(--ink); font-size: 12px; font-weight: 700;
+    }
+    .reader-quick-actions .button { flex: none; }
+    .reader-dialog {
+      box-sizing: border-box; width: min(1080px, calc(100% - 20px)); max-width: none;
+      height: min(900px, calc(100dvh - 22px)); max-height: none; padding: 0; overflow: hidden;
+      border: 1px solid var(--line); border-radius: 14px; background: white; color: var(--ink);
+    }
+    .reader-dialog[open] { display: flex; flex-direction: column; }
+    .reader-dialog-head { flex: 0 0 auto; padding: 10px 14px; }
+    .reader-dialog-head h2 { font-size: 15px; }
+    .reader-dialog-head form { margin: 0; }
+    .reader-jump { display: flex; align-items: center; gap: 7px; width: 100%; font-size: 12px; color: var(--ink-2); }
+    .reader-jump select {
+      min-width: 0; flex: 1; padding: 5px 8px; font: inherit; color: var(--ink); background: white;
+      border: 1px solid var(--line); border-radius: 6px;
+    }
+    .reader-download-status { width: 100%; margin: 0; font-size: 12px; color: var(--ink-2); }
+    .reader-dialog .preview-body { padding: 20px clamp(12px, 4vw, 42px) 40px; }
+    .reader-dialog .markdown-content { margin-inline: auto; font-size: 16px; line-height: 1.8; }
+    .reader-dialog .markdown-content h1 { font-size: 1.5em; }
+    .reader-dialog .markdown-content h2 { font-size: 1.25em; }
+    .reader-dialog .markdown-content h3 { font-size: 1.12em; }
+    .reader-dialog .markdown-content p { margin-block: .45em .8em; }
     .reader-versions { padding: 6px 12px; border-bottom: 1px solid var(--line); background: #fcfcfe; }
     .reader-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
     .reader-actions .segmented { flex: none; }
@@ -500,7 +531,7 @@
     .detail-file .pdf-badge { width: 39px; height: 43px; font-size: 9px; border-radius: 7px; }
     .detail-file-text { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
     .detail-file-title { display: flex; align-items: center; gap: 6px; }
-    .detail-file-text strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #202b40; font-size: 13px; font-weight: 750; }
+    .detail-file-title strong { min-width: 0; overflow-wrap: anywhere; color: #202b40; font-size: 13px; font-weight: 750; }
     .detail-file-size { color: #667188; font-size: 11px; }
     .detail-file-title .status-pill { flex: 0 0 auto; }
     .detail-recovery { display: grid; justify-items: start; gap: 7px; margin-top: 11px; padding: 10px; border-radius: 9px; background: var(--surface-soft); }
@@ -666,25 +697,8 @@
       .sidebar .nav-item svg { width: 14px; height: 14px; }
       .sidebar .nav-count { display: none; }
     }
-    @media (max-width: 760px) {
-      body { --window-inset: 0px; background: var(--bg); }
-      .app-window { width: 100%; min-height: 100vh; border: 0; border-radius: 0; }
-      .window-bar { height: 52px; min-height: 52px; padding: 0 12px; gap: 9px; }
-      .brand-mark { width: 30px; height: 30px; }
-      .brand-name { font-size: 13px; }
-      .app-layout { display: flex; flex-direction: column; }
-      .sidebar { padding: 8px 10px; border-right: 0; border-bottom: 1px solid var(--line); }
-      .nav-list { display: flex; gap: 5px; overflow-x: auto; scrollbar-width: none; }
-      .nav-list::-webkit-scrollbar { display: none; }
-      .nav-item { width: auto; min-height: 35px; padding: 0 10px; flex: 0 0 auto; font-size: 11px; }
-      .nav-item svg { width: 16px; height: 16px; }
-      .nav-spacer, .nav-divider, .sidebar-note, .nav-item[data-nav="settings"], .nav-item[data-nav="help"] { display: none; }
-      .main-panel { padding: 17px 12px 13px; gap: 12px; }
-      .upload-zone { min-height: 104px; }
-      .task-actions { flex-basis: 100%; flex-wrap: wrap; justify-content: flex-end; }
-      .global-search { flex: 1 1 90px; }
-      #filterGroup { flex: 1 0 auto; max-width: 100%; flex-wrap: wrap; justify-content: space-between; border-radius: 15px; }
-      .segment { padding: 0 7px; font-size: 10px; }
+    /* Leave room for the filename even when a sidebar narrows the table. */
+    @container task-table (max-width: 660px) {
       .task-table-head, .task-row {
         --row-action-size: 27px;
         --row-action-gap: 2px;
@@ -705,9 +719,31 @@
       .task-row { font-size: 11px; min-height: 62px; }
       .progress-cell { gap: 3px 5px; }
       .file-cell { gap: 6px; }
-      .pdf-badge { width: 24px; height: 27px; font-size: 7px; }
+      .file-cell .pdf-badge { width: 24px; height: 27px; font-size: 7px; }
+    }
+    @media (max-width: 760px) {
+      body { --window-inset: 0px; background: var(--bg); }
+      .app-window { width: 100%; min-height: 100vh; border: 0; border-radius: 0; }
+      .window-bar { height: 52px; min-height: 52px; padding: 0 12px; gap: 9px; }
+      .brand-mark { width: 30px; height: 30px; }
+      .brand-name { font-size: 13px; }
+      .app-layout { display: flex; flex-direction: column; }
+      .sidebar { padding: 8px 10px; border-right: 0; border-bottom: 1px solid var(--line); }
+      .nav-list { display: flex; gap: 5px; overflow-x: auto; scrollbar-width: none; }
+      .nav-list::-webkit-scrollbar { display: none; }
+      .nav-item { width: auto; min-height: 35px; padding: 0 10px; flex: 0 0 auto; font-size: 11px; }
+      .nav-item svg { width: 16px; height: 16px; }
+      .nav-spacer, .nav-divider, .sidebar-note, .nav-item[data-nav="settings"], .nav-item[data-nav="help"] { display: none; }
+      .main-panel { padding: 17px 12px 13px; gap: 12px; }
+      .upload-zone { min-height: 104px; }
+      .task-actions { flex-basis: 100%; flex-wrap: wrap; justify-content: flex-end; }
+      .global-search { flex: 1 1 90px; }
+      #filterGroup { flex: 1 0 auto; max-width: 100%; flex-wrap: wrap; justify-content: space-between; border-radius: 15px; }
+      .segment { padding: 0 7px; font-size: 10px; }
       .preview-card { min-height: 250px; flex-basis: 250px; }
+      .preview-card:has(.reader-quick-actions:not([hidden])) { min-height: 292px; }
       .preview-card:has(.reader-versions:not([hidden])) { min-height: 342px; }
+      .preview-card:has(.reader-quick-actions:not([hidden])):has(.reader-versions:not([hidden])) { min-height: 384px; }
       .reader-versions { padding-inline: 8px; }
       .reader-actions { column-gap: 6px; }
       .reader-actions .button { padding-inline: 6px; }
@@ -830,15 +866,17 @@
             </div>
           </div>
           <div class="queue-notes">
-            <label class="recovery-option" id="autoRecoverOption" hidden><input type="checkbox" id="autoRecover">新批次异常时自动修复或重转一次</label>
+            <label class="recovery-option" id="autoRecoverOption" hidden><input type="checkbox" id="autoRecover">转换结束后自动处理可恢复的异常一次（PDF 仅核查异常页）</label>
+            <p class="queue-status" id="recoverySelectionHint" hidden>请勾选当前列表中可处理的异常书目，或清除勾选后处理当前列表。</p>
             <p class="queue-status" id="queueStatus" role="status">选择电子书后即可提交。</p>
+            <p class="queue-status" id="autoRecoveryStatus" role="status" hidden></p>
             <p class="queue-status" id="resumeBlockReason" hidden></p>
             <p class="queue-status" id="pageRepairBlockReason" hidden></p>
             <p class="book-concurrency-hint" id="bookConcurrencyHint"><span id="bookConcurrencyInfo"></span><button type="button" id="resetBookJobs" hidden>恢复推荐</button></p>
           </div>
           <div class="recovery-summary" id="recoverySummary" hidden>
             <span role="status" id="recoveryStatus"></span>
-            <button type="button" id="cancelRecovery" hidden>撤回所选这本</button>
+            <button type="button" id="cancelRecovery" hidden>撤回所选书目的排队请求</button>
           </div>
         </section>
         <section class="task-section" id="taskSection" aria-label="任务列表">
@@ -898,6 +936,11 @@
             <div class="toolbar-spacer"></div>
             <button class="icon-button" disabled title="在新窗口打开当前内容" aria-label="在新窗口打开当前内容" id="openNewWindowButton"></button>
           </div>
+          <div class="reader-quick-actions" id="readerQuickActions" hidden>
+            <span class="reader-book-name" id="previewBookName"></span>
+            <button class="button small" id="openReader" type="button" aria-haspopup="dialog" aria-controls="readerDialog" disabled>展开阅读</button>
+            <button class="button primary small" id="downloadZipButton" type="button" title="下载到当前浏览器，含 Markdown、引用图片与验收报告" disabled></button>
+          </div>
           <div class="reader-versions" id="readerVersions" hidden>
             <div class="reader-actions" id="readerActions">
               <div class="segmented" role="group" aria-label="读者稿版本">
@@ -909,7 +952,7 @@
             </div>
             <p id="revisionNotice" role="status"></p>
           </div>
-          <div class="preview-body" id="previewBody">
+          <div class="preview-body" id="previewBody" role="region" aria-label="读者正文" tabindex="0">
             <article class="markdown-content" id="markdownPreview"></article>
             <pre class="source-code" id="markdownSource" hidden></pre>
           </div>
@@ -939,11 +982,13 @@
               <p id="pageRepairResolved" hidden></p>
               <p id="pageRepairId" hidden></p>
               <p id="pageRepairReason" hidden></p>
+              <p id="pageRepairNextStep" hidden></p>
               <div class="icon-tooltip action-tooltip" hidden>
                 <button class="icon-button page-repair-action" id="detailPageRepairButton" type="button" aria-describedby="pageRepairReason" hidden></button>
                 <span class="icon-tooltip-label" aria-hidden="true"></span>
               </div>
-              <button class="button small" id="stopPageRepairButton" type="button" hidden>请求安全停止</button>
+              <button class="button small" id="stopPageRepairButton" type="button" aria-describedby="pageRepairStopHint" hidden>请求停止这本书的异常页处理</button>
+              <p id="pageRepairStopHint" role="status" hidden></p>
               <a id="pageRepairReportLink" target="_blank" rel="noopener" hidden>打开候选结果独立验收报告</a>
             </section>
             <dl class="detail-grid" id="detailFields" hidden></dl>
@@ -954,7 +999,6 @@
           <div class="output-list" id="outputList"></div>
         </section>
         <div class="side-actions">
-          <button class="button primary" id="downloadZipButton" disabled></button>
           <button class="button" id="openDirectoryButton" disabled></button>
         </div>
         <p class="result-note" id="resultNote">独立验收通过后即可预览 Markdown 和导出读者 ZIP。</p>
@@ -964,11 +1008,21 @@
   </div>
 
   <div class="toast-region" id="toastRegion" aria-live="polite" aria-atomic="true"></div>
+  <dialog class="reader-dialog" id="readerDialog" aria-labelledby="readerTitle">
+    <div class="reader-dialog-head">
+      <h2 class="reader-book-name" id="readerTitle"></h2>
+      <div id="readerDownloadSlot"></div>
+      <form method="dialog"><button class="button small" id="closeReader" autofocus>关闭阅读</button></form>
+      <label class="reader-jump" id="readerJump" hidden>跳到章节 <select id="readerChapter"></select></label>
+      <p class="reader-download-status" id="readerDownloadStatus" role="status" hidden></p>
+    </div>
+  </dialog>
   <dialog class="modal" id="exportDialog" aria-labelledby="exportTitle">
     <div class="modal-head"><h2 id="exportTitle">导出电子书</h2></div>
     <form class="modal-content" id="exportForm">
       <div class="export-fields" id="exportFields">
         <p class="export-summary" id="exportSummary"></p>
+        <p class="export-summary">批量导出保存到运行转换服务的电脑。单本可在预览旁点「下载 ZIP」，保存到当前浏览器。</p>
         <label>导出方式
           <select id="exportMode" autofocus>
             <option value="folder">导出到文件夹</option>
@@ -1032,8 +1086,9 @@
     <div class="modal-content">
       <p id="recoverBooksScope"></p>
       <ul class="book-plan" id="recoverBooksList"></ul>
-      <label class="recovery-option" id="retryAfterRepairOption"><input id="retryAfterRepair" type="checkbox" checked>核查后仍待复核时，用 MinerU Basic 整本重转一次</label>
-      <p>整本重转从头开始。原报告可在这本书的「输出文件」查看。保持本机服务运行，关闭页面后也会继续处理。</p>
+      <p id="recoveryRepairHint" hidden>PDF 只核查所列异常页，随后对整本候选结果做独立验收。仍异常时保留报告供复核，不会自动整本重转。</p>
+      <p>原报告可在这本书的「输出文件」查看。保持本机服务运行，关闭页面后也会继续处理。</p>
+      <p>等待中的书目可撤回排队。正在核查的 PDF 可在文件详情请求停止，已保存的页面证据可在继续时复核。</p>
       <p class="cleanup-feedback" id="recoveryChanged" role="status" hidden>任务状态已更新，请关闭后重新选择。</p>
     </div>
     <form method="dialog" class="confirm-actions">
@@ -1046,7 +1101,7 @@
     <div class="modal-content">
       <p id="resumeBatchScope"></p>
       <ul class="book-plan" id="resumeBatchList"></ul>
-      <p>续跑沿用原转换设置。单本核查或重转请返回书目行操作。</p>
+      <p>续跑沿用原转换设置。单本异常页核查入口在书目行，PDF 整本重转入口在文件详情。</p>
       <p class="cleanup-feedback" id="resumeBatchChanged" role="status" hidden></p>
     </div>
     <form method="dialog" class="confirm-actions">

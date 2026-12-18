@@ -307,8 +307,10 @@ def test_candidate_resume_reuses_exact_checkpoint_and_keeps_visual_page_unresolv
     assert json.loads(evidence.read_bytes())["page_proofs"] == {"2": validate_mineru_pdf.WILEY_WATERMARK_PROOF}
     assert calls == {"worker": [2], "validator": []}
 
+    progress.clear()
     report = worker(**{**args, "progress": lambda *row: progress.append(row)})
     assert calls == {"worker": [2, 3], "validator": [2]}
+    assert progress[0] == ("running", [2], [2])
     assert progress[-1] == ("validating", [2, 3], [2])
     assert json.loads(report_path.read_bytes()) == report
     assert report["status"] == "needs-review"
@@ -337,7 +339,156 @@ def test_resume_rechecks_changed_checkpoint_and_rejects_other_attempt(repair_cas
     assert json.loads(evidence.read_bytes()) == data
     calls["worker"].clear()
     assert worker(**args)["page_repair"]["resolved_pages"] == [2]
-    assert calls["worker"] == [2, 3]
+    assert calls["worker"] == [2]
+
+
+def test_inspection_only_reports_verifiable_pages_and_blocks_foreign_binding(repair_case) -> None:
+    args, _, _ = repair_case
+    assert repair_mineru_pages.run_page_repair(**args)["status"] == "needs-review"
+    evidence = args["candidate"] / "evidence"
+    manifest = json.loads((evidence / "page-repair.json").read_bytes())
+    binding = {key: value for key, value in manifest["binding"].items() if key != "index_sha256"}
+    inspect = repair_mineru_pages.inspect_page_checkpoints
+    assert inspect(args["candidate"], args["base"], binding) == ([2, 3], [2], "saved")
+    (evidence / "page-repair-checkpoints/2.json").unlink()
+    assert inspect(args["candidate"], args["base"], binding) == ([3], [], "invalid")
+    assert inspect(args["candidate"], args["base"], {**binding, "run_id": "other"}) == ([], [], "identity")
+    assert json.loads((evidence / "page-repair.json").read_bytes()) == manifest
+
+
+def _stop_after(args, pages, progress):
+    return repair_mineru_pages.run_page_repair(**(args | {
+        "progress": lambda *row: progress.append(row),
+        "cancelled": lambda: bool(progress and progress[-1][1] == pages),
+    }))
+
+
+def test_resume_keeps_unmatched_page_checked_and_replays_blank_proof(repair_case, monkeypatch) -> None:
+    args, watermark_pages, calls = repair_case
+    watermark_pages.clear()
+    proof = {"kind": "press-trim-blank", "version": 1, "page": 3, "source_sha256": args["source_sha256"]}
+    blank_calls = {"worker": [], "validator": []}
+
+    def recognize(role, page):
+        blank_calls[role].append(page)
+        return proof if page == 3 else None
+
+    monkeypatch.setattr(repair_mineru_pages, "press_blank_proof", lambda _, page: recognize("worker", page))
+    monkeypatch.setattr(validate_mineru_pdf, "press_blank_proof", lambda _, page: recognize("validator", page))
+    progress = []
+    assert _stop_after(args, [2], progress) is None
+    progress.clear()
+    assert _stop_after(args, [2, 3], progress) is None
+    assert progress == [("running", [2], []), ("running", [2, 3], [3])]
+    assert not (args["candidate"] / "reader").exists()
+    progress.clear()
+
+    options = args | {"progress": lambda *row: progress.append(row)}
+    worker = repair_mineru_pages.run_page_repair
+    report = worker(**options)
+    assert progress == [("running", [2, 3], [3]), ("validating", [2, 3], [3])]
+    assert blank_calls == {"worker": [2, 3], "validator": [3]}
+    assert calls == {"worker": [2, 3], "validator": []}
+    assert report["status"] == "needs-review"
+    assert report["page_repair"]["blank_pages"] == [3]
+    assert report["page_repair"]["unresolved_pages"] == [2]
+    assert [finding["page"] for finding in report["failures"]] == [2]
+
+    monkeypatch.setattr(validate_mineru_pdf, "press_blank_proof", lambda *_: None)
+    report = worker(**options)
+    assert report["status"] == "failed"
+    assert report["failures"][-1]["code"] == "page_repair_evidence"
+
+
+def test_resume_retries_explicit_probe_error(repair_case, monkeypatch) -> None:
+    args, _, calls = repair_case
+
+    def unavailable(*_):
+        raise subprocess.TimeoutExpired("pdftoppm", timeout=1)
+
+    progress = []
+    with monkeypatch.context() as patch:
+        patch.setattr(repair_mineru_pages, "wiley_watermark_proof", unavailable)
+        with pytest.raises(subprocess.TimeoutExpired) as failure:
+            _stop_after(args, [2], progress)
+        assert (failure.value.page_repair_stage, failure.value.page_repair_page) == ("probe", 2)
+    assert progress == [("running", [], [])]
+    progress.clear()
+    report = repair_mineru_pages.run_page_repair(**(args | {"progress": lambda *row: progress.append(row)}))
+    assert progress[0] == ("running", [], [])
+    assert calls == {"worker": [2, 3], "validator": [2]}
+    assert report["page_repair"]["resolved_pages"] == [2]
+
+
+@pytest.mark.parametrize("incompatible", ["legacy", "manifest-version", "rules", "receipt-binding", "orphan"])
+def test_resume_checks_incompatible_or_uncommitted_entries(repair_case, monkeypatch, incompatible) -> None:
+    args, watermark_pages, calls = repair_case
+    watermark_pages.clear()
+    worker = repair_mineru_pages.run_page_repair
+    evidence = args["candidate"] / "evidence"
+    checkpoint = evidence / "page-repair.json"
+    receipt = evidence / "page-repair-checkpoints/2.json"
+    if incompatible == "orphan":
+        save = repair_mineru_pages._write_json_atomic
+
+        def interrupted(path, record):
+            if path == checkpoint and record["page_proofs"]:
+                raise OSError("interrupted before page commit")
+            save(path, record)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(repair_mineru_pages, "_write_json_atomic", interrupted)
+            with pytest.raises(OSError, match="interrupted before page commit"):
+                worker(**args)
+        assert receipt.exists()
+        assert json.loads(checkpoint.read_bytes())["page_proofs"] == {}
+    else:
+        assert _stop_after(args, [2], []) is None
+        if incompatible == "legacy":
+            receipt.unlink()
+        else:
+            path, key = {"manifest-version": (checkpoint, "version"), "rules": (receipt, "rules_sha256"),
+                         "receipt-binding": (receipt, "binding_sha256")}[incompatible]
+            data = json.loads(path.read_bytes())
+            data[key] = "incompatible"
+            path.write_text(json.dumps(data))
+
+    calls["worker"].clear()
+    progress = []
+    watermark_pages.add(2)
+    report = worker(**(args | {"progress": lambda *row: progress.append(row)}))
+    assert progress[0] == ("running", [], [])
+    assert calls == {"worker": [2, 3], "validator": [2]}
+    assert report["page_repair"]["unresolved_pages"] == [3]
+
+
+@pytest.mark.parametrize("change", ["source", "archive", "reader"])
+def test_resume_rejects_changed_base_inputs(repair_case, change) -> None:
+    args, _, calls = repair_case
+    worker = repair_mineru_pages.run_page_repair
+    assert _stop_after(args, [2], []) is None
+    checkpoint = args["candidate"] / "evidence/page-repair.json"
+    committed = checkpoint.read_bytes()
+    archive = args["base"] / "evidence/raw.zip"
+    if change == "archive":
+        with ZipFile(archive, "a") as zipped:
+            zipped.comment = b"new archive fingerprint"
+        receipt = archive.with_name("publication.json")
+        data = json.loads(receipt.read_bytes())
+        data["archive_sha256"] = hashlib.sha256(archive.read_bytes()).hexdigest()
+        receipt.write_text(json.dumps(data))
+        with pytest.raises(ValueError, match="does not match the current base archive and reader"):
+            worker(**args)
+    else:
+        if change == "source":
+            with args["source"].open("ab") as source:
+                source.write(b"\n% changed PDF\n")
+        else:
+            (args["base"] / "reader/index.md").write_bytes(b"changed reader\n")
+        report = worker(**args)
+        assert report["status"] == "failed" and report["failures"][-1]["code"] == "page_repair_base"
+    assert checkpoint.read_bytes() == committed
+    assert calls == {"worker": [2], "validator": []}
 
 
 def test_explicit_repair_passes_with_exact_archive_reader_and_assets(repair_case) -> None:
@@ -409,14 +560,17 @@ def test_worker_keeps_probe_exceptions_unresolved_and_rejects_duplicate_workers(
         raise subprocess.TimeoutExpired("pdftoppm", timeout=60)
 
     monkeypatch.setattr(repair_mineru_pages, "wiley_watermark_proof", failed_probe)
-    report = worker(**(args | {"progress": progress}))
-    assert attempted and report["status"] == "needs-review"
-    assert report["page_repair"]["unresolved_pages"] == [2, 3]
+    with pytest.raises(subprocess.TimeoutExpired):
+        worker(**(args | {"progress": progress}))
+    manifest = args["candidate"] / "evidence/page-repair.json"
+    assert attempted and json.loads(manifest.read_bytes())["page_proofs"] == {}
+    assert not (args["candidate"] / "reports/validation-result.json").exists()
     with pytest.raises(ValueError, match="separate output directory"):
         worker(**(args | {"candidate": args["base"] / "candidate"}))
 
 
-def test_front_matter_candidate_replays_insertion_and_new_asset(tmp_path) -> None:
+@pytest.mark.parametrize("first_run", ["fresh", "interrupted", "damaged-payload"])
+def test_front_matter_candidate_replays_insertion_and_new_asset(tmp_path, monkeypatch, first_run) -> None:
     old_markdown = b"Page content\n\n" + MARKDOWN
     streams = [b"10 10 70 70 re f BT /F1 10 Tf 18 50 Td (Cover) Tj ET",
                b"BT /F1 10 Tf 18 50 Td (Page content) Tj ET", b""]
@@ -424,11 +578,32 @@ def test_front_matter_candidate_replays_insertion_and_new_asset(tmp_path) -> Non
                                      streams=streams, reader_name="index.md", markdown_bytes=old_markdown)
     original_archive = (base / "evidence/raw.zip").read_bytes()
     candidate = tmp_path / "candidate"
-    report = repair_mineru_pages.run_page_repair(
+    progress = []
+    options = dict(
         base=base, source=source, candidate=candidate, pages=[1],
         source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
-        repair_id="repair", task_id="book", run_id="collection", cancelled=lambda: False, progress=lambda *_: None,
+        repair_id="repair", task_id="book", run_id="collection", cancelled=lambda: False,
+        progress=lambda *row: progress.append(row),
     )
+    if first_run != "fresh":
+        assert _stop_after(options, [1], []) is None
+        assert not (candidate / "reader").exists()
+        if first_run == "damaged-payload":
+            receipt = candidate / "evidence/page-repair-checkpoints/1.json"
+            data = json.loads(receipt.read_bytes())
+            data["png"] = "d3Jvbmc="
+            receipt.write_text(json.dumps(data))
+    worker_replays = []
+    recover = repair_mineru_pages.front_matter_recovery
+
+    def track(source, page, *args):
+        worker_replays.append(page)
+        return recover(source, page, *args)
+
+    monkeypatch.setattr(repair_mineru_pages, "front_matter_recovery", track)
+    report = repair_mineru_pages.run_page_repair(**options)
+    assert worker_replays == ([] if first_run == "interrupted" else [1])
+    assert progress[0] == (("running", [1], [1]) if first_run == "interrupted" else ("running", [], []))
     assert report["status"] == "passed", report["failures"]
     assert report["page_repair"]["restored_pages"] == [1]
     assert report["selected_pages"] == [1, 2, 3]
@@ -444,3 +619,45 @@ def test_front_matter_candidate_replays_insertion_and_new_asset(tmp_path) -> Non
     failure = validate_package(candidate, source, "all", page_repair=True)
     assert failure["status"] == "failed"
     assert failure["failures"][-1]["code"] == "reader_file_inventory_and_image_bytes"
+
+
+@pytest.mark.skipif(not getattr(repair_mineru_pages, "ILLUSTRATION_SEQUENCE_PAGES", ()),
+                    reason="requires paired illustration support")
+@pytest.mark.parametrize("missing_receipt", [False, True])
+def test_resume_reuses_or_rebuilds_illustration_pair_together(tmp_path, monkeypatch, missing_receipt) -> None:
+    text = b"BT /F1 12 Tf 20 50 Td (Page content) Tj ET"
+    marks = b"10 10 70 70 re f"
+    base, source, _, _ = package(tmp_path, pages="all", indices=range(5), empty=(2, 3),
+                                 streams=[text, text, marks, marks, text], page_count=5, reader_name="index.md")
+    candidate = tmp_path / "candidate"
+    options = dict(base=base, source=source, candidate=candidate, pages=[3, 4],
+                   source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
+                   repair_id="repair", task_id="book", run_id="collection", cancelled=lambda: False)
+    calls = {"worker": 0, "validator": 0}
+
+    def replay(role, original):
+        calls[role] += 1
+        result = []
+        for page in options["pages"]:
+            asset = f"repairs/page-{page:06d}.png"
+            png = f"mock PNG for page {page}".encode()
+            fragment = f"![Page {page}]({asset})\n\n".encode()
+            proof = {"kind": repair_mineru_pages.ILLUSTRATION_SEQUENCE_KIND, "page": page, "pages": options["pages"],
+                     "asset": asset, "source_png_sha256": hashlib.sha256(png).hexdigest(),
+                     "fragment_sha256": hashlib.sha256(fragment).hexdigest(),
+                     "anchor": {"offset": 0, "markdown_sha256": hashlib.sha256(original).hexdigest()}}
+            result.append(repair_mineru_pages.FrontMatterRecovery(proof, asset, png, 0, fragment))
+        return tuple(result)
+
+    for module, role in [(repair_mineru_pages, "worker"), (validate_mineru_pdf, "validator")]:
+        monkeypatch.setattr(module, "illustration_sequence_recovery",
+                            lambda _, original, *_args, role=role, **_kw: replay(role, original))
+    assert _stop_after(options, [3, 4], []) is None
+    if missing_receipt:
+        (candidate / "evidence/page-repair-checkpoints/4.json").unlink()
+    progress = []
+    report = repair_mineru_pages.run_page_repair(**(options | {"progress": lambda *row: progress.append(row)}))
+    assert progress[0] == (("running", [], []) if missing_receipt else ("running", [3, 4], [3, 4]))
+    assert calls == {"worker": 2 if missing_receipt else 1, "validator": 1}
+    assert report["status"] == "passed", report["failures"]
+    assert report["page_repair"]["restored_pages"] == [3, 4]

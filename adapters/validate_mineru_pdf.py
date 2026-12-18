@@ -18,11 +18,17 @@ from pathlib import Path, PurePosixPath
 from zipfile import BadZipFile, ZipFile, ZipInfo
 
 if __package__:
-    from .mineru_front_matter import FrontMatterRecovery, front_matter_recovery
+    from .mineru_front_matter import (
+        ILLUSTRATION_SEQUENCE_KIND, ILLUSTRATION_SEQUENCE_PAGES, FrontMatterRecovery, front_matter_recovery,
+        illustration_sequence_recovery,
+    )
     from .mineru_press_blank import press_blank_proof
     from .publish_mineru_reader import IMAGE_EXTENSIONS, RAW_MARKDOWN, ImageReferences, middle_json_image_paths
 else:
-    from mineru_front_matter import FrontMatterRecovery, front_matter_recovery
+    from mineru_front_matter import (
+        ILLUSTRATION_SEQUENCE_KIND, ILLUSTRATION_SEQUENCE_PAGES, FrontMatterRecovery, front_matter_recovery,
+        illustration_sequence_recovery,
+    )
     from mineru_press_blank import press_blank_proof
     from publish_mineru_reader import IMAGE_EXTENSIONS, RAW_MARKDOWN, ImageReferences, middle_json_image_paths
 
@@ -440,19 +446,31 @@ def repair_summary(binding: dict, resolved: list[int]) -> dict:
 
 
 def compose_repaired_reader(original: bytes, restored: list[FrontMatterRecovery]) -> bytes:
+    insertions, sequence = [], []
+    for recovery in restored:
+        if recovery.proof.get("kind") == ILLUSTRATION_SEQUENCE_KIND:
+            sequence.append(recovery)
+        else:
+            insertions.append((recovery.offset, recovery.fragment))
+    if sequence:
+        sequence.sort(key=lambda item: item.proof["page"])
+        if (tuple(item.proof["page"] for item in sequence) != ILLUSTRATION_SEQUENCE_PAGES
+                or len({item.offset for item in sequence}) != 1):
+            raise ValueError("page illustration sequence must share one insertion boundary and include both pages")
+        insertions.append((sequence[0].offset, b"".join(item.fragment for item in sequence)))
     chunks = []
     previous = 0
-    for recovery in sorted(restored, key=lambda item: item.offset):
-        if not previous <= recovery.offset <= len(original) or (chunks and recovery.offset == previous):
+    for offset, fragment in sorted(insertions):
+        if not previous <= offset <= len(original) or (chunks and offset == previous):
             raise ValueError("page recovery insertion positions overlap or fall outside the original Markdown")
-        chunks.extend((original[previous:recovery.offset], recovery.fragment))
-        previous = recovery.offset
+        chunks.extend((original[previous:offset], fragment))
+        previous = offset
     return b"".join((*chunks, original[previous:]))
 
 
 def _verified_repair_pages(
     evidence: Path, source: Path, report: dict, suspicious: set[int], original: bytes, middle_document: dict,
-) -> list[FrontMatterRecovery]:
+) -> tuple[dict, list[FrontMatterRecovery]]:
     path = evidence / PAGE_REPAIR_EVIDENCE
     _require_kind(path, stat.S_ISREG, "page repair evidence")
     manifest = _json_object(path.read_bytes())
@@ -471,12 +489,27 @@ def _verified_repair_pages(
     report["page_repair"] = repair_summary(binding, [])
     if suspicious != set(targets) or set(proofs) != {str(page) for page in targets}:
         raise ValueError("page repair evidence must cover exactly the suspicious empty pages")
+    sequence_pages = tuple(page for page in targets if isinstance(proofs[str(page)], dict)
+                           and proofs[str(page)].get("kind") == ILLUSTRATION_SEQUENCE_KIND)
+    sequence = {}
+    if sequence_pages:
+        if manifest["version"] != PAGE_REPAIR_VERSION or sequence_pages != ILLUSTRATION_SEQUENCE_PAGES:
+            raise ValueError("stored page illustration proof must include exactly physical pages 3 and 4")
+        replay = illustration_sequence_recovery(source, original, middle_document, source_sha256=report["source_sha256"])
+        # Use a type-sensitive comparison so numbers, booleans, and list order must agree.
+        if (not replay or any(json.dumps(proofs[str(item.proof["page"])], sort_keys=True)
+                              != json.dumps(item.proof, sort_keys=True) for item in replay)):
+            raise ValueError("page illustration sequence proof does not match the physical pages and insertion boundary")
+        sequence = {item.proof["page"]: item for item in replay}
     resolved, blank_pages, restored_pages, restored = [], [], [], []
     for page in targets:
         stored = proofs[str(page)]
         if stored is None:
             continue
-        if stored == WILEY_WATERMARK_PROOF and wiley_watermark_proof(source, page) == stored:
+        if page in sequence:
+            restored_pages.append(page)
+            restored.append(sequence[page])
+        elif stored == WILEY_WATERMARK_PROOF and wiley_watermark_proof(source, page) == stored:
             pass
         elif (manifest["version"] == PAGE_REPAIR_VERSION and isinstance(stored, dict)
               and stored.get("kind") == "press-trim-blank" and press_blank_proof(source, page) == stored):
@@ -490,12 +523,12 @@ def _verified_repair_pages(
         else:
             raise ValueError(f"page repair proof does not match physical page {page}")
         resolved.append(page)
-    report["page_repair"] = repair_summary(binding, resolved)
+    summary = repair_summary(binding, resolved)
     if blank_pages:
-        report["page_repair"]["blank_pages"] = blank_pages
+        summary["blank_pages"] = blank_pages
     if restored_pages:
-        report["page_repair"]["restored_pages"] = restored_pages
-    return restored
+        summary["restored_pages"] = restored_pages
+    return summary, restored
 
 
 def validate_package(run_root: Path, source: Path, pages: str, *, page_repair: bool = False) -> dict:
@@ -568,6 +601,7 @@ def validate_package(run_root: Path, source: Path, pages: str, *, page_repair: b
 
         check = "archive_sha256_crc_and_members"
         findings = None
+        repair_result = None
         with archive_path.open("rb") as stream:
             report["archive_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
             if report["archive_sha256"] != receipt.get("archive_sha256"):
@@ -594,7 +628,9 @@ def validate_package(run_root: Path, source: Path, pages: str, *, page_repair: b
                     check = "empty_middle_pages_checked_against_source"
                     findings = {page: finding for page in empty if (finding := _empty_page_evidence(source, page))}
                     check = "page_repair_evidence"
-                    restored = _verified_repair_pages(evidence, source, report, set(findings), original, middle_document)
+                    repair_result, restored = _verified_repair_pages(
+                        evidence, source, report, set(findings), original, middle_document,
+                    )
                     expected_markdown = compose_repaired_reader(original, restored)
                     supplements = {item.asset: item.png for item in restored}
                     if len(supplements) != len(restored) or supplements.keys() & files.keys():
@@ -645,7 +681,7 @@ def validate_package(run_root: Path, source: Path, pages: str, *, page_repair: b
         check = "empty_middle_pages_checked_against_source"
         if findings is None:
             findings = {page: finding for page in empty if (finding := _empty_page_evidence(source, page))}
-        resolved = set(report.get("page_repair", {}).get("resolved_pages", []))
+        resolved = set(repair_result["resolved_pages"]) if repair_result is not None else set()
         for page, finding in findings.items():
             if page not in resolved:
                 failures.append({"code": "suspicious-empty-page", "page": page,
@@ -665,5 +701,7 @@ def validate_package(run_root: Path, source: Path, pages: str, *, page_repair: b
         failures.append({"code": check, "message": str(exc)})
         return report
 
+    if repair_result is not None:
+        report["page_repair"] = repair_result
     report["status"] = "needs-review" if failures else "passed"
     return report

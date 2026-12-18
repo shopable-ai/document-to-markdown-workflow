@@ -73,6 +73,23 @@ def test_production_context_uses_compact_progress_and_independent_acceptance():
     )
 
 
+def test_preview_page_repair_contract_keeps_paused_work_scoped():
+    pdf = _load(CONTRACT_PATH)["execution"]["ebook_conversion"]["pdf"]
+    recovery = pdf["preview_recovery"]
+    pause = recovery["pdf_failure_pause"]
+    assert pause["threshold"] == 2
+    assert pause["scope"] == "same-source-base-task-run-and-target-pages"
+    assert "without-a-new-verified-page-checkpoint" in pause["repeat"]
+    assert "no-budget-charge-for-cancel-or-request-replay" in pause["persistence"]
+    assert pause["retry"].startswith("one-scoped-attempt-after-a-verified-")
+    assert "block-mismatched-source-or-base-binding" in recovery["pdf_checkpoint_projection"]
+    assert recovery["pdf_full_retry"].startswith("separate-explicit-action-only")
+    assert "archive-current-verified-report-before-reusing-candidate-id" in pdf["preview_page_review"]["resume_reports"]
+    delivery = pdf["preview_reader_delivery"]
+    assert delivery["requires"].startswith("latest-surviving-task-with-matching-independent-acceptance")
+    assert {"browser-zip", "batch-export", "revision"} <= set(delivery["applies_to"])
+
+
 def test_agents_routes_daily_execution_through_the_compact_contract():
     agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
 

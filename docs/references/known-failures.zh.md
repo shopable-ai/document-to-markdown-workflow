@@ -96,6 +96,7 @@ Requirement → Chain → Spec → Task → Workflow → Skill/Tool → Run → 
 - **影响**：人无法回看页面，后续复核和 Claim 不能成立。
 - **检测证据**：独立 validator、`manifest.yaml`、`source_occurrences`、资产哈希和实际文件可打开性。
 - **期望处理**：完整性或 provenance 失败时至少 `needs-review`，必要时 `failed`；不能以目录非空、runner 自报 complete 或 HTTP 200 代替资产证据。
+- **已恢复案例**　[《The Agentic AI Revolution》EPUB 缺少清单中的图片](../../preview/转换目标与UI验收.md#epub-缺少清单中的图片)。原报告指出源归档缺少清单图片。将同版 PDF 中的第 1 章时间线图补入 EPUB 副本，保留原归档 119 个条目的内容。原任务 `325a03d0312c4e0495a8c2ddd6a4ba8d` 待复核，关联的修复任务 `9d1816d223d34a08b1783c24344ffc16` 独立验收通过，覆盖 19 个章节单元及 26 个引用资源。两份报告可用任务 ID 定位。对应[缺图与同名图回归](../../preview/tests/test_ebook_formats.py)为 `test_epub_uses_the_exact_manifest_image_for_each_chapter`。
 - **状态**：`spec-known`；夹具覆盖目录契约，真实包仍需 validator。
 
 ## K-009 把 runner 自报完成、fixture 或静态检查当成业务通过
@@ -155,6 +156,48 @@ Requirement → Chain → Spec → Task → Workflow → Skill/Tool → Run → 
 - **不能前移原因**：转换前无法只凭文件名或扩展名判断图片是项目符号、提示徽章还是行内公式；必须结合真实像素尺寸、全文出现频次、行首位置一致性、连续成组聚类比例及语义负向排除五重信号联合判定。
 - **期望处理**：在转换器（`preview/ebook_converter.py` 与 `skills/native-epub-to-markdown/scripts/epub_to_markdown.py`）内通过共享模块 `adapters/ebook_inline_icon_normalizer.py` 对通过全部 5 项硬门的 Tier A 项目符号微图自动转为 Markdown 无序列表并清理零引用图标、落盘 `evidence/inline-icon-normalization.json`；对 Tier B 提示徽章与低频微图原样保留并记录为非阻塞 `review_candidates`，交由 `$normalize-ebook-inline-icons` 对图复核后显式处理；在纯文本大模型提示词（`prompts/ebook-md-电子书统一规范-R3.1.md`）中补充“看不到原图时的盲判与防误杀边界”。
 - **状态**：`observed`；已完成转换器内嵌、独立 CLI/Skill、契约与回归测试建设，待跨更多真实出版社样本持续观察。
+
+## K-015 EPUB 表格展示公式使后续正文和图片无法渲染
+
+- **症状**　Pandoc 将 EPUB 表格单元格内的单行展示公式写成跨行公式围栏。以 GFM 重读时，后续正文及图片混入公式块，即使图片文件齐全也会报孤立资产。
+- **影响**　读者稿丢失可渲染的内容，独立验收阻止发布。
+- **证据类别**　`observed`
+- **最早检测点**　`A2` 写出 Markdown 后按 GFM 重读。独立验收可再核对实际渲染的引用。
+- **执行前可判定性**　`partial`。可在源中找到候选公式，实际影响须检查转换后围栏和解析范围。
+- **阻断级别**　`P1`。保留孤立资产诊断和报告，通过独立验收后才开放成品。
+- **对应机器规则**　`none`
+- **验证入口**　[表格公式和引用完整性回归](../../preview/tests/test_ebook_formats.py)中的 `test_epub_table_display_math_preserves_rows_and_following_image` 与 `test_ebook_validator_checks_only_rendered_image_references`。
+- **保留证据**　[《Loop Engineering for AI Agents》实机验收](../../preview/转换目标与UI验收.md#epub-表格公式导致后续图片无法渲染)。第 6 章表格后的 9 张图 `file47.jpg` 至 `file55.jpg` 受影响。原任务 `35a9466bd1624ed995a83601d074b672` 的报告仅识别 48 个有效引用，并报 `unreferenced asset files in reader/assets`。同源恢复任务 `1a2401f6a56243f08a4df88cc67cb0ea` 独立验收识别 57 个引用，缺失和孤立均为零。两次报告记录同一源 SHA-256 `04e10db4210cae128f17f30e9cff7f7d818548bcb7950213f7e3504a324cf6a0`。浏览器实测 9 张图均可解码，通过版 ZIP 与验收包逐字节核对。
+- **不能前移原因**　图片存在性和源清单无法诊断 GFM 重读时的上下文变化。
+- **期望处理**　将 EPUB 表格中的单行展示公式以行内公式写出，保留公式及整行数据。独立验收继续检查实际渲染引用、真缺图和孤立资产。
+- **状态**　`resolved`，限于上述单行表格公式的已验证路径。夹具结果与实机验收分别留存。
+
+## K-016 PDF 卷首缺页核查结束后仍无法恢复
+
+- **症状**　独立验收报告物理第 1 页 `suspicious-empty-page`。相同问题在定向核查结束后仍存在，目标和已核查均为 1 页，已解决为 0 页，没有可派发的下一次页核查动作。
+- **影响**　真实封面未进入读者稿，整本仍待复核。核查队列的 `done` 只表明本次尝试结束。
+- **证据类别**　`observed`
+- **最早检测点**　`A7` 对照源页和 Middle JSON 可发现缺页。核查终态和检查点可定位恢复停滞。
+- **执行前可判定性**　`not-detectable`
+- **阻断级别**　`P1`。保持待复核和下载限制，直到独立验收通过。
+- **对应机器规则**　[生产运行契约](../../contracts/workflow-a-production-runtime-context.yaml)的 `preview_page_review` 约束页范围、恢复重试和历史报告。[工作台验收](../../preview/转换目标与UI验收.md#失败恢复与异常页处理)记录卷首恢复及实机验收。
+- **验证入口**　`test_repeated_page_two_heading_requires_unique_source_prose_for_missing_cover` 检查源文字和插入位置一致、位置不唯一或内容无法核实时拒绝；`test_finished_page_review_retries_only_after_new_evidence` 检查相同条件拒绝再次排队，策略或工具变化后可单书核查，并保留历史报告。Chromium 覆盖 1440 px 与 320 px 的待复核状态和报告入口。
+- **保留证据**　《Modern Game Localization Best Practices and Project Workflows》原任务 `28e37d54dfbb42e59103779d24c88b73`，Run ID `collection-0234075dc15f1e721e8acc3a`，源 PDF SHA-256 `f7a1921112c22346fbae9edcb623ae56c0d4dcea1a82015b478a72ff02c8cd50`。页核查 `afcd36be809140a6b100f2f6f8c5bf21` 使用规则版本 2，第 1 页检查点没有插入位置凭证。原报告和页核查报告均报第 1 页同一问题。本机目录 `.audit/2026-12-06-preview-conversion/book.fgbkzQTP/observations/2026-12-18-modern-game-localization-recovery/` 保留了 `before-report.json` 和 `before-page-repair-report.json`。
+- **不能前移原因**　第 1 页为满页 JPEG 封面，无原生文字，CropBox 和 MediaBox 一致，Middle JSON 无内容块。旧规则首先因归档后文四处图片说明的空字节退出。即使越过该检查，第 2 页标题也在第 4 页等处重复，单用标题无法证明插入位置。原解析为何遗漏封面仍未确认。
+- **处理与限制**　在归档 Markdown 和源 PDF 原生文字中核对第 2 页唯一且连续的标题及正文，将源封面图插到读者稿开头，归档原文逐字节保留。组合位置不唯一、源文字不一致或源页内容无法核实时，仍待复核并保留页码、报告及人工步骤。仅在页核查策略或相关本机工具更新后开放手动重查。
+- **状态**　`resolved`。2026 年 12 月 18 日本机原工作台，策略版本 3 的新核查 `afd56a025c9a4feca2211cd7ebc163e4` 只补第 1 页，独立验收 13 项全部通过。原始 ZIP、其余 202 页和 24 个原有引用资产保持不变。两个视口均可预览封面并读取前后报告，浏览器下载的 27 个 ZIP 条目与通过版逐字节一致。运行证据见同一观察目录的 `verified.json` 和 `after-page-repair-report.json`。
+
+## K-017 大体积 PDF 在读取元数据时失败
+
+- **症状**　MinerU 4.3.0 返回 `Metadata input exceeds 512 MiB`。没有原始 ZIP、验收报告或待处理物理页，同配置的页修复无从开始。
+- **影响**　原记录保持失败。可交付范围取决于后续尝试的独立验收。
+- **证据类别**　`observed`。mac96 的《结构学》精读第 1 期原件为 570,105,503 字节、1147 页，旧失败记录与新通过报告的来源指纹相同。
+- **最早检测点**　MinerU 读取来源属性时。文件大小可提示风险。该错误签名确认实际命中限制。
+- **阻断级别**　`P1`。等待整本或各分册分别严格验收通过。
+- **对应机器规则**　[生产运行契约](../../contracts/workflow-a-production-runtime-context.yaml)的 `runtime.large_pdf_metadata`。
+- **验证入口**　[工作台验收](../../preview/转换目标与UI验收.md#无页级结果时的恢复)和 `tests/test_convert_mineru_pdf.py`。复核转换日志、独立报告、Markdown 和引用资产的 ZIP。
+- **期望处理**　由已更新的转换服务对原件执行一次经确认的整本重转。只有准确的超限错误调用替代的 PDF 属性读取，其它错误照常上报。没有相应环境时，可另建较小分册并保留原件，再逐册验收。
+- **状态**　`resolved`，限于已验证的超限触发路径。新正式任务 `collection-482c2312f9fff11372881001`，物理页 1–1147 覆盖完整。
 
 ## 使用规则
 

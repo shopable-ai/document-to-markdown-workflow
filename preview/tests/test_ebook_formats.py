@@ -2,6 +2,7 @@ import base64
 import hashlib
 import io
 import json
+import re
 import struct
 import subprocess
 import time
@@ -444,9 +445,16 @@ def test_five_book_recovery_survives_restart_and_continues_after_failure(tmp_pat
     assert not reopened.data["source_cleanup"] and not reopened.pending_recoveries()
 
 
-def test_automatic_recovery_stops_after_one_retry(tmp_path):
+def test_automatic_recovery_stops_after_one_retry(tmp_path, monkeypatch):
     app = server.Preview(tmp_path / "state", tmp_path / "output")
-    data = b"# Missing asset\n\n![figure](missing.png)\n"
+    data = b"# Recoverable read timeout\n"
+    calls = []
+
+    def timeout(*args, **kwargs):
+        calls.append(args[0])
+        raise TimeoutError(server.errno.ETIMEDOUT, "fixture temporary read timeout")
+
+    monkeypatch.setattr(ebook_converter, "convert_ebook_to_package", timeout)
     task_id = app.import_file("example.md", io.BytesIO(data), len(data))["file"]["id"]
     app.start({"ids": [task_id], "auto_recover": True})
     deadline = time.monotonic() + 10
@@ -457,7 +465,9 @@ def test_automatic_recovery_stops_after_one_retry(tmp_path):
         app.dispatch_next_batch()
     original, retry = app.state()["batches"]
     assert not original["auto_recover"] and not retry["auto_recover"]
-    assert retry["retry_of"] == task_id and retry["tasks"][0]["status"] == "needs-review"
+    assert retry["retry_of"] == task_id and retry["tasks"][0]["status"] == "failed"
+    assert original["auto_recovery_request_id"] == retry["tasks"][0]["recovery"]["request_id"]
+    assert len(calls) == 2
     assert not app.pending_recoveries()
 
 
@@ -465,7 +475,7 @@ def test_markdown_with_missing_local_image_marks_needs_review(tmp_path):
     app = server.Preview(tmp_path / "state", tmp_path / "output")
     md_data = "# Markdown\n\n![缺失图](images/missing.png)\n".encode("utf-8")
     md_file = app.import_file("readme.md", io.BytesIO(md_data), len(md_data))["file"]
-    app.start({"ids": [md_file["id"]]})
+    app.start({"ids": [md_file["id"]], "auto_recover": True})
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         snapshot = app.state()
@@ -477,6 +487,9 @@ def test_markdown_with_missing_local_image_marks_needs_review(tmp_path):
     assert task["report"] is True
     assert task["can_retry"] is True
     assert "未附带" in (task["reason"] or "")
+    app.dispatch_next_batch()
+    batch, = app.state()["batches"]
+    assert batch["auto_recovery_request_id"] is None and not app.pending_recoveries()
 
     # Retry creates a new single-book batch and marks old task superseded.
     retried_state = app.retry_book({"id": task["id"]})
@@ -538,6 +551,301 @@ def test_additional_formats_html_odt_rtf_doc_pptx_and_md_data_uri(tmp_path):
         assert task["markdown"] is True and task["report"] is True
     md_task = next(t for t in snapshot["batches"][0]["tasks"] if t["name"] == "embedded.md")
     assert md_task["asset_count"] == 1
+
+
+@pytest.mark.skipif(ebook_converter.pandoc_path() is None, reason="requires Pandoc")
+@pytest.mark.parametrize("has_marked_cover", [True, False])
+def test_epub_stale_cover_metadata_requires_a_real_marked_replacement(tmp_path, has_marked_cover):
+    source = tmp_path / "cover.epub"
+    role = ' role="doc-cover"' if has_marked_cover else ""
+    _make_epub_with_images(
+        source,
+        '<meta name="cover" content="cover.jpeg"/>',
+        f'<figure><img src="../images/Actual.png" alt="Cover Image"{role}/></figure>'
+        '<p>Chapter text.</p>',
+        {"images/Actual.png": ("image/png", PNG_1X1)},
+    )
+
+    package, report = _convert_epub_fixture(source)
+
+    assert report["adapter"] == "pandoc-epub"
+    assert report["status"] == ("passed" if has_marked_cover else "needs-review")
+    assert bool(report["review"]) == (not has_marked_cover)
+    assert report["asset_count"] == 1
+    assert (package / "reader/assets/Actual.png").read_bytes() == PNG_1X1
+    markdown = (package / "reader/index.md").read_text()
+    assert markdown.count("![Cover Image](assets/Actual.png)") == 1
+    assert "Chapter text." in markdown
+
+
+@pytest.mark.skipif(ebook_converter.pandoc_path() is None, reason="requires Pandoc")
+@pytest.mark.parametrize("has_image", [False, True], ids=["absent", "supplied"])
+def test_epub_uses_the_exact_manifest_image_for_each_chapter(tmp_path, has_image):
+    source = tmp_path / "missing.epub"
+    _make_epub_with_images(
+        source, "",
+        '<p>Chapter text.</p><figure><img src="../images/ch1/FigA.jpg" alt="Target illustration"/>'
+        '<figcaption>Original caption</figcaption></figure>',
+        {
+            "images/ch1/FigA.jpg": ("image/jpeg", JPG_1X1 if has_image else None),
+            "images/ch2/FigA.jpg": ("image/jpeg", JPG_1X1 + b"neighboring image"),
+        },
+    )
+
+    package, report = _convert_epub_fixture(source)
+
+    assert report["adapter"] == "pandoc-epub"
+    assert report["status"] == ("passed" if has_image else "needs-review")
+    assert report["failures"] == []
+    assert report["asset_count"] == int(has_image)
+    markdown = (package / "reader/index.md").read_text()
+    assert all(text in markdown for text in ["Chapter text.", "Target illustration", "Original caption"])
+    if has_image:
+        assert report["review"] == []
+        assert (package / "reader/assets/FigA.jpg").read_bytes() == JPG_1X1
+    else:
+        assert report["review"] == [
+            "EPUB 源文件缺少清单声明的图片（images/ch1/FigA.jpg），请补齐原始 EPUB 后再转换"
+        ]
+
+
+@pytest.mark.skipif(ebook_converter.pandoc_path() is None, reason="requires Pandoc")
+@pytest.mark.parametrize(
+    "body, expected_html",
+    [
+        (
+            '<div><!--<math><mi>x</mi></math>-->'
+            '<img src="../images/Fig.png" alt="Equation"/></div>',
+            r'<!--<math><mi>x</mi></math>-->\s*<p><img src="assets/Fig.png" alt="Equation"',
+        ),
+        (
+            '<ol><li><p><span class="koboSpan">\nFirst step\n</span></p>'
+            '<figure><span class="koboSpan">\n<img src="../images/Fig.png" alt="Illustrated step"/>\n'
+            '</span></figure><p>Step caption</p></li><li>Second step</li></ol>',
+            r'<ol[^>]*>\s*<li><p>First step</p>\s*<p><img src="assets/Fig.png" alt="Illustrated step"',
+        ),
+    ],
+    ids=["leading-math-comment", "ordered-list-with-wrapped-spans"],
+)
+def test_epub_local_images_render_in_gfm(tmp_path, body, expected_html):
+    source = tmp_path / "image.epub"
+    _make_epub_with_images(source, "", body, {"images/Fig.png": ("image/png", PNG_1X1)})
+
+    package, report = _convert_epub_fixture(source)
+
+    assert report["adapter"] == "pandoc-epub"
+    assert report["status"] == "passed"
+    assert report["asset_count"] == 1
+    assert report["checks"]["no_orphan_assets"] is True
+    assert (package / "reader/assets/Fig.png").read_bytes() == PNG_1X1
+    rendered = ebook_converter._run_pandoc(
+        ["--from=gfm", "--to=html"], cwd=tmp_path,
+        stdin_bytes=(package / "reader/index.md").read_bytes(),
+    ).decode()
+    assert re.search(expected_html, rendered), rendered
+
+
+@pytest.mark.skipif(ebook_converter.pandoc_path() is None, reason="requires Pandoc")
+def test_epub_table_display_math_preserves_rows_and_following_image(tmp_path):
+    source = tmp_path / "table-with-math.epub"
+    # The second cell keeps the old GFM writer's closing fence from ending the code block.
+    _make_epub_with_images(
+        source, "",
+        '<table><thead><tr><th>Reading</th><th>Method</th></tr></thead><tbody>'
+        '<tr><td>Result '
+        '<math xmlns="http://www.w3.org/1998/Math/MathML" display="block">'
+        '<mi>x</mi><mo>=</mo><mn>314</mn></math></td><td>Computed</td></tr>'
+        '<tr><td>Twenty</td><td>Observed</td></tr>'
+        '</tbody></table><p>Chapter continues after the table.</p>'
+        '<p><img src="../images/Fig.png" alt="Following illustration"/></p>',
+        {"images/Fig.png": ("image/png", PNG_1X1)},
+    )
+
+    package, report = _convert_epub_fixture(source)
+
+    assert report["adapter"] == "pandoc-epub"
+    assert report["status"] == "passed", report["failures"] + report["review"]
+    assert report["asset_count"] == 1
+    assert report["checks"]["no_orphan_assets"] is True
+    assert report["checks"]["referenced_assets_complete"] is True
+    assert (package / "reader/assets/Fig.png").read_bytes() == PNG_1X1
+    rendered = ebook_converter._run_pandoc(
+        ["--from=gfm", "--to=html"], cwd=tmp_path,
+        stdin_bytes=(package / "reader/index.md").read_bytes(),
+    ).decode()
+    table = re.search(r"<table\b[^>]*>(.*?)</table>", rendered, re.S)
+    assert table, rendered
+    rows = re.findall(r"<tr\b[^>]*>(.*?)</tr>", table[1], re.S)
+    assert len(rows) == 3, rendered
+    assert re.search(r"<th\b[^>]*>Reading</th>\s*<th\b[^>]*>Method</th>", rows[0]), rendered
+    computed = re.search(r"<td\b[^>]*>(.*?)</td>\s*<td\b[^>]*>Computed</td>", rows[1], re.S)
+    assert computed, rendered
+    assert re.fullmatch(r"Result\s+x\s*=\s*314", re.sub(r"<[^>]+>", "", computed[1]).strip()), rendered
+    assert re.search(r"<td\b[^>]*>Twenty</td>\s*<td\b[^>]*>Observed</td>", rows[2]), rendered
+    assert "<p>Chapter continues after the table.</p>" in rendered[table.end():], rendered
+    assert re.search(r'<img\b[^>]*\bsrc="assets/Fig\.png"', rendered[table.end():]), rendered
+
+
+@pytest.mark.skipif(ebook_converter.pandoc_path() is None, reason="requires Pandoc")
+@pytest.mark.parametrize(
+    "extra_file, missing_reference, expected_failure",
+    [
+        (None, False, None),
+        ("unused.png", False, "unreferenced asset files in reader/assets: assets/unused.png"),
+        ("code-only.png", False, "unreferenced asset files in reader/assets: assets/code-only.png"),
+        (None, True, "missing or unsafe referenced image assets: assets/missing.png"),
+    ],
+    ids=["rendered-only", "unused-file", "code-only-file", "missing-rendered-file"],
+)
+def test_ebook_validator_checks_only_rendered_image_references(tmp_path, extra_file, missing_reference, expected_failure):
+    source = tmp_path / "original.md"
+    markdown = (
+        "# Images\n\n![Shown](assets/shown.png)\n\n"
+        "~~~markdown\n![Example](assets/code-only.png)\n~~~\n\n"
+        "Use the literal `<img src=\"assets/inline-code.png\">` in an example.\n"
+    )
+    if missing_reference:
+        markdown += "\n![Missing](assets/missing.png)\n"
+    source.write_text(markdown, encoding="utf-8")
+    package = tmp_path / "package"
+    assets = package / "reader/assets"
+    assets.mkdir(parents=True)
+    (assets.parent / "index.md").write_text(markdown, encoding="utf-8")
+    (assets / "shown.png").write_bytes(PNG_1X1)
+    if extra_file:
+        (assets / extra_file).write_bytes(PNG_1X1)
+
+    report, referenced, hashes = ebook_converter.validate_ebook_package(
+        source, package, format_id="md", adapter="markdown-native",
+        source_sha256=ebook_converter.sha256_file(source), unit_count=1, unit_label="篇",
+    )
+
+    assert referenced == ["assets/shown.png"]
+    assert hashes == {"assets/shown.png": hashlib.sha256(PNG_1X1).hexdigest()}
+    assert report["asset_count"] == 1
+    assert report["checks"]["no_orphan_assets"] == (extra_file is None)
+    assert report["checks"]["referenced_assets_complete"] == (not missing_reference)
+    assert report["status"] == ("failed" if expected_failure else "passed")
+    assert report["failures"] == ([expected_failure] if expected_failure else [])
+
+
+def _make_epub_with_images(path, metadata, body, images):
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("mimetype", "application/epub+zip")
+        archive.writestr(
+            "META-INF/container.xml",
+            '<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+            '<rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>',
+        )
+        image_items = "".join(
+            f'<item id="img{idx}" href="{href}" media-type="{media}"/>'
+            for idx, (href, (media, _)) in enumerate(images.items())
+        )
+        archive.writestr(
+            "OEBPS/content.opf",
+            '<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="u">'
+            '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Image test</dc:title>'
+            f'{metadata}</metadata><manifest>{image_items}'
+            '<item id="chapter" href="text/ch.xhtml" media-type="application/xhtml+xml"/>'
+            '</manifest><spine><itemref idref="chapter"/></spine></package>',
+        )
+        archive.writestr(
+            "OEBPS/text/ch.xhtml",
+            '<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Chapter</title></head>'
+            f'<body>{body}</body></html>',
+        )
+        for href, (_, data) in images.items():
+            if data is not None:
+                archive.writestr(f"OEBPS/{href}", data)
+
+
+def _convert_epub_fixture(source):
+    package = source.parent / "package"
+    report = ebook_converter.convert_ebook_to_package(
+        source, package, format_id="epub", source_sha256=ebook_converter.sha256_file(source),
+        original_name=source.name, unit_count=1, unit_label="章",
+    )
+    return package, report
+
+
+def test_epub_orphan_asset_hold_reopens_only_for_old_conversion_revision(tmp_path):
+    app = server.Preview(tmp_path / "state", tmp_path / "output")
+    for title in ("Historical EPUB", "Current EPUB"):
+        source = tmp_path / f"{title}.epub"
+        make_epub(source, title=title)
+        content = source.read_bytes()
+        app.import_file(source.name, io.BytesIO(content), len(content))
+
+    books = app.data["pending"]
+    old_id, current_id = [book["id"] for book in books]
+    batch = app.new_batch(books, 1)
+    app.save(batches=[batch], pending=[])
+    reason = "unreferenced asset files in reader/assets: assets/Fig.png"
+    failures = {
+        old_id: {"status": "failed", "reason": reason, "ebook_conversion_revision": 1},
+        current_id: {"status": "failed", "reason": reason,
+                     "ebook_conversion_revision": server.EPUB_CONVERSION_REVISION},
+    }
+    app.write_ebook_state(batch, failures)
+
+    reopened = server.Preview(app.state_dir, app.output_root)
+    old, current = reopened.state()["batches"][0]["tasks"]
+    assert old["id"] == old_id and current["id"] == current_id
+    assert old["status"] == current["status"] == "failed"
+    assert old["can_retry"] and old["recovery_action"] == "retry" and not old.get("recovery_hold")
+    assert current["recovery_hold"] and not current["can_retry"] and not current.get("recovery_action")
+    assert not old["recovery_automatic"] and not current["recovery_automatic"]
+
+    with pytest.raises(server.APIError) as held:
+        reopened.recover_books({"ids": [current_id], "request_id": "a" * 32})
+    assert held.value.payload["error"]["code"] == "recovery_on_hold"
+    reopened.recover_books({"ids": [old_id, current_id], "request_id": "b" * 32})
+    assert list(reopened.pending_recoveries()) == [old_id]
+    assert reopened.read_ebook_state(batch) == failures
+
+
+@pytest.mark.skipif(ebook_converter.pandoc_path() is None, reason="requires Pandoc")
+def test_link_epub_repair_only_after_validation_and_preserve_original(tmp_path):
+    original, changed, repaired = [tmp_path / f"{name}.epub" for name in ("original", "changed", "repaired")]
+    chapter = '<p>Original text</p><img src="../images/fig.png" alt="Example"/>'
+    for source, body, data in (
+        (original, chapter, None), (changed, chapter.replace("Original", "Other"), PNG_1X1),
+        (repaired, chapter, PNG_1X1),
+    ):
+        _make_epub_with_images(source, "", body, {"images/fig.png": ("image/png", data)})
+    app = server.Preview(tmp_path / "state", tmp_path / "output")
+    entries = app.import_paths({"paths": list(map(str, (original, changed, repaired)))})["imported"]
+    old_id, mismatched_id, repaired_id = [item["file"]["id"] for item in entries]
+    with running(server.Server(0, app)) as port:
+        def link(new_id):
+            request = Request(f"http://127.0.0.1:{port}{server.API}link-epub-repair",
+                              data=json.dumps({"id": old_id, "repaired_id": new_id}).encode(),
+                              headers={"Content-Type": "application/json"})
+            with urlopen(request, timeout=5) as response:
+                return json.load(response)
+
+        app.start({"ids": [old_id, mismatched_id, repaired_id], "book_jobs": 1})
+        deadline = time.monotonic() + 10
+        while app.active_ebook_batches:
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        old, old_package, _ = app.result(old_id)
+        assert old["status"] == "needs-review"
+        old_report = (old_package / server.REPORT).read_bytes()
+        assert app.result(mismatched_id)[0]["status"] == "passed"
+        with pytest.raises(HTTPError) as mismatch:
+            link(mismatched_id)
+        assert json.load(mismatch.value)["error"]["code"] == "epub_repair_mismatch"
+        assert app.retries() == {}
+        state = link(repaired_id)
+        tasks = {row["id"]: row for batch in state["batches"] for row in batch["tasks"]}
+        assert tasks[old_id]["superseded_by"] == repaired_id
+        assert tasks[repaired_id]["replaces_source_of"] == old_id
+        assert tasks[repaired_id]["status"] == "passed"
+        assert tasks[repaired_id]["conversion_attempt_count"] == 1
+        assert link(repaired_id) == state
+        assert (old_package / server.REPORT).read_bytes() == old_report
+    assert server.Preview(app.state_dir, app.output_root).retries() == {old_id: repaired_id}
 
 
 @pytest.mark.skipif(ebook_converter.pandoc_path() is None, reason="requires Pandoc")

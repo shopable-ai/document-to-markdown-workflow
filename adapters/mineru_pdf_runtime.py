@@ -1,11 +1,14 @@
 """Resolve the pinned local MinerU for managed ebook conversions."""
 
-from pathlib import Path
 import json
 import os
 import re
+import runpy
 import shutil
 import subprocess
+import sys
+from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
 
 
 VERSION = "4.3.0"
@@ -13,6 +16,53 @@ KIT_ENV = "WORKFLOW_MINERU_KIT"
 MAX_BOOK_JOBS = 4
 WINDOW_SIZE_ENV = "MINERU_PROCESSING_WINDOW_SIZE"
 DEFAULT_PROCESSING_WINDOW_SIZE = 16
+PDF_METADATA_INPUT_LIMIT = 512 * 1024 * 1024
+
+
+def local_parse_command(kit: str, source: Path) -> list[str]:
+    executable = Path(kit).absolute()
+    python = executable.with_name("python")
+    if source.stat().st_size > PDF_METADATA_INPUT_LIMIT and shutil.which(python):
+        return [str(python), str(Path(__file__).resolve()), str(executable)]
+    return [str(executable)]
+
+
+def _run_large_pdf_cli() -> None:
+    sys.argv.pop(0)
+    try:
+        installed = version("mineru")
+    except PackageNotFoundError:
+        installed = None
+    if installed != VERSION:
+        os.execv(sys.argv[0], sys.argv)
+
+    # In the pinned CLI, _prepare_input reads properties before selecting PDF pages.
+    # Keep this fallback inside the converter process and preserve the original bytes.
+    from docvortex.document.pdf import PDFDocument
+    from docvortex.document.pdf.metadata import read_pdf_properties
+    from loguru import logger
+    from mineru.errors import InvalidRequestError
+    from mineru.parser import mineru_parser
+
+    read_source_properties = mineru_parser.read_source_properties
+
+    def read_large_pdf_properties(data, suffix, source_context=None):
+        try:
+            return read_source_properties(data, suffix, source_context)
+        except InvalidRequestError as error:
+            if (suffix != "pdf" or error.code != "resource_limit"
+                    or error.message != "Metadata input exceeds 512 MiB"
+                    or len(data) <= PDF_METADATA_INPUT_LIMIT):
+                raise
+        logger.info("Reading large PDF metadata directly with PDFium")
+        with PDFDocument(data) as document:
+            properties, messages = read_pdf_properties(document)
+        for message in messages:
+            logger.warning("metadata_diagnostic: {}", message)
+        return properties
+
+    mineru_parser.read_source_properties = read_large_pdf_properties
+    runpy.run_path(sys.argv[0], run_name="__main__")
 
 
 def conversion_stage_prefix(attempt: str | None) -> str:
@@ -51,3 +101,7 @@ def resolve_mineru_kit(explicit: str | None = None) -> str:
         if shutil.which(program) is None:
             raise ValueError(f"{program} is required for managed MinerU conversion")
     return str(kit)
+
+
+if __name__ == "__main__":
+    _run_large_pdf_cli()

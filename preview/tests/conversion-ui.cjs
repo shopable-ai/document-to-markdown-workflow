@@ -8,13 +8,14 @@ const os = require('node:os');
 const path = require('node:path');
 const {pathToFileURL} = require('node:url');
 
-const previewRoot = path.resolve(__dirname, '..');
+const previewRoot = process.env.PREVIEW_STATIC_ROOT || path.resolve(__dirname, '..');
 const api = '/api/preview';
 const app = '/preview/index.html';
 const desktop = {width: 1440, height: 960};
 const compactDesktop = {width: 1280, height: 800};
 const mobile = {width: 320, height: 760};
 const screenshotDir = process.env.PREVIEW_SCREENSHOT_DIR;
+const testFilter = process.env.PREVIEW_UI_FILTER && new RegExp(process.env.PREVIEW_UI_FILTER);
 const outputRoot = '/controlled-fixture/output';
 const sourceRoot = '/controlled-fixture/state/sources';
 const markdown = [
@@ -96,6 +97,7 @@ function makeFixture(files = []) {
   const violations = [];
   const deleteOutcomes = [];
   let recoveryOrder = 0;
+  let deferPageRepairStop = false;
   let unavailable = false;
   let vision = null;
 
@@ -151,9 +153,10 @@ function makeFixture(files = []) {
           const id = 'batch-' + (state.batches.length + 1);
           const waiting = state.batches.some(item => ['running', 'queued'].includes(item.status));
           const phase = waiting ? 'waiting-for-dispatch' : 'running';
-          const tasks = selected.map(file => task(file, 'queued', {stage: waiting ? phase : null}));
+          const tasks = selected.map(file => task(file, 'queued', {stage: waiting ? phase : null, conversion_attempt_count: 1}));
           const started = batch(id, waiting ? 'queued' : 'running', tasks,
             {phase, can_cancel: true, ...(waiting ? {run_id: null} : {})});
+          if (call.body.auto_recover === true) started.auto_recover = true;
           if (policy) {
             const {book_jobs: requested} = call.body;
             assert.ok(requested === null || (Number.isInteger(requested) && requested >= 1 && requested <= policy.max));
@@ -284,9 +287,13 @@ function makeFixture(files = []) {
         assert.ok(Array.isArray(ids) && ids.length > 0);
         const selected = state.batches.flatMap(item => item.tasks).filter(book => ids.includes(book.id));
         assert.equal(selected.length, ids.length, 'recovery requires distinct registered task IDs');
-        assert.ok(selected.every(book => !book.superseded_by && ['repair', 'retry'].includes(book.recovery_action)));
+        assert.ok(selected.every(book => !book.superseded_by && !book.recovery_hold && ['repair', 'retry'].includes(book.recovery_action)));
         assert.ok(selected.every(book => !book.recovery || ['done', 'cancelled'].includes(book.recovery.phase)));
-        assert.equal(retry_after_repair, selected.some(book => book.recovery_action === 'repair'));
+        assert.equal(retry_after_repair, false, 'legacy servers must receive an explicit false');
+        assert.ok(selected.every(book => !/\.pdf$/i.test(book.name) ||
+          (state.capabilities.pdf_page_recovery_only && book.recovery_action === 'repair' &&
+            book.page_repair?.pages.length && book.page_repair.status !== 'paused' && !book.page_recovery_block_reason)),
+        'PDF queue entries require server support, a repair action and target pages');
         recoveryOrder++;
         for (const book of selected) {
           book.recovery = {request_id, phase: 'waiting', action: book.recovery_action, order: recoveryOrder};
@@ -321,6 +328,7 @@ function makeFixture(files = []) {
         assert.ok(repair, 'must submit the task ID with a repair plan');
         if (endpoint === '/cancel-page-repair') {
           assert.ok(['running', 'validating'].includes(repair.status));
+          if (deferPageRepairStop) return json(response, state);
           Object.assign(repair, {status: 'interrupted', can_start: true, reason: '已安全停止，可以续接。'});
           delete state.page_repair_active;
         } else {
@@ -340,11 +348,16 @@ function makeFixture(files = []) {
         assert.ok(current?.package_path && ['passed', 'needs-review', 'failed'].includes(current.status));
         return json(response, state);
       }
-      const artifact = endpoint.match(/^\/task\/([^/]+)\/(markdown|report|page-repair-report|zip)$/);
+      const artifact = endpoint.match(/^\/task\/([^/]+)\/(markdown|report|page-repair-report|zip)(?:\/([^/]+))?$/);
       if (method === 'GET' && artifact) {
-        const [, id, kind] = artifact;
+        const [, id, kind, repairId] = artifact;
         const current = state.batches.flatMap(item => item.tasks).find(item => item.id === id);
         assert.ok(current, 'unknown artifact task ' + id);
+        if (repairId) {
+          assert.ok(kind === 'page-repair-report' && current.page_repair?.history?.some(repair => repair.id === repairId),
+            'unknown historical page-repair report ' + endpoint);
+          return json(response, {...reviewReport, page_repair: {id: repairId, task_id: id}});
+        }
         if (kind === 'report' && current.report) {
           return json(response, current.status === 'passed' && !current.page_repair ? acceptedReport : reviewReport);
         }
@@ -368,7 +381,8 @@ function makeFixture(files = []) {
     }
   }
 
-  return {state, calls, violations, handle, deleteOutcomes, setUnavailable(value) { unavailable = value; }};
+  return {state, calls, violations, handle, deleteOutcomes, setUnavailable(value) { unavailable = value; },
+    deferPageRepairStop() { deferPageRepairStop = true; }};
 }
 
 const types = {'.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css',
@@ -429,7 +443,7 @@ async function assertLayout(page, width) {
     return {
       width: innerWidth, documentWidth: document.documentElement.scrollWidth,
       upload: box('#uploadZone'), queue: box('#taskRows'),
-      preview: box('#markdownPreview'), details: box('#detailContent'),
+      preview: box('#previewCard'), details: box('#detailContent'),
     };
   });
   assert.equal(areas.width, width);
@@ -511,25 +525,24 @@ async function assertCompactRow(taskRow) {
 
 async function assertInlineProgress(taskRow, filename) {
   const count = taskRow.locator('.page-count');
-  const [rowBox, fileBox, progressBox, countBox, badge, track] = await Promise.all([
+  const [rowBox, fileBox, progressBox, countBox, badge, track, fileCell] = await Promise.all([
     taskRow.boundingBox(),
     taskRow.getByText(filename, {exact: true}).boundingBox(), taskRow.locator('.progress-cell').boundingBox(), count.boundingBox(),
-    taskRow.locator('.progress-cell .status-pill').boundingBox(), taskRow.locator('.page-track').boundingBox(),
+    taskRow.locator('.progress-cell .status-pill').boundingBox(), taskRow.locator('.page-track').boundingBox(), taskRow.locator('.file-cell').boundingBox(),
   ]);
-  assert.ok(rowBox && fileBox && progressBox && countBox && badge && track, 'all progress components should be visible');
+  assert.ok(rowBox && fileBox && progressBox && countBox && badge && track && fileCell, 'all progress components should be visible');
   const centerY = box => box.y + box.height / 2;
   assert.ok(Math.abs(centerY(badge) - centerY(countBox)) <= 1, 'status and page count should share a line');
   assert.ok(badge.x + badge.width <= countBox.x, 'status should leave space for page count');
   assert.ok(track.y >= Math.max(badge.y + badge.height, countBox.y + countBox.height), 'track should sit below both labels');
   assert.equal(track.width, progressBox.width);
-  const width = await taskRow.evaluate(() => innerWidth);
-  if (width > 760) {
+  const stacked = await taskRow.evaluate(el => getComputedStyle(el).gridTemplateAreas !== 'none');
+  if (!stacked) {
     assert.ok(fileBox.x + fileBox.width <= progressBox.x, 'filename should leave space for the progress cell');
-    assert.ok(Math.abs(centerY(fileBox) - centerY(progressBox)) <= 1, 'desktop progress should center on the filename');
+    assert.ok(Math.abs(centerY(fileCell) - centerY(progressBox)) <= 1, 'progress should center on the file cell');
   } else {
-    const fileCell = await taskRow.locator('.file-cell').boundingBox();
-    assert.ok(fileCell && fileCell.y + fileCell.height <= progressBox.y && Math.abs(fileCell.x - progressBox.x) <= 1,
-      'mobile file cell should sit directly above progress');
+    assert.ok(fileCell.y + fileCell.height <= progressBox.y && Math.abs(fileCell.x - progressBox.x) <= 1,
+      'stacked file cell should sit directly above progress');
   }
   assert.ok(progressBox.x <= countBox.x && countBox.x + countBox.width <= progressBox.x + progressBox.width,
     'the page count should fit inside the progress cell');
@@ -817,6 +830,256 @@ async function checkLongContent(page, fixture, origin, width) {
   await expect.poll(() => scroll(pane)).toBe(0);
 }
 
+async function checkExpandedReader(page, fixture, origin, width) {
+  const long = task(fileRecord('reader-book', upload('合订本.pdf')), 'passed', {markdown: true, report: true});
+  const short = task(fileRecord('reader-short', upload('另一册.pdf')), 'passed', {markdown: true, report: true});
+  const blocked = task(fileRecord('reader-unaccepted', upload('待复核.pdf')), 'needs-review', {report: true});
+  fixture.state.batches.push(batch('reader-books', 'needs-review', [long, short, blocked]));
+  const paragraphs = Array.from({length: 36}, (_, i) => '阅读段落 ' + (i + 1)).join('\n\n');
+  await page.route('**/task/reader-book/markdown', route => route.fulfill({
+    body: '# 第一章\n\n' + paragraphs + '\n\n## 第三十一章\n\n' + paragraphs, contentType: 'text/plain',
+  }));
+  await page.route('**/task/reader-short/markdown', route => route.fulfill({body: '没有标题的正文', contentType: 'text/plain'}));
+  await openApp(page, origin);
+  await selectFile(page, blocked);
+  const open = page.locator('#openReader');
+  const dialog = page.locator('#readerDialog');
+  const body = page.locator('#previewBody');
+  const jump = page.getByLabel('跳到章节');
+  await expect(open).toBeHidden();
+  await expect(zipButton(page)).toBeDisabled();
+
+  await selectFile(page, long);
+  await expect(open).toBeEnabled();
+  await expect(zipButton(page)).toBeEnabled();
+  await expect(page.locator('#readerQuickActions')).toContainText(long.name);
+  await expect(zipButton(page)).toBeInViewport();
+  await open.click();
+  await expect(dialog).toHaveAccessibleName(long.name);
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByRole('button', {name: '关闭阅读'})).toBeFocused();
+  await expect(jump.locator('option')).toHaveText(['从头阅读', '1. 第一章', '2. 第三十一章']);
+  await jump.selectOption('1');
+  await expect(dialog.getByRole('heading', {name: '第三十一章'})).toBeInViewport();
+  await expect.poll(() => body.evaluate(element => element.scrollTop)).toBeGreaterThan(300);
+  const box = await dialog.boundingBox();
+  assert.ok(box.x >= 0 && box.x + box.width <= width, 'reading dialog stays within the viewport');
+  assert.ok(box.height >= 600, 'expanded reader uses most of the screen');
+  if (screenshotDir) await page.screenshot({path: path.join(screenshotDir, 'expanded-reader-' + width + '.png')});
+
+  const [download] = await Promise.all([page.waitForEvent('download'), zipButton(page).click()]);
+  assert.equal(download.url(), origin + api + '/task/' + long.id + '/zip');
+  assert.equal(await download.failure(), null);
+  await expect(dialog.getByRole('status')).toContainText('查看当前浏览器的下载记录');
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await expect(open).toBeFocused();
+  await expect(body).toBeVisible();
+  assert.equal(await body.evaluate(element => element.parentElement.id), 'previewCard');
+
+  await selectFile(page, short);
+  await expect(open).toBeEnabled();
+  await open.click();
+  await expect(dialog).toHaveAccessibleName(short.name);
+  await expect(dialog.locator('#markdownPreview').getByText('没有标题的正文')).toBeVisible();
+  await expect(jump).toBeHidden();
+  await dialog.getByRole('button', {name: '关闭阅读'}).click();
+  await expect(open).toBeFocused();
+}
+
+async function checkCompactAnomalyRows(page, fixture, origin) {
+  const reason = '独立验收未通过，源文件缺少图片。' + 'missing-image-'.repeat(20);
+  const holdReason = '已确认源文件缺少需要的图片。'.repeat(10);
+  const nextStep = '核对源文件的图片，替换损坏文件后再提交。'.repeat(5);
+  const held = task(fileRecord('compact-hold', upload('A-very-long-book-title-'.repeat(10) + '完整版.epub')), 'needs-review', {
+    reason, report: true, finished_at: '2026-12-17T07:30:00Z', conversion_attempt_count: 4,
+    recovery_hold: {reason: holdReason, next_step: nextStep},
+  });
+  const ordinary = task(fileRecord('compact-error', upload('Another-long-title-'.repeat(10) + '验收失败.pdf')), 'failed', {reason});
+  fixture.state.batches.push(batch('compact-anomalies', 'needs-review', [held, ordinary]));
+  await openApp(page, origin);
+  await filter(page, 'review').click();
+  const heldRow = row(page, held.id);
+  const ordinaryRow = row(page, ordinary.id);
+  await expect(heldRow.locator('.row-file-note')).toHaveText('已暂停重试 · ' + holdReason);
+  await expect(ordinaryRow.locator('.row-file-note')).toHaveText(reason);
+
+  for (const [width, stacked] of [[1440, false], [1280, false], [1150, true], [768, true], [320, true]]) {
+    await page.setViewportSize({width, height: width === mobile.width ? mobile.height : desktop.height});
+    for (const [book, taskRow] of [[held, heldRow], [ordinary, ordinaryRow]]) {
+      const geometry = await taskRow.evaluate(el => ({
+        stacked: getComputedStyle(el).gridTemplateAreas !== 'none', height: el.getBoundingClientRect().height,
+        texts: [...el.querySelectorAll('.file-name, .row-file-note, .progress-cell .status-pill')].map(node => {
+          const range = document.createRange();
+          range.selectNodeContents(node);
+          const lines = new Set([...range.getClientRects()].filter(rect => rect.width > 0).map(rect => rect.top));
+          return {lines: lines.size, overflow: getComputedStyle(node).textOverflow, width: node.clientWidth, scrollWidth: node.scrollWidth};
+        }),
+      }));
+      assert.equal(geometry.stacked, stacked, 'layout at ' + width + ' px');
+      assert.ok(geometry.height <= (stacked ? 85 : 56), 'compact row height at ' + width + ' px');
+      assert.equal(geometry.texts.length, 3, 'title, summary and status');
+      for (const [index, text] of geometry.texts.entries()) {
+        assert.ok(text.width > 0 && text.lines === 1 && text.overflow === 'ellipsis', 'one clamped line at ' + width + ' px');
+        if (index < 2) assert.ok(text.scrollWidth > text.width, 'long title and summary exercise actual overflow');
+      }
+      await assertInlineProgress(taskRow, book.name);
+      await assertRowActionsFit(taskRow, book === held ? 1 : 2);
+    }
+    await assertLayout(page, width);
+  }
+
+  await heldRow.press('Enter');
+  await expect(page.locator('#detailHeading')).toBeFocused();
+  const detailTitle = page.locator('#detailFile strong');
+  await expect(detailTitle).toHaveText(held.name);
+  assert.ok(await detailTitle.evaluate(el => el.scrollWidth <= el.clientWidth), 'the full title wraps inside File Details');
+  await expect(detailField(page, '转换尝试次数')).toHaveText('4 次');
+  await expect(detailField(page, '暂停原因')).toHaveText(holdReason);
+  await expect(detailField(page, '下一步')).toHaveText(nextStep);
+  await expect(detailField(page, '状态说明')).toHaveText(reason);
+  await expect(page.locator('#outputList a[href="' + reportHref(held) + '"]')).toBeVisible();
+
+  await ordinaryRow.locator('.row-file-note').click();
+  await expect(page.locator('#detailHeading')).toBeFocused();
+  await expect(detailTitle).toHaveText(ordinary.name);
+  await expect(detailField(page, '状态说明')).toHaveText(reason);
+  assert.deepEqual(fixture.calls.filter(call => call.method !== 'GET'), []);
+}
+
+async function checkAuthoritativeAttempts(page, fixture, origin, width) {
+  const cases = [
+    ['failed', '失败', '最新尝试的原件读取失败。'],
+    ['needs-review', '待复核', '最新验收发现页覆盖缺口。'],
+    ['paused', '已暂停', '最新尝试因磁盘空间暂停。'],
+    ['cancelled', '已取消', '最新尝试已取消。'],
+  ];
+  const books = cases.map(([status], i) => fileRecord('book-' + i, upload('馆藏第 ' + (i + 1) + ' 册.pdf', status)));
+  const past = books.map((book, i) => task({...book, id: 'old-' + book.id}, cases[i][0], {
+    superseded_by: book.id, report: i < 2,
+  }));
+  const accepted = books.map((book, i) => task(book, 'passed', {
+    retry_of: past[i].id, conversion_attempt_count: 2, processed_pages: book.pages, markdown: true, report: true,
+  }));
+  // This independent source shares a filename with the first book. Its acceptance survives the other book's retry.
+  const unrelated = task(fileRecord('same-filename', upload(books[0].name, 'different source bytes')), 'passed', {
+    markdown: true, report: true,
+  });
+  const acceptedBatch = batch('accepted-attempts', 'completed', [...accepted, unrelated]);
+  fixture.state.export_directory = '/controlled-fixture/export';
+  fixture.state.batches.push(acceptedBatch, batch('old-attempts', 'failed', past));
+
+  const current = books.map((book, i) => task({...book, id: 'new-' + book.id}, cases[i][0], {
+    retry_of: book.id, conversion_attempt_count: 3, reason: cases[i][2],
+    markdown: i === 1, report: i < 2,
+  }));
+  const currentBatches = current.map(book => batch('batch-' + book.id, book.status, [book], {retry_of: book.retry_of}));
+  const connection = page.locator('#connectionStatus');
+  const preview = page.locator('#markdownPreview');
+  const exportButton = page.locator('#exportButton');
+  const openReader = page.locator('#openReader');
+  const outputs = page.locator('#outputList');
+  const expectRows = async books => {
+    await expect.poll(() => rows(page).evaluateAll(elements => elements.map(el => el.dataset.rowId).sort()))
+      .toEqual(books.map(book => book.id).sort());
+  };
+  const expectCounts = async (passed, anomalies) => {
+    await expect(filter(page, 'all')).toHaveText('全部 ' + (passed + anomalies));
+    await expect(filter(page, 'completed')).toHaveText('通过 ' + passed);
+    await expect(filter(page, 'review')).toHaveText('异常 ' + anomalies);
+  };
+  const expectIdentity = async (book, owner) => {
+    await expect(page.locator('#detailFile strong')).toHaveText(book.name);
+    await expect(detailField(page, '来源指纹')).toHaveText(book.sha256);
+    await expect(detailField(page, '任务 ID')).toHaveText(book.id);
+    await expect(detailField(page, '批次 ID')).toHaveText(owner.id);
+    await expect(detailField(page, 'Run ID')).toHaveText(owner.run_id);
+  };
+  const expectReaderBlocked = async () => {
+    await expect(openReader).toBeHidden();
+    await expect(zipButton(page)).toBeDisabled();
+    await expect(exportButton).toBeDisabled();
+    await expect(preview).not.toContainText('Fixture Markdown');
+    await expect(outputs.locator('a[href$="/markdown"]')).toHaveCount(0);
+  };
+
+  await openApp(page, origin);
+  await expectCounts(5, 0);
+  await filter(page, 'review').click();
+  await expectRows([]);
+  await expect(page.locator('#taskRows')).toContainText('当前没有待处理的异常');
+  await filter(page, 'all').click();
+  await expectRows([...accepted, unrelated]);
+  await selectFile(page, accepted[0]);
+  await expectIdentity(accepted[0], acceptedBatch);
+  await expect(page.locator('#queueStatus')).toContainText('所选批次');
+  await expect(previousReport(page)).toHaveAttribute('href', reportHref(past[0]));
+  await expect(openReader).toBeEnabled();
+  await expect(zipButton(page)).toBeEnabled();
+  await expect(exportButton).toBeEnabled();
+  await expect(preview).toContainText('Fixture Markdown');
+
+  fixture.setUnavailable(true);
+  await expect(connection).toContainText('本机服务未连接', {timeout: 10_000});
+  await expect(page.locator('#connectionNotice')).toContainText('当前显示上一次成功读取的状态');
+  await expectCounts(5, 0);
+  await expectRows([...accepted, unrelated]);
+  await expectReaderBlocked();
+  const reconnectStart = fixture.calls.length;
+  accepted.forEach((book, i) => { book.superseded_by = current[i].id; });
+  // Intentionally send newest batches first to ensure links govern authority independently of array order.
+  fixture.state.batches.unshift(...currentBatches);
+  fixture.setUnavailable(false);
+  await expect(connection).toContainText('本机服务已连接', {timeout: 10_000});
+  await expect(page.locator('#connectionNotice')).toBeHidden();
+  await expectCounts(1, 4);
+  await expectRows([...current, unrelated]);
+  await assertCurrentAttempt(page, current[0], accepted[0], past[0]);
+  await expectIdentity(current[0], currentBatches[0]);
+  await expectReaderBlocked();
+
+  await page.reload();
+  await expectCounts(1, 4);
+  await filter(page, 'review').click();
+  await expectRows(current);
+  for (const [i, book] of current.entries()) {
+    await expect(row(page, book.id)).toHaveAttribute('aria-description', cases[i][1]);
+    await selectFile(page, book);
+    await expectIdentity(book, currentBatches[i]);
+    await expect(detailField(page, '状态说明')).toHaveText(cases[i][2]);
+    await expect(previousReport(page)).toHaveAttribute('href', reportHref(accepted[i]));
+    if (book.report) await expect(outputs.locator('a[href="' + reportHref(book) + '"]')).toBeVisible();
+    await expectReaderBlocked();
+  }
+  assert.deepEqual(fixture.calls.slice(reconnectStart).filter(call => /\/(markdown|zip)$/.test(call.endpoint)), []);
+
+  await filter(page, 'completed').click();
+  await expectRows([unrelated]);
+  await selectFile(page, unrelated);
+  await expectIdentity(unrelated, acceptedBatch);
+  await expect(page.locator('#queueStatus')).toContainText('原批次记录');
+  await expect(page.locator('#queueStatus')).toContainText('4 本已有后续尝试');
+  await expect(openReader).toBeEnabled();
+  await expect(zipButton(page)).toBeEnabled();
+  await expect(exportButton).toBeEnabled();
+  past[0].status = 'cleanup-pending';
+  past[0].report = false;
+  past[0].can_delete = true;
+  await page.reload();
+  await expectCounts(1, 4);
+  await filter(page, 'review').click();
+  await expectRows(current);
+  await selectFile(page, current[0]);
+  const cleanHistory = outputs.getByRole('button', {name: '重试清理此历史尝试'});
+  await expect(cleanHistory).toHaveAttribute('data-cleanup-history', past[0].id);
+  await cleanHistory.click();
+  await expect(page.getByRole('dialog', {name: '清理历史尝试'})).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(cleanHistory).toBeFocused();
+  await assertLayout(page, width);
+  assert.deepEqual(fixture.calls.filter(call => call.method !== 'GET'), []);
+}
+
 async function checkVisionSettings(page, fixture, origin) {
   await openApp(page, origin);
   const dialog = page.getByRole('dialog', {name: '转换设置'});
@@ -921,7 +1184,7 @@ async function checkQueue(page, fixture, origin, files) {
   await expect(zipButton(page)).toBeDisabled();
   await expect(page.locator('#startButton')).toHaveAccessibleName(/开始/);
   await expect(page.locator('#removePendingButton')).toHaveAccessibleName(/移除/);
-  await expect(zipButton(page)).toHaveAccessibleName(/(?:下载|导出).*ZIP/i);
+  await expect(zipButton(page)).toBeHidden();
 
   const input = page.locator('#fileInput');
   await input.setInputFiles([first, second, third]);
@@ -1010,7 +1273,7 @@ async function checkQueue(page, fixture, origin, files) {
   await expect(firstRow).toHaveAttribute('aria-description', '排队中');
   await expect(firstRow.locator('.page-count')).toHaveText('— / 4 页');
   await expect(pageProgress(firstRow)).toHaveCount(0);
-  await expect(detailField(page, '任务 ID')).toHaveText(active.run_id);
+  await expect(detailField(page, 'Run ID')).toHaveText(active.run_id);
   await expect(detailField(page, '本轮派发')).toHaveCount(0);
   await expect(detailField(page, '页数检查点')).toHaveCount(0);
   await expect(detailField(page, '取消时间')).toHaveCount(0);
@@ -1039,7 +1302,7 @@ async function checkQueue(page, fixture, origin, files) {
   await expect(page.locator('#toastRegion')).toContainText('无法连接本机转换服务，请稍后重试。');
   await expect(firstRow).toHaveAttribute('aria-description', '排队中');
   await expect(firstRow.locator('.page-count')).toHaveText('— / 4 页');
-  await expect(detailField(page, '任务 ID')).toHaveText(active.run_id);
+  await expect(detailField(page, 'Run ID')).toHaveText(active.run_id);
   assert.deepEqual(fixture.calls.filter(call => call.method === 'POST' && call.endpoint === '/resume')
     .map(call => call.body), [{id: active.id}, {id: active.id}]);
 
@@ -1211,8 +1474,8 @@ async function checkRowResume(page, fixture, origin, width) {
   await openApp(page, origin);
 
   const target = row(page, review.id);
-  const resume = target.getByRole('button', {name: '续跑 待复核.pdf'});
-  const detailResume = page.getByRole('button', {name: '续跑这本书'});
+  const resume = target.getByRole('button', {name: '续跑原任务 待复核.pdf'});
+  const detailResume = page.locator('#detailRecoveryButton');
   await expect(resume).toBeVisible();
   await expect(resume).toHaveText('');
   await expect(resume.locator('svg path[fill="currentColor"]')).toBeVisible();
@@ -1249,7 +1512,7 @@ async function checkRowResume(page, fixture, origin, width) {
   await expect(resume).toHaveCount(0);
   await expect(detailResume).toBeHidden();
   await expect(page.locator('#detailContent')).toContainText(review.name);
-  await expect(detailField(page, '任务 ID')).toHaveText(reviewBatch.run_id);
+  await expect(detailField(page, 'Run ID')).toHaveText(reviewBatch.run_id);
   await expect(page.locator('#toastRegion')).toContainText('已提交原批次续跑');
 }
 
@@ -1264,7 +1527,7 @@ async function checkRowRetry(page, fixture, origin, width) {
   await openApp(page, origin);
   await filter(page, 'review').click();
   const original = row(page, review.id);
-  const retry = original.getByRole('button', {name: '整本重转 待复核.pdf'});
+  const retry = original.locator('[data-retry-row]');
   await selectFile(page, review);
   const detailRetry = page.getByRole('button', {name: '整本重转这本 PDF'});
   await expect(detailRetry).toBeEnabled();
@@ -1272,16 +1535,15 @@ async function checkRowRetry(page, fixture, origin, width) {
   await expect(original.locator('.page-count')).toHaveText('466 / 466 页');
   await expect(detailField(page, '解析范围')).toHaveText('整本已解析，验收仍待复核');
   await expect(page.getByRole('button', {name: '续跑所属批次'})).toBeHidden();
-  await expect(retry).toHaveText('');
-  await expect(retry.locator('svg')).toBeVisible();
-  await expect(retry).toBeEnabled();
+  await expect(retry).toHaveCount(0);
+  await expect(original.getByRole('button', {name: '查看异常页无法处理的原因'})).toBeVisible();
   await expect(original.locator('[data-resume-row]')).toHaveCount(0);
   await expect(original.locator('[data-recover-row]')).toHaveCount(0);
 
   const dialog = page.getByRole('dialog', {name: '确认重转这本 PDF'});
   const cancel = dialog.getByRole('button', {name: '取消'});
   const confirm = dialog.getByRole('button', {name: '开始整本重转'});
-  const open = () => width === mobile.width ? detailRetry.tap() : retry.press('Enter');
+  const open = () => width === mobile.width ? detailRetry.tap() : detailRetry.press('Enter');
   await open();
   await expect(dialog).toContainText(review.name);
   await expect(dialog).toContainText('从第 1 页重新解析整本 PDF（466 页）');
@@ -1317,7 +1579,7 @@ async function checkRowRetry(page, fixture, origin, width) {
   await expect(retried).toContainText('整本重转 · 本次进度');
   await expect(retried.locator('.page-count')).toHaveText('— / 466 页');
   await expect(row(page, passed.id)).toHaveAttribute('aria-description', '验收通过');
-  await expect(detailField(page, '任务 ID')).toHaveText('fixture-run-retry-batch');
+  await expect(detailField(page, 'Run ID')).toHaveText('fixture-run-retry-batch');
   await expect(previousReport(page)).toHaveAttribute('href', reportHref(review));
   const current = fixture.state.batches.find(item => item.retry_of === review.id).tasks[0];
   Object.assign(current, {status: 'running', stage: 'parsing', processed_pages: 0, processing_window: {first: 1, last: 64}});
@@ -1332,7 +1594,7 @@ async function checkRowRetry(page, fixture, origin, width) {
   await expect(detailField(page, '上次结果')).toContainText('待复核');
   await expect(detailField(page, '上次结果')).toContainText('466 / 466 页');
   await expect(previousReport(page)).toBeVisible();
-  await expect(detailField(page, '任务 ID')).toHaveText('fixture-run-retry-batch');
+  await expect(detailField(page, 'Run ID')).toHaveText('fixture-run-retry-batch');
   assert.equal(fixture.calls.filter(call => call.method === 'POST').length, 1);
 }
 
@@ -1381,11 +1643,11 @@ async function checkMixedBatchRecovery(page, fixture, origin, width) {
   Object.assign(running, {status: 'passed'});
   epub.can_retry = true;
   Object.assign(pdf, {can_retry: true, retry_tier: 'basic', attempt_counts: {converted: 3, failed: 3, revalidated: 0}});
-  await expect(retryPdf).toBeEnabled({timeout: 10_000});
+  await expect(retryPdf).toHaveCount(0);
   await expect(resume).toHaveCount(0);
   await selectFile(page, pdf);
   await expect(detailField(page, '本批记录')).toHaveText('转换 3 次 · 失败 3 次');
-  await retryPdf.click();
+  await page.getByRole('button', {name: '整本重转这本 PDF'}).click();
   await expect(page.locator('#retryBookTier')).toBeVisible();
   await page.keyboard.press('Escape');
   await expect(page.locator('#retryBookDialog')).toBeHidden();
@@ -1402,7 +1664,7 @@ async function checkMixedBatchRecovery(page, fixture, origin, width) {
   assert.deepEqual(retryBatch.tasks.map(item => item.name), [epub.name]);
   await assertCurrentAttempt(page, retryBatch.tasks[0], epub);
   await expect(filter(page, 'hidden')).toBeHidden();
-  await expect(detailField(page, '任务 ID')).toHaveText(retryBatch.run_id);
+  await expect(detailField(page, 'Run ID')).toHaveText(retryBatch.run_id);
   await expect(detailField(page, '上次结果')).toContainText('待复核');
   await expect(detailField(page, '上次结果')).toContainText('2 / 2 章');
   await expect(previousReport(page)).toHaveAttribute('href', reportHref(epub));
@@ -1438,243 +1700,601 @@ async function checkMixedBatchRecovery(page, fixture, origin, width) {
 }
 
 async function checkRecoveryQueue(page, fixture, origin, width, scope) {
-  const repairs = [1, 2].map(number => task(fileRecord('repair-' + number, upload('选集校样' + number + '.pdf')),
-    'needs-review', {
-      recovery_action: 'repair', can_delete: true, report: true, package_path: outputRoot + '/repair-' + number,
-      page_repair: {status: 'ready', can_start: true, pages: [2], reused_pages: 3, checked_pages: [], resolved_pages: []},
-    }));
-  const pdf = task(fileRecord('retry-pdf', upload('选集插图.pdf')), 'needs-review', {
-    recovery_action: 'retry', retry_tier: 'basic', can_delete: true, report: true, package_path: outputRoot + '/pdf',
+  const repairs = Array.from({length: 15}, (_, i) => {
+    const n = String(i + 1).padStart(2, '0');
+    return task(fileRecord('repair-' + n, upload((i < 5 ? '选集甲' : '选集乙') + n + '.pdf')), 'needs-review', {
+      recovery_action: 'repair', retry_after_repair_allowed: true, can_retry: true, can_delete: true, report: true,
+      package_path: outputRoot + '/repair-' + n, processed_pages: 0,
+      page_repair: {status: 'ready', can_start: true, pages: [2, 4], reused_pages: 2, checked_pages: [], resolved_pages: []},
+    });
   });
-  const epub = task(fileRecord('retry-epub', upload('选集原文.epub')), 'needs-review', {
-    recovery_action: 'retry', format: 'epub', unit_label: '章', can_delete: true,
-    report: true, package_path: outputRoot + '/epub',
+  const [first, second] = repairs;
+  Object.assign(second.page_repair, {id: 'interrupted-repair', status: 'interrupted', checked_pages: [2]});
+  const epub = task(fileRecord('retry-epub', upload('选集甲原文.epub')), 'needs-review', {
+    recovery_action: 'retry', format: 'epub', unit_label: '章', can_delete: true, report: true,
+  });
+  const legacy = task(fileRecord('retry-pdf', upload('选集甲旧服务.pdf')), 'needs-review', {
+    recovery_action: 'retry', can_retry: true, can_delete: true, report: true, page_repair: {...first.page_repair},
   });
   const failed = task(fileRecord('no-package', upload('无包失败.pdf')), 'failed', {
-    recovery_action: 'retry', can_delete: true, reason: '未生成转换包',
+    can_delete: true, can_retry: true, reason: '未生成转换包', page_recovery_block_reason: '原转换包缺失，无法安全核查异常页。',
   });
-  const matching = [...repairs, pdf, epub];
-  const targets = [...matching, failed];
+  const empty = task(fileRecord('no-pages', upload('无目标页.pdf')), 'failed', {
+    can_delete: true, recovery_action: 'repair', page_repair: {...first.page_repair, pages: []},
+  });
+  const held = task(fileRecord('held', upload('选集需排查.pdf')), 'failed', {
+    recovery_action: 'repair', can_retry: true, can_delete: true, report: true, package_path: outputRoot + '/held',
+    conversion_attempt_count: 3, reason: '本次解析缺少引用图片',
+    recovery_hold: {reason: '同类异常在重转后再次发生', next_step: '对照验收报告诊断缺失的图片资源。'},
+    page_repair: {...first.page_repair, report: true}, previous_page_repair_id: 'prior-page-check',
+  });
+  const older = task(fileRecord(held.previous_page_repair_id, upload(held.name)), 'needs-review', {
+    superseded_by: held.id, page_repair: {...first.page_repair, status: 'needs-review', report: true},
+  });
+  const targets = [...repairs, epub];
   const running = task(fileRecord('running', upload('另一批次.pdf')), 'running');
   const active = batch('other', 'running', [running], {can_cancel: true});
   fixture.state.capabilities = {recovery_queue: true};
   fixture.state.concurrency_policy = {cpu_cores: 12, memory_gib: 40, recommended: 3, max: 4};
-  fixture.state.pending.push(fileRecord('pending', upload('选集待提交.pdf')));
-  fixture.state.batches.push(batch('prior', 'needs-review', [
-    ...targets,
-    task(fileRecord('passed', upload('选集通过.pdf')), 'passed', {can_delete: true}),
-    task(fileRecord('hidden', upload('选集隐藏.pdf')), 'passed', {history_cleared: true}),
-    task(fileRecord('cleanup', upload('选集清理.pdf')), 'cleanup-pending', {can_delete: true}),
-  ]), active);
+  fixture.state.pending.push(fileRecord('pending', upload('待提交.pdf')));
+  fixture.state.batches.push(batch('prior', 'needs-review', [...targets, legacy, failed, empty, held]),
+    batch('prior-repair', 'needs-review', [older]));
 
   await openApp(page, origin);
   const activate = button => width === mobile.width ? button.tap() : button.click();
   const trigger = page.locator('#recoverBooksButton');
   const dialog = page.locator('#recoverBooksDialog');
   const confirm = dialog.locator('#confirmRecoverBooks');
-  const fallback = dialog.locator('#retryAfterRepair');
   const status = page.locator('#recoveryStatus');
   const posts = () => fixture.calls.filter(call => call.method === 'POST');
   const recoverRow = book => row(page, book.id).locator('[data-recover-row]');
-  const expectNoEligibleSelection = async () => {
-    await expect(trigger).toBeVisible();
-    await expect(trigger).toBeDisabled();
-    await expect(trigger).toContainText('请勾选异常书目');
-  };
   const openPlan = async (books, button = trigger) => {
     await activate(button);
-    await expect(dialog).toBeVisible();
     const items = dialog.locator('#recoverBooksList li');
     await expect(items).toHaveCount(books.length);
     for (const book of books) {
       const item = items.filter({hasText: book.name});
-      await expect(item).toContainText(book.recovery_action === 'repair' ? /异常页|修复|核查/ : /重转|重新转换|重试/);
+      await expect(item).toContainText(book === epub ? '重新转换这本书' : '目标 2 页（PDF 物理页 2、4）。复用已有读者稿 2 页。');
     }
-    if (books.some(book => book.recovery_action === 'repair')) {
-      await expect(fallback).toBeVisible();
-      await expect(fallback).toBeChecked();
-      await expect(fallback).toHaveAccessibleName(/整本重转一次/);
-    } else {
-      await expect(fallback).toBeHidden();
-    }
+    await expect(dialog.getByRole('checkbox')).toHaveCount(0);
+    await expect(dialog.locator('#recoveryRepairHint')).toContainText('不会自动整本重转');
     await expect(confirm).toBeEnabled();
-    assert.equal(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth), true);
+    assert.ok(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth));
   };
-  const submitPlan = async (books, button) => {
+  const submit = async (books, button) => {
     const before = posts().length;
     await openPlan(books, button);
     assert.equal(posts().length, before);
-    const refreshWhileOpen = button && width === desktop.width && scope === 'checked';
-    if (refreshWhileOpen) {
-      const oldButton = await button.elementHandle();
-      running.processed_pages = 2;
-      await expect.poll(() => oldButton.evaluate(control => control.isConnected)).toBe(false);
-      await oldButton.dispose();
-    }
     const [response] = await Promise.all([
       page.waitForResponse(checkResponse('/recover-books', 'POST')),
-      button && width === desktop.width ? confirm.evaluate(control => { control.click(); control.click(); }) : activate(confirm),
+      width === desktop.width ? confirm.evaluate(control => { control.click(); control.click(); }) : activate(confirm),
     ]);
     assert.ok(response.ok());
     await expect(dialog).toBeHidden();
-    await expect(status).toBeVisible();
-    if (refreshWhileOpen) await expect(page.locator('#detailHeading')).toBeFocused();
-    for (const book of books) {
-      await expect(row(page, book.id)).toBeVisible();
-      await expect(recoverRow(book)).toHaveCount(0);
-    }
     const submitted = posts().slice(before);
     assert.deepEqual(submitted.map(call => call.endpoint), ['/recover-books']);
     assert.deepEqual([...submitted[0].body.ids].sort(), books.map(book => book.id).sort());
+    assert.equal(submitted[0].body.retry_after_repair, false);
   };
-
-  await expect(filter(page, 'all')).toHaveAttribute('aria-pressed', 'true');
-  await expect(trigger).toBeVisible();
-  await expect(trigger).toHaveText('一次性修复 · 列表内 5 本');
-  await expect(page.locator('[data-recover-row]')).toHaveCount(targets.length);
-  for (const book of targets) {
-    const button = recoverRow(book);
-    const label = book.recovery_action === 'repair' ? '处理异常页' : book.format === 'epub' ? '重新转换这本书' : '整本重转';
-    await expect(button).toHaveText('');
-    await expect(button.locator('svg[aria-hidden="true"]')).toBeVisible();
-    await expect(button).toHaveAccessibleName(label + ' ' + book.name);
-    await expect(button).toBeEnabled();
-    await assertRowActionsFit(row(page, book.id), book.package_path ? 3 : 2);
-  }
-  const repairButton = recoverRow(repairs[0]);
-  const repairTooltip = row(page, repairs[0].id).locator('.recovery-tooltip .icon-tooltip-label');
-  await expect(repairTooltip).toBeHidden();
-  await activate(row(page, repairs[0].id).locator('.elapsed-cell'));
-  await expect(page.locator('#detailHeading')).toBeFocused();
-  if (width === desktop.width) {
-    await repairButton.hover();
-    await expect(repairTooltip).toBeVisible();
-    await page.mouse.move(0, 0);
-    await expect(repairTooltip).toBeHidden();
-    await repairButton.focus();
-    await expect(repairTooltip).toBeVisible();
-    await expect(repairTooltip).toHaveText('处理异常页');
-    await page.keyboard.press('Enter');
-    await expect(dialog).toBeVisible();
-    await expect(dialog.getByRole('button', {name: '取消'})).toBeFocused();
-    await expect(dialog.locator('#recoverBooksList li')).toHaveCount(1);
-    await expect(dialog.locator('#recoverBooksList li')).toContainText(repairs[0].name);
-    const oldButton = await repairButton.elementHandle();
-    running.processed_pages = 1;
-    await expect.poll(() => oldButton.evaluate(button => button.isConnected)).toBe(false);
-    await page.keyboard.press('Escape');
-    await expect(dialog).toBeHidden();
-    await expect(repairButton).toBeFocused();
-    await oldButton.dispose();
-  } else {
-    await openPlan([repairs[0]], repairButton);
-    await dialog.getByRole('button', {name: '取消'}).tap();
-    await expect(dialog).toBeHidden();
-  }
-  assert.deepEqual(posts(), []);
-  if (scope === 'all') {
-    const search = page.locator('#globalSearch');
-    await row(page, 'passed').getByRole('checkbox').check();
-    await expectNoEligibleSelection();
-    await row(page, 'passed').getByRole('checkbox').uncheck();
-    await row(page, failed.id).getByRole('checkbox').check();
-    await search.fill('选集');
-    await expectNoEligibleSelection();
-    await search.clear();
-    await row(page, failed.id).getByRole('checkbox').uncheck();
-    await search.fill('选集');
-    await expect(trigger).toHaveText('一次性修复 · 列表内 4 本');
-    await openPlan(matching);
-    await page.keyboard.press('Escape');
-    await expect(dialog).toBeHidden();
-    await search.clear();
-  }
-
   await filter(page, 'review').click();
-  await expect(trigger).toBeVisible();
-  await selectFile(page, repairs[0]);
-  await expect(page.locator('#markdownPreview')).toContainText('点修复图标核查异常页');
-  await expect(page.locator('#pageRepairBlockReason')).toBeHidden();
-  const expected = scope === 'checked' ? [repairs[0], epub] : targets;
-  if (scope === 'checked') {
-    for (const book of expected) await row(page, book.id).getByRole('checkbox').check();
-  } else {
-    await page.locator('#selectAll').check();
-    await expect(row(page, 'cleanup').getByRole('checkbox')).toBeChecked();
-  }
-  await expect(trigger).toHaveText('一次性修复 · 已选 ' + expected.length + ' 本');
+  await expect(filter(page, 'review')).toHaveText('异常 20');
+  await expect(rows(page)).toHaveCount(20);
+  await expect(trigger).toHaveText('一次性修复 · 列表内 1 本');
+  await expect(recoverRow(first)).toHaveCount(0);
+  await expect(recoverRow(epub)).toBeEnabled();
+  await expect(page.locator('#autoRecoverOption')).toBeHidden();
+  await activate(row(page, first.id).getByRole('button', {name: '处理异常页', exact: true}));
+  await expect(page.locator('#pageRepairDialog')).toBeVisible();
+  await expect(page.locator('#retryBookDialog')).toBeHidden();
+  await page.keyboard.press('Escape');
   assert.deepEqual(posts(), []);
-  await submitPlan(expected);
-  if (scope === 'checked') {
-    await expect(status).toContainText(/排队\s*2\s*本/);
-    await expect(trigger).toHaveText('一次性修复 · 列表内 3 本');
-    await activate(page.locator('#cancelRecovery'));
-    await expect(status).toContainText(/排队\s*1\s*本/);
-    await expect(trigger).toHaveText('一次性修复 · 列表内 4 本');
-    assert.deepEqual(posts()[1].body, {ids: [repairs[0].id], request_id: posts()[0].body.request_id});
+  fixture.state.capabilities.pdf_page_recovery_only = true;
+  // An eligible book from an active batch can queue before immediate repair is available.
+  first.page_repair.can_start = false;
+  fixture.state.batches.push(active);
+  await expect(trigger).toHaveText('一次性修复 · 列表内 16 本');
+  await expect(page.locator('[data-recover-row]')).toHaveCount(16);
+  await expect(page.locator('#autoRecoverOption')).toBeVisible();
+  for (const book of [legacy, failed, empty]) {
+    const bookRow = row(page, book.id);
+    await expect(bookRow.locator('[data-retry-row], [data-recover-row]')).toHaveCount(0);
+    await activate(bookRow.getByRole('button', {name: '查看异常页无法处理的原因'}));
+    await expect(page.locator('#detailHeading')).toBeFocused();
+    await expect(page.locator('#pageRepairReason')).toContainText(book.page_recovery_block_reason ?? '没有可安全处理的异常页范围');
+    await expect(page.locator('#pageRepairButton')).toBeHidden();
+    await expect(page.locator('#detailPageRepairButton')).toBeHidden();
+    await expect(page.locator('#retryBookDialog')).toBeHidden();
+  }
+  await selectFile(page, held);
+  await expect(row(page, held.id).locator('.row-hold-note')).toHaveText('已暂停重试 · ' + held.recovery_hold.reason);
+  await expect(row(page, held.id).locator('[data-retry-row], [data-resume-row], [data-page-repair-row], [data-recover-row]')).toHaveCount(0);
+  for (const selector of ['#resumeButton', '#pageRepairButton', '#detailPageRepairButton', '#detailRecoveryButton']) {
+    await expect(page.locator(selector)).toBeHidden();
+  }
+  await expect(detailField(page, '下一步')).toHaveText(held.recovery_hold.next_step);
+  await expect(detailField(page, '转换尝试次数')).toHaveText('3 次');
+  await expect(detailField(page, '本次转换')).toHaveText('本次转换已结束 · 失败');
+  const historical = page.locator('#outputList').getByRole('link', {name: '打开历史异常页核查报告'});
+  await expect(historical).toHaveAttribute('href', api + '/task/' + older.id + '/page-repair-report');
+  const rowButton = recoverRow(first);
+  await expect(rowButton).toHaveAccessibleName('处理异常页 ' + first.name);
+  await assertRowActionsFit(row(page, first.id), 3);
+  await activate(row(page, first.id).locator('.elapsed-cell'));
+  await expect(page.locator('#detailHeading')).toBeFocused();
+  await expect(page.locator('#retryBookDialog')).toBeHidden();
+  await expect(dialog).toBeHidden();
+  await openPlan([first], rowButton);
+  await expect(dialog.locator('#recoverBooksScope')).toHaveText('只处理下方这本书。');
+  if (width === desktop.width && scope === 'all') {
+    first.page_repair.reused_pages = 1;
+    await expect(confirm).toBeDisabled();
+    await expect(dialog.locator('#recoveryChanged')).toBeVisible();
+    first.page_repair.reused_pages = 2;
+    await expect(confirm).toBeEnabled();
+  }
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await expect(rowButton).toBeFocused();
+  assert.deepEqual(posts(), []);
 
-    const checkedPdf = row(page, pdf.id).getByRole('checkbox');
-    await checkedPdf.check();
-    await expect(trigger).toHaveText('一次性修复 · 已选 1 本');
-    await submitPlan([repairs[1]], recoverRow(repairs[1]));
-    await expect(status).toContainText(/排队\s*2\s*本/);
-    await expect(checkedPdf).toBeChecked();
-    await expect(trigger).toHaveText('一次性修复 · 已选 1 本');
-    await submitPlan([pdf]);
-    await expect(status).toContainText(/排队\s*3\s*本/);
-    await expect(trigger).toHaveText('一次性修复 · 列表内 2 本');
+  const blockedCheck = row(page, failed.id).getByRole('checkbox');
+  await blockedCheck.check();
+  await expect(trigger).toHaveText('一次性修复 · 已勾选 1 本 · 可处理 0 本');
+  await expect(trigger).toBeDisabled();
+  await expect(page.locator('#recoverySelectionHint')).toBeVisible();
+  const search = page.locator('#globalSearch');
+  await search.fill('选集甲');
+  await expect(trigger).toBeDisabled();
+  await search.clear();
+  if (scope === 'checked') {
+    for (const book of [first, epub]) await row(page, book.id).getByRole('checkbox').check();
+    await expect(trigger).toHaveText('一次性修复 · 已勾选 3 本 · 可处理 2 本');
+    await openPlan([first, epub]);
+    await expect(dialog.locator('#recoverBooksScope')).toContainText('已勾选 3 本，其中当前列表可处理 2 本。');
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeHidden();
+    await submit([first, epub]);
+    await expect(status).toContainText('排队 2 本');
+    await expect(status).not.toContainText(/0 \/ 2/);
+    await Promise.all([page.waitForResponse(checkResponse('/cancel-recovery', 'POST')),
+      activate(page.locator('#cancelRecovery'))]);
+    assert.deepEqual(posts()[1].body, {ids: [first.id], request_id: posts()[0].body.request_id});
+    await expect(status).toContainText('排队 1 本');
+    await expect(blockedCheck).toBeChecked();
+    await expect(recoverRow(second)).toHaveAccessibleName('继续处理异常页 ' + second.name);
+    await submit([second], recoverRow(second));
+    await expect(status).toContainText('排队 2 本');
+    await expect(page.locator('#autoRecover')).toBeVisible();
     await page.locator('#autoRecover').check();
+    await row(page, 'pending').getByRole('checkbox').check();
     await clickMutation(page, fixture, '#startButton', '/start', {ids: ['pending'], auto_recover: true, book_jobs: null});
+    assert.ok(posts().every(call => call.endpoint !== '/retry-book'));
     return;
   }
-
-  await expect(status).toContainText(/排队\s*5\s*本/);
-  await expect(trigger).toBeHidden();
+  await blockedCheck.uncheck();
+  await search.fill('选集甲');
+  await expect(trigger).toHaveText('一次性修复 · 列表内 6 本');
+  await openPlan([...repairs.slice(0, 5), epub]);
+  await activate(dialog.getByRole('button', {name: '取消'}));
+  await expect(dialog).toBeHidden();
+  await search.clear();
+  await expect(search).toHaveValue('');
+  await expect(trigger).toHaveText('一次性修复 · 列表内 16 本');
+  await submit(targets);
+  await expect(status).toContainText('排队 16 本');
   await page.reload();
-  await expect(status).toBeVisible();
-  await expect(status).toContainText(/排队\s*5\s*本/);
-  await expect(trigger).toBeHidden();
+  await expect(status).toContainText('排队 16 本');
   await expect(page.locator('[data-recover-row]')).toHaveCount(0);
-
-  await selectFile(page, failed);
+  await expect(trigger).toBeHidden();
   Object.assign(active, {status: 'completed', phase: 'finished', can_cancel: false});
   running.status = 'passed';
   for (const book of targets) {
     book.recovery.phase = 'done';
     book.can_delete = true;
-    book.status = book === failed ? 'failed' : 'passed';
-    const repair = book.page_repair;
-    if (repair) {
-      Object.assign(repair, {status: 'passed', can_start: false, checked_pages: repair.pages, resolved_pages: repair.pages});
-    }
+    book.status = book === first ? 'needs-review' : 'passed';
   }
-  const successor = task({...failed, id: 'recovery-successor'}, 'running', {retry_of: failed.id, recovery: failed.recovery});
-  failed.superseded_by = successor.id;
-  const successorBatch = batch('recovery-retry', 'running', [successor]);
-  fixture.state.batches.push(successorBatch);
-  await assertCurrentAttempt(page, successor, failed);
-  await expect(detailField(page, '上次结果')).toContainText('失败');
-  await expect(filter(page, 'hidden')).toHaveText('已隐藏 1');
-  await expect(recoverRow(successor)).toHaveCount(0);
-
-  Object.assign(successor, {status: 'failed', recovery_action: 'retry'});
-  Object.assign(successorBatch, {status: 'failed', phase: 'finished'});
-  await expect(status).toContainText(/(?:通过|成功)\s*4\s*\/\s*5/, {timeout: 10_000});
-  await expect(status).toContainText(/(?:失败|异常|未通过)\s*1\s*本/);
-  await expect(status).not.toContainText(/排队\s*[1-9]/);
+  Object.assign(first.page_repair, {status: 'needs-review', can_start: false, report: true, checked_pages: [2, 4]});
+  first.page_recovery_block_reason = '异常页已核查，结果仍需复核。请查看验收报告。';
+  await expect(status).toContainText('通过 15 / 16 本');
+  await expect(status).toContainText('仍异常 1 本');
+  await expect(row(page, first.id).getByRole('button', {name: '查看异常页无法处理的原因'})).toBeVisible();
   assert.equal(posts().length, 1);
-  await expect(trigger).toHaveText('一次性修复 · 列表内 1 本');
-  await expect(recoverRow(successor)).toHaveAccessibleName('整本重转 ' + successor.name);
-  await submitPlan([successor], recoverRow(successor));
-  await expect(status).toContainText(/排队\s*1\s*本/);
-  await expect(trigger).toBeHidden();
-  await assertCurrentAttempt(page, successor, failed);
-  assert.equal(posts().length, 2);
+}
+
+async function checkPageRepairPause(page, fixture, origin, width) {
+  const activate = control => width === mobile.width ? control.tap() : control.press('Enter');
+  const pausedReason = '原页探测阶段重复超时。请检查本机 PDF 探测依赖。';
+  const noCheckpoint = '首个检查点尚未保存。';
+  const unblockedReason = '已核实原页探测依赖恢复，可以重试异常页。';
+  const checkpointChanged = '物理页 31 的检查点已核实，物理页 93 仍需核查。';
+  const repair = {id: 'persisted-repair', status: 'paused', can_start: false, pages: [31, 93], reused_pages: 239,
+    checked_pages: [], resolved_pages: [], report: true, reason: pausedReason,
+    failure: {stage: 'probe', code: 'probe_timeout', page: 93, count: 2, limit: 2},
+    checkpoint: {reused_pages: [], recheck_pages: [31, 93], reason: noCheckpoint}};
+  const book = task({...fileRecord('paused-repair', upload('重复超时.pdf')), pages: 241}, 'needs-review', {
+    page_repair: repair, processed_pages: 241, package_path: outputRoot + '/paused-repair',
+    report: true, can_delete: true, reason: reviewReason,
+  });
+  const sibling = task(fileRecord('ready-repair', upload('同批其他异常.pdf')), 'needs-review', {
+    recovery_action: 'repair', report: true, can_delete: true,
+    page_repair: {status: 'ready', can_start: true, pages: [2, 4], reused_pages: 2},
+  });
+  const originalBatch = batch('paused-repair-batch', 'needs-review', [book, sibling]);
+  fixture.state.capabilities = {recovery_queue: true, pdf_page_recovery_only: true};
+  fixture.state.batches.push(originalBatch);
+  const posts = () => fixture.calls.filter(call => call.method === 'POST');
+  const bookRow = row(page, book.id);
+  const detail = page.locator('#pageRepairDetails');
+  const scope = detail.locator('#pageRepairScope');
+  const progress = detail.locator('#pageRepairProgress');
+  const detailAction = detail.locator('#detailPageRepairButton');
+  const directDialog = page.locator('#pageRepairDialog');
+  const queueDialog = page.locator('#recoverBooksDialog');
+  const assertIdentity = async () => {
+    await expect(detailField(page, 'Run ID')).toHaveText(originalBatch.run_id);
+    await expect(detail.locator('#pageRepairId')).toContainText(repair.id);
+  };
+  const assertPaused = async () => {
+    await expect(bookRow.locator('.row-file-note')).toContainText(pausedReason);
+    await expect(bookRow).toHaveAttribute('aria-description', /待复核.*异常页核查已暂停.*原页探测阶段重复超时/);
+    await expect(bookRow.locator('[data-recover-row], [data-retry-row]')).toHaveCount(0);
+    const reason = bookRow.getByRole('button', {name: '查看异常页无法处理的原因'});
+    await expect(reason).toHaveAttribute('aria-description', pausedReason);
+    await activate(reason);
+    await expect(page.locator('#detailHeading')).toBeFocused();
+    await expect(directDialog).toBeHidden();
+    await expect(queueDialog).toBeHidden();
+    await expect(detailAction).toBeHidden();
+    await expect(page.locator('#pageRepairButton')).toBeHidden();
+    await expect(detail.locator('#pageRepairReason')).toContainText(pausedReason);
+    await expect(detail).toContainText('同类失败 2 / 2 次');
+    await expect(detail).toContainText('失败物理页 93');
+    await expect(detail).toContainText('错误代码 probe_timeout');
+    await expect(scope).toContainText('暂无可复用的已核查页');
+    await expect(scope).toContainText('需核查的 PDF 物理页 31、93');
+    await expect(scope).toContainText(noCheckpoint);
+    await expect(progress).toHaveText('异常页核查已暂停 · 目标 2 页 · 已核查 0 页 · 已解决 0 页');
+    await assertIdentity();
+  };
+
+  await openApp(page, origin);
+  await assertPaused();
+  await activate(page.locator('#recoverBooksButton'));
+  await expect(queueDialog.locator('li')).toHaveCount(1);
+  await expect(queueDialog).toContainText(sibling.name);
+  await expect(queueDialog).not.toContainText(book.name);
+  await page.keyboard.press('Escape');
+  await expect(queueDialog).toBeHidden();
+  await page.reload();
+  await assertPaused();
+  assert.deepEqual(posts(), []);
+
+  Object.assign(repair, {status: 'failed', can_start: true, reason: unblockedReason});
+  book.recovery_action = 'repair';
+  await expect(detailAction).toHaveAccessibleName('重试处理异常页');
+  await activate(detailAction);
+  await expect(directDialog).toContainText(unblockedReason);
+  await expect(directDialog).toContainText(noCheckpoint);
+  await expect(directDialog).toContainText('需核查的 PDF 物理页 31、93');
+  assert.ok(await directDialog.evaluate(el => el.scrollWidth <= el.clientWidth));
+  repair.checked_pages = [31];
+  repair.checkpoint = {reused_pages: [31], recheck_pages: [93], reason: checkpointChanged};
+  await expect(directDialog.locator('#confirmPageRepair')).toBeDisabled();
+  await expect(directDialog.getByRole('status')).toContainText('处理范围或任务状态已更新');
+  await page.keyboard.press('Escape');
+  await expect(detailAction).toBeFocused();
+  await expect(scope).toContainText('复用已核查的 PDF 物理页 31');
+
+  const rowAction = bookRow.getByRole('button', {name: '重试处理异常页 ' + book.name});
+  await activate(rowAction);
+  const item = queueDialog.locator('li');
+  await expect(item).toHaveCount(1);
+  for (const label of [book.name, '复用已核查的 PDF 物理页 31', '需核查的 PDF 物理页 93', checkpointChanged, unblockedReason]) {
+    await expect(item).toContainText(label);
+  }
+  assert.ok(await queueDialog.evaluate(el => el.scrollWidth <= el.clientWidth));
+  const queueConfirm = queueDialog.locator('#confirmRecoverBooks');
+  repair.checkpoint = {...repair.checkpoint, reason: '已重新校验可用断点。'};
+  await expect(queueConfirm).toBeDisabled();
+  await expect(queueDialog.locator('#recoveryChanged')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(rowAction).toBeFocused();
+  assert.deepEqual(posts(), []);
+
+  await activate(rowAction);
+  await expect(item).toContainText(repair.checkpoint.reason);
+  const [submitted] = await Promise.all([page.waitForResponse(checkResponse('/recover-books', 'POST')), activate(queueConfirm)]);
+  assert.ok(submitted.ok());
+  assert.deepEqual(posts().map(call => call.endpoint), ['/recover-books']);
+  assert.deepEqual(posts()[0].body.ids, [book.id]);
+  assert.equal(posts()[0].body.retry_after_repair, false);
+  await assertIdentity();
+
+  book.recovery.phase = 'repairing';
+  fixture.state.page_repair_active = true;
+  Object.assign(repair, {status: 'running', can_start: false, reason: null});
+  await expect(progress).toHaveText('正在对照原 PDF 核查异常页 · 目标 2 页 · 已核查 1 页');
+  book.recovery.phase = 'done';
+  delete fixture.state.page_repair_active;
+  delete repair.checkpoint;
+  delete repair.failure;
+  Object.assign(repair, {status: 'needs-review', checked_pages: [31, 93], reason: '核查结束，缺失内容仍待复核。'});
+  await expect(progress).toHaveText('候选结果仍需复核 · 目标 2 页 · 已核查 2 页 · 已解决 0 页');
+  await expect(scope).toHaveText('目标 2 页（PDF 物理页 31、93）。复用已有读者稿 239 页。');
+  await expect(detail.locator('#pageRepairReportLink')).toHaveAttribute('href', api + '/task/' + book.id + '/page-repair-report');
+  await expect(page.getByRole('link', {name: '打开原独立验收报告'})).toHaveAttribute('href', reportHref(book));
+  await expect(zipButton(page)).toBeDisabled();
+  await assertIdentity();
+  assert.equal(posts().length, 1);
+}
+
+async function checkCompletedUnresolvedPageRepair(page, fixture, origin, width) {
+  const physicalPage = 193;
+  const nextStep = '请对照原 PDF 第 ' + physicalPage + ' 页和两份验收报告，核实缺失内容，并保留源页作为人工复核依据。';
+  const book = task({...fileRecord('completed-unresolved', upload('异常页核查结束仍待复核.pdf')), pages: 203}, 'needs-review', {
+    processed_pages: 203, report: true, can_retry: true, reason: '原 PDF 第 ' + physicalPage + ' 页有内容，但读者稿缺失。',
+    package_path: outputRoot + '/completed-unresolved',
+    recovery: {request_id: 'a'.repeat(32), phase: 'done', action: 'repair', order: 1},
+    page_recovery_block_reason: '核查结束，缺失内容仍待复核。' + nextStep,
+    page_repair: {id: 'b'.repeat(32), status: 'needs-review', can_start: false, pages: [physicalPage],
+      checked_pages: [physicalPage], resolved_pages: [], reused_pages: 202, report: true},
+  });
+  fixture.state.capabilities = {recovery_queue: true, pdf_page_recovery_only: true};
+  fixture.state.batches.push(batch('completed-unresolved-batch', 'needs-review', [book]));
+
+  await openApp(page, origin);
+  await expect(filter(page, 'review')).toHaveText('异常 1');
   await filter(page, 'review').click();
-  await expect(row(page, successor.id)).toHaveCount(0);
-  await filter(page, 'processing').click();
-  await expect(row(page, successor.id).locator('.status-pill')).toHaveText('排队中');
-  await expect(page.locator('#markdownPreview')).toContainText('等待整本重转');
+  const bookRow = row(page, book.id);
+  const diagnostic = bookRow.getByRole('button', {name: '查看异常页无法处理的原因', exact: true});
+  await expect(diagnostic).toHaveAttribute('aria-description', book.page_recovery_block_reason);
+  await (width === mobile.width ? diagnostic.tap() : diagnostic.press('Enter'));
+  await expect(page.locator('#detailHeading')).toBeFocused();
+  await expect(page.locator('#detailFile strong')).toHaveText(book.name);
+  await expect(page.locator('#pageRepairProgress')).toHaveText('候选结果仍需复核 · 目标 1 页 · 已核查 1 页 · 已解决 0 页');
+  const scope = page.locator('#pageRepairScope');
+  await expect(scope).toBeVisible();
+  await expect(scope).toContainText('PDF 物理页 ' + physicalPage + '）');
+  await expect(page.locator('#pageRepairReason')).toBeVisible();
+  await expect(page.locator('#pageRepairReason')).toContainText(nextStep);
+
+  const original = page.getByRole('link', {name: '打开原独立验收报告', exact: true});
+  const candidate = page.getByRole('link', {name: '打开候选结果独立验收报告', exact: true});
+  await expect(original).toBeVisible();
+  await expect(original).toHaveAttribute('href', reportHref(book));
+  await expect(candidate).toBeVisible();
+  await expect(candidate).toHaveAttribute('href', api + '/task/' + book.id + '/page-repair-report');
+  await expect(bookRow.locator('[data-recover-row], [data-retry-row], [data-resume-row]')).toHaveCount(0);
+  await expect(page.locator('#pageRepairDialog:visible, #recoverBooksDialog:visible, #retryBookDialog:visible')).toHaveCount(0);
+  await expect(zipButton(page)).toBeDisabled();
+  await assertLayout(page, width);
+  assert.deepEqual(fixture.calls.filter(call => call.method !== 'GET'), []);
+  for (const id of ['pageRepairButton', 'detailPageRepairButton', 'detailRecoveryButton', 'recoverBooksButton']) {
+    await expect(page.locator('#' + id)).toBeHidden();
+  }
+}
+
+async function checkPassedPageRepairHistory(page, fixture, origin) {
+  const oldRepairId = 'c'.repeat(32);
+  const book = task(fileRecord('passed-repair-history', upload('复核后通过的书.pdf')), 'passed', {
+    processed_pages: 4, markdown: true, report: true,
+    page_repair: {id: 'd'.repeat(32), status: 'passed', can_start: false, pages: [1], checked_pages: [1],
+      resolved_pages: [1], reused_pages: 3, report: true, history: [{id: oldRepairId}]},
+  });
+  fixture.state.batches.push(batch('passed-repair-history-batch', 'completed', [book]));
+
+  await openApp(page, origin);
+  await filter(page, 'completed').click();
+  await selectFile(page, book);
+  await expect(zipButton(page)).toBeEnabled();
+  const currentHref = api + '/task/' + book.id + '/page-repair-report';
+  await expect(page.getByRole('link', {name: '打开修复后独立验收报告', exact: true})).toHaveAttribute('href', currentHref);
+  const historical = page.getByRole('link', {name: '打开历史异常页核查报告', exact: true});
+  const historicalHref = currentHref + '/' + oldRepairId;
+  await expect(historical).toBeVisible();
+  await expect(historical).toHaveAttribute('href', historicalHref);
+  const report = await page.request.get(new URL(await historical.getAttribute('href'), origin).href);
+  assert.ok(report.ok());
+  assert.deepEqual(await report.json(), {...reviewReport, page_repair: {id: oldRepairId, task_id: book.id}});
+}
+
+async function checkAutomaticRecovery(page, fixture, origin) {
+  fixture.state.capabilities = {recovery_queue: true};
+  fixture.state.pending.push(fileRecord('auto-book', upload('自动处理.epub')));
+  await openApp(page, origin);
+  const status = page.locator('#autoRecoveryStatus');
+  await expect(status).toBeHidden();
+  await page.locator('#autoRecover').check();
+  await clickMutation(page, fixture, '#startButton', '/start', {ids: ['auto-book'], auto_recover: true});
+  await expect(status).toContainText('转换结束后检查一次');
+  await expect(detailField(page, '转换尝试次数')).toHaveText('1 次');
+  await expect(detailField(page, '本次转换')).toHaveText('已提交 · 等待转换');
+
+  const [originalBatch] = fixture.state.batches;
+  const [original] = originalBatch.tasks;
+  const requestId = 'a'.repeat(32);
+  const recovery = {request_id: requestId, phase: 'waiting', action: 'retry', order: 1};
+  Object.assign(originalBatch, {status: 'failed', phase: 'finished', can_cancel: false, auto_recover: false,
+    auto_recovery_request_id: requestId});
+  Object.assign(original, {status: 'failed', recovery, reason: '原始尝试失败'});
+  await expect(status).toContainText('新批次自动异常处理已提交');
+  await expect(status).toContainText('排队 1 本');
+  await expect(detailField(page, '本次转换')).toHaveText('本次转换已结束 · 失败');
+  await expect(detailField(page, '异常处理')).toHaveText('已提交 · 等待重新转换');
+
+  const successor = task({...original, id: 'auto-successor'}, 'queued', {retry_of: original.id, conversion_attempt_count: 2});
+  Object.assign(recovery, {phase: 'done', successor: successor.id});
+  original.superseded_by = successor.id;
+  const retryBatch = batch('auto-retry', 'running', [successor]);
+  fixture.state.batches.push(retryBatch);
+  await assertCurrentAttempt(page, successor, original);
+  await expect(status).toContainText('新批次自动异常处理已提交');
+  await expect(status).toContainText('排队 1 本');
+  await expect(page.locator('#cancelRecovery')).toBeHidden();
+  await expect(detailField(page, '转换尝试次数')).toHaveText('2 次');
+  await expect(detailField(page, '本次转换')).toHaveText('已提交 · 等待转换');
+
+  successor.status = 'running';
+  await expect(status).toContainText('新批次自动异常处理处理中');
+  await expect(status).toContainText('处理中 1 本');
+  await expect(detailField(page, '本次转换')).toHaveText('转换中');
+
+  Object.assign(retryBatch, {status: 'failed', phase: 'finished'});
+  Object.assign(successor, {status: 'failed', report: true, reason: '重转后相同错误',
+    recovery_hold: {reason: '相同错误再次发生', next_step: '打开验收报告检查错误。'}});
+  await expect(status).toContainText('新批次自动异常处理已结束');
+  await expect(status).toContainText('已暂停重试 1 本');
+  await expect(detailField(page, '本次转换')).toHaveText('本次转换已结束 · 失败');
+  await expect(page.locator('#recoverBooksButton')).toBeHidden();
+  await page.reload();
+  await expect(status).toContainText('新批次自动异常处理已结束');
+  await filter(page, 'review').click();
+  await expect(row(page, successor.id)).toBeVisible();
+  await expect(detailField(page, '下一步')).toHaveText(successor.recovery_hold.next_step);
+  fixture.state.batches.push(batch('auto-no-work', 'completed', [
+    task(fileRecord('auto-passed', upload('无自动处理项.pdf')), 'passed'),
+  ], {phase: 'finished', auto_recover: false, auto_recovery_request_id: null}));
+  await expect(status).toHaveText('新批次自动异常处理已结束 · 本批没有提交自动处理');
+  assert.deepEqual(fixture.calls.filter(call => call.method === 'POST').map(call => call.endpoint), ['/start']);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+}
+
+function seedTerminalFailures(fixture) {
+  const signature = 'Metadata input exceeds 512 MiB';
+  const limitFile = {...fileRecord('metadata-limit', upload('长篇合订本.pdf')), pages: 1147};
+  const limit = task(limitFile, 'failed', {
+    reason: 'MinerU metadata read failed: ' + signature, can_retry: true, conversion_attempt_count: 1,
+  });
+  const generic = task(fileRecord('no-target-pages', upload('未放行书目.pdf')), 'needs-review', {
+    reason: '整本验收未通过，报告未列出异常页。', report: true, markdown: true, can_delete: true,
+  });
+  const held = task(fileRecord('repeated-error', upload('重复失败书目.pdf')), 'failed', {
+    reason: '重转后同类错误仍存在。', report: true, can_delete: true, can_retry: true, conversion_attempt_count: 3,
+    recovery_hold: {reason: '同类错误在重转后再次发生。', next_step: '核对验收报告和原 PDF。'},
+  });
+  fixture.state.capabilities = {recovery_queue: true, pdf_page_recovery_only: true};
+  fixture.state.export_directory = '/controlled-fixture/export';
+  fixture.state.batches.push(batch('terminal-failures', 'failed', [limit, generic, held]));
+  return {limit, generic, held};
+}
+
+async function checkTerminalRecovery(page, fixture, origin, width) {
+  const {limit, generic, held} = seedTerminalFailures(fixture);
+  await openApp(page, origin);
+  await selectFile(page, limit);
+  const nextStep = page.locator('#pageRepairNextStep');
+  const retry = page.locator('#detailRecoveryButton');
+  const retryDialog = page.locator('#retryBookDialog');
+  const retryConfirm = retryDialog.locator('#confirmRetryBook');
+  const exportButton = page.locator('#exportButton');
+  const outputs = page.locator('#outputList');
+  const posts = () => fixture.calls.filter(call => call.method === 'POST').map(({endpoint, body}) => ({endpoint, body}));
+  await expect(nextStep).toBeVisible();
+  await expect(nextStep).toContainText(/更新/);
+  await expect(nextStep).toContainText('分册');
+  await expect(outputs.getByRole('link')).toHaveCount(0);
+  await expect(exportButton).toBeDisabled();
+  await expect(zipButton(page)).toBeDisabled();
+  await expect(retry).toBeDisabled();
+  await expect(retryDialog).toBeHidden();
+
+  fixture.state.capabilities.large_pdf_metadata_recovery = true;
+  await expect(nextStep).toContainText('整本重转');
+  await expect(nextStep).toContainText('512 MiB');
+  for (const selector of ['#recoverBooksButton', '#pageRepairButton', '#detailPageRepairButton']) {
+    await expect(page.locator(selector)).toBeHidden();
+  }
+  await expect(row(page, limit.id).locator('[data-recover-row]')).toHaveCount(0);
+  if (screenshotDir) {
+    await page.screenshot({path: path.join(screenshotDir, '大体积PDF失败指引-' + width + 'px.png'), fullPage: width === mobile.width});
+  }
+  await retry.click();
+  await expect(retryDialog).toBeVisible();
+  await expect(retryDialog).toContainText(limit.name);
+  await expect(retryDialog).toContainText('从第 1 页重新解析整本 PDF（1147 页）');
+  await expect(retryConfirm).toBeEnabled();
+
+  // A dialog opened using a capable snapshot must lose confirmation when that capability goes away.
+  delete fixture.state.capabilities.large_pdf_metadata_recovery;
+  await expect.poll(async () => await retryDialog.isVisible() && await retryConfirm.isEnabled()).toBe(false);
+  if (await retryDialog.isVisible()) await page.keyboard.press('Escape');
+  await expect(nextStep).toContainText('分册');
+  await expect(retryDialog).toBeHidden();
+  assert.deepEqual(posts(), [], 'capability loss must not submit a retry');
+  await selectFile(page, generic);
+  await expect(nextStep).toBeVisible();
+  await expect(nextStep).toContainText(/未放行|未发布|验收.{0,8}(?:才可导出|前不可导出)|未通过.{0,8}验收/);
+  await expect(outputs.locator('a[href="' + reportHref(generic) + '"]')).toBeVisible();
+  await expect(exportButton).toBeDisabled();
+  await expect(zipButton(page)).toBeDisabled();
+  await selectFile(page, held);
+  await expect(detailField(page, '转换尝试次数')).toHaveText('3 次');
+  await expect(detailField(page, '暂停原因')).toHaveText(held.recovery_hold.reason);
+  await expect(detailField(page, '下一步')).toHaveText(held.recovery_hold.next_step);
+  await expect(outputs.locator('a[href="' + reportHref(held) + '"]')).toBeVisible();
+  await expect(retry).toBeHidden();
+  await expect(exportButton).toBeDisabled();
+
+  fixture.state.capabilities.large_pdf_metadata_recovery = true;
+  await selectFile(page, limit);
+  await expect(retry).toBeEnabled();
+  await retry.click();
+  await expect(retryConfirm).toBeEnabled();
+  await retryDialog.getByRole('button', {name: '取消', exact: true}).click();
+  await expect(retryDialog).toBeHidden();
+  assert.deepEqual(posts(), [], 'cancelling a supported retry must not submit it');
+
+  await retry.click();
+  const result = await clickMutation(page, fixture, '#confirmRetryBook', '/retry-book', {id: limit.id});
+  const freshBatch = result.batches.find(item => item.retry_of === limit.id);
+  assert.ok(freshBatch, 'the response must register a retry of the exact book');
+  assert.equal(freshBatch.tasks.length, 1);
+  assert.equal(freshBatch.tasks[0].sha256, limit.sha256);
+  await assertCurrentAttempt(page, freshBatch.tasks[0], limit);
+  await expect(row(page, freshBatch.tasks[0].id)).toHaveAttribute('aria-description', '排队中');
+  await expect(zipButton(page)).toBeDisabled();
+  assert.deepEqual(posts(), [{endpoint: '/retry-book', body: {id: limit.id}}]);
+}
+
+async function checkOfficialExportGates(page, fixture, origin) {
+  const {limit, generic, held} = seedTerminalFailures(fixture);
+  const latest = task({...fileRecord('metadata-latest', upload(limit.name)), pages: limit.pages}, 'passed', {
+    retry_of: limit.id, conversion_attempt_count: 2, processed_pages: limit.pages, markdown: true, report: true,
+  });
+  limit.superseded_by = latest.id;
+  fixture.state.batches.push(batch('metadata-retry', 'completed', [latest]));
+  const receipt = {id: 'fixture-export', count: 1, path: fixture.state.export_directory + '/导出电子书', groups: []};
+  const handle = fixture.handle;
+  fixture.handle = async (request, response, endpoint) => {
+    if (request.method !== 'POST' || endpoint !== '/export') return handle(request, response, endpoint);
+    fixture.calls.push({method: 'POST', endpoint, body: JSON.parse(await readBody(request))});
+    return json(response, receipt);
+  };
+
+  await openApp(page, origin);
+  const exportButton = page.locator('#exportButton');
+  for (const book of [generic, held]) {
+    await selectFile(page, book);
+    await expect(exportButton).toBeDisabled();
+    await expect(zipButton(page)).toBeDisabled();
+    await row(page, book.id).getByRole('checkbox').check();
+    await expect(exportButton).toBeDisabled();
+  }
+  await selectFile(page, latest);
+  await assertCurrentAttempt(page, latest, limit);
+  await expect(zipButton(page)).toBeEnabled();
+  await row(page, latest.id).getByRole('checkbox').check();
+  for (const book of [generic, held, latest]) await expect(row(page, book.id).getByRole('checkbox')).toBeChecked();
+  await exportButton.click();
+  const exportDialog = page.locator('#exportDialog');
+  await expect(exportDialog).toBeVisible();
+  await expect(exportDialog.locator('#exportSummary')).toContainText('共 1 本');
+  await clickMutation(page, fixture, '#confirmExport', '/export', {
+    ids: [latest.id], mode: 'folder', directory: fixture.state.export_directory,
+  });
+  await expect(exportDialog.locator('#exportStatus')).toHaveText('已导出 1 本。');
+  await expect(exportDialog.locator('#exportResultPath')).toHaveText(receipt.path);
+  assert.deepEqual(fixture.calls.filter(call => call.method === 'POST').map(call => call.endpoint), ['/export']);
 }
 
 async function checkRetryWithoutPackage(page, fixture, origin) {
@@ -1688,7 +2308,8 @@ async function checkRetryWithoutPackage(page, fixture, origin) {
   await expect(page.locator('#resumeBlockReason')).toContainText('单本文件清理');
   const target = row(page, interrupted.id);
   await expect(target.locator('[data-resume-row]')).toHaveCount(0);
-  await target.getByRole('button', {name: '整本重转 ' + interrupted.name}).tap();
+  await expect(target.locator('[data-retry-row]')).toHaveCount(0);
+  await page.getByRole('button', {name: '整本重转这本 PDF'}).tap();
   const dialog = page.getByRole('dialog', {name: '确认重转这本 PDF'});
   await expect(dialog).toContainText('从第 1 页重新解析整本 PDF');
   await expect(dialog).toContainText('上次结果');
@@ -1744,12 +2365,12 @@ async function checkPageRepair(page, fixture, origin, width) {
   const top = page.locator('#pageRepairButton');
   const target = row(page, current.id);
   await expect(target.locator('[data-recover-row]')).toHaveCount(0);
-  await assertRowActionsFit(target, 4);
+  await assertRowActionsFit(target, 3);
   if (!touch) {
     const viewport = page.viewportSize();
     for (const narrow of [1280, 1121, 1024, 760, 320]) {
       await page.setViewportSize({...viewport, width: narrow});
-      await assertRowActionsFit(target, 4);
+      await assertRowActionsFit(target, 3);
       await assertInlineProgress(target, current.name);
     }
     await page.setViewportSize(viewport);
@@ -1798,10 +2419,11 @@ async function checkPageRepair(page, fixture, origin, width) {
   await dismiss('#pageRepairDialog', () => touch ? cancel.tap() : page.keyboard.press('Escape'));
   await expect(dialog).toBeHidden();
   await expect(rowAction).toBeFocused();
-  await expect(detailField(page, '任务 ID')).toHaveText('fixture-run-repair-current-batch');
+  await expect(detailField(page, 'Run ID')).toHaveText('fixture-run-repair-current-batch');
   await expect(page.locator('#resumeButton')).toBeEnabled();
 
-  const restartAction = target.getByRole('button', {name: '整本重转 ' + current.name});
+  await expect(target.locator('[data-retry-row]')).toHaveCount(0);
+  const restartAction = page.getByRole('button', {name: '整本重转这本 PDF'});
   if (touch) await restartAction.tap();
   else await restartAction.click();
   const restart = page.getByRole('dialog', {name: '确认重转这本 PDF'});
@@ -1838,32 +2460,56 @@ async function checkPageRepair(page, fixture, origin, width) {
   const resolved = page.locator('#pageRepairResolved');
   const restored = page.locator('#pageRepairRestored');
   const blanks = page.locator('#pageRepairBlanks');
-  await expect(progress).toHaveText('正在对照原 PDF 核查异常页 · 已核查 0 / 4 页');
+  await expect(progress).toHaveText('正在对照原 PDF 核查异常页 · 目标 4 页 · 尚未核查目标页');
   await expect(runningHint).toBeVisible();
   await expect(runningHint).toContainText('按原页补回缺失内容，随后对整本候选结果做独立验收');
   await expect(page.locator('#resumeButton')).toBeDisabled();
-  await expect(target.getByRole('button', {name: '整本重转 ' + current.name})).toBeDisabled();
+  await expect(restartAction).toBeDisabled();
+  await expect(target.locator('.page-count')).toHaveText('目标 4 页');
   await expect(page.locator('#stopPageRepairButton')).toBeEnabled();
   await expect(target).toHaveAttribute('aria-description', '待复核 · 正在对照原 PDF 核查异常页');
   plan.checked_pages = [2];
-  await expect(progress).toContainText('已核查 1 / 4 页');
+  await expect(progress).toContainText('已核查 1 页');
   await expect(resolved).toBeHidden();
 
   await openApp(page, origin);
   await filter(page, 'review').click();
-  await expect(progress).toContainText('已核查 1 / 4 页');
+  await expect(progress).toContainText('已核查 1 页');
   await expect(page.locator('#pageRepairId')).toContainText(plan.id);
+  fixture.deferPageRepairStop();
   await clickMutation(page, fixture, '#stopPageRepairButton', '/cancel-page-repair', {id: current.id});
-  await expect(progress).toHaveText('异常页处理已中断 · 已核查 1 / 4 页');
+  await expect(page.locator('#stopPageRepairButton')).toHaveText('已请求停止');
+  await expect(page.locator('#stopPageRepairButton')).toBeDisabled();
+  await expect(page.locator('#pageRepairStopHint')).toContainText('等待安全停止');
+  await expect(progress).toContainText('已核查 1 页');
+  Object.assign(plan, {status: 'interrupted', can_start: true, reason: '已安全停止，可以续接。'});
+  delete fixture.state.page_repair_active;
+  await expect(progress).toHaveText('异常页处理已中断 · 目标 4 页 · 已核查 1 页 · 已解决 0 页');
   await expect(page.locator('#pageRepairReason')).toContainText('已安全停止');
   await expect(top).toHaveAccessibleName('继续处理异常页');
   await expect(top.locator('svg')).toBeVisible();
-  await activate(top);
+  fixture.state.capabilities = {recovery_queue: true, pdf_page_recovery_only: true};
+  const originalRequest = 'a'.repeat(32);
+  current.recovery = {request_id: originalRequest, phase: 'cancelled', action: 'repair', order: 0};
+  current.recovery_action = 'repair';
+  const recoveryStatus = page.locator('#recoveryStatus');
+  await expect(recoveryStatus).toContainText('已撤回或停止 1 本');
+  await activate(page.locator('#detailPageRepairButton'));
   await expect(confirm).toHaveText('继续处理');
-  await clickMutation(page, fixture, '#confirmPageRepair', '/page-repair', {id: current.id});
-  await expect(progress).toHaveText('正在对照原 PDF 核查异常页 · 已核查 1 / 4 页');
+  const [resumed] = await Promise.all([page.waitForResponse(checkResponse('/recover-books', 'POST')), activate(confirm)]);
+  assert.ok(resumed.ok());
+  const resume = resumed.request().postDataJSON();
+  assert.deepEqual(resume.ids, [current.id]);
+  assert.notEqual(resume.request_id, originalRequest);
+  assert.equal(resume.retry_after_repair, false);
+  await expect(recoveryStatus).toContainText('排队 1 本');
+  current.recovery.phase = 'repairing';
+  Object.assign(plan, {status: 'running', can_start: false});
+  fixture.state.page_repair_active = true;
+  await expect(recoveryStatus).toContainText('处理中 1 本');
+  await expect(progress).toHaveText('正在对照原 PDF 核查异常页 · 目标 4 页 · 已核查 1 页');
   Object.assign(plan, {status: 'validating', checked_pages: [...plan.pages], resolved_pages: [4]});
-  await expect(progress).toHaveText('正在独立验收整本 · 已核查 4 / 4 页');
+  await expect(progress).toHaveText('正在独立验收整本 · 目标 4 页 · 已核查 4 页');
   await expect(runningHint).toBeHidden();
   await expect(resolved).toHaveText('已处理的物理页 4');
   await expect(restored).toBeHidden();
@@ -1875,10 +2521,14 @@ async function checkPageRepair(page, fixture, origin, width) {
     resolved_pages: touch ? [2, 4, 12] : [...plan.pages],
   });
   delete fixture.state.page_repair_active;
+  current.recovery.phase = 'done';
   if (!touch) {
     Object.assign(plan, {restored_pages: [2, 8], blank_pages: [4, 12]});
     Object.assign(current, {status: 'passed', markdown: true});
   }
+  await expect(recoveryStatus).toContainText(touch ? '仍异常 1 本' : '通过 1 / 1 本');
+  delete fixture.state.capabilities;
+  delete current.recovery;
   const candidate = page.getByRole('link', {name: touch ? '打开候选结果独立验收报告' : '打开修复后独立验收报告'});
   const original = page.getByRole('link', {name: '打开原独立验收报告'});
   await expect(candidate).toHaveAttribute('href', api + '/task/' + current.id + '/page-repair-report');
@@ -1888,7 +2538,7 @@ async function checkPageRepair(page, fixture, origin, width) {
     assert.equal((await result.json()).status, expected);
   }
   await expect(target).toHaveClass(/is-active/);
-  await expect(detailField(page, '任务 ID')).toHaveText('fixture-run-repair-current-batch');
+  await expect(detailField(page, 'Run ID')).toHaveText('fixture-run-repair-current-batch');
   await expect(page.locator('#pageRepairId')).toHaveText('异常页处理记录 fixture-page-repair');
   await expect(page.locator('#resumeButton')).toBeEnabled();
   await expect(page.locator('#queueStatus')).toHaveText(touch ? '所选批次 待复核 · 通过 2 / 3 本' : '所选批次 通过 · 通过 3 / 3 本');
@@ -1904,8 +2554,8 @@ async function checkPageRepair(page, fixture, origin, width) {
     await expect(restored).toBeHidden();
     plan.restored_pages = [2];
   } else {
-    await expect(filter(page, 'completed')).toHaveAttribute('aria-pressed', 'true');
-    await expect(target).toBeFocused();
+    await expect(filter(page, 'all')).toHaveAttribute('aria-pressed', 'true');
+    await expect(target).toHaveClass(/is-active/);
     await expect(progress).toContainText('整本独立验收通过');
     const reader = page.locator('#markdownPreview');
     await expect(reader).toContainText('Fixture Markdown');
@@ -1931,13 +2581,13 @@ async function checkPageRepair(page, fixture, origin, width) {
   await expect(previousReport(page)).toHaveAttribute('href', reportHref(prior), {timeout: 10_000});
   await expect(page.locator('#outputList a[href="' + reportHref(middle) + '"]')).toHaveCount(0);
   await expect(detailField(page, '上次结果')).toContainText('16 / 16 页');
-  await expect(filter(page, touch ? 'review' : 'completed')).toHaveAttribute('aria-pressed', 'true');
+  await expect(filter(page, 'all')).toHaveAttribute('aria-pressed', 'true');
   await assertCurrentAttempt(page, current, middle, prior);
   if (!touch) await expect(zipButton(page)).toBeEnabled();
   const mutations = fixture.calls.filter(call => call.method === 'POST');
   assert.deepEqual(mutations.map(call => call.endpoint),
-    [...(touch ? [] : ['/page-repair']), '/page-repair', '/cancel-page-repair', '/page-repair']);
-  assert.ok(mutations.every(call => call.body.id === current.id));
+    [...(touch ? [] : ['/page-repair']), '/page-repair', '/cancel-page-repair', '/recover-books']);
+  assert.ok(mutations.slice(0, -1).every(call => call.body.id === current.id));
 }
 
 async function checkReaderRevision(page, fixture, origin, width) {
@@ -2110,11 +2760,11 @@ async function checkUnavailable(page, fixture, origin) {
   await expect(detailField(page, '当前阶段')).toHaveText('正在解析第 4–4 页');
   await expect(detailField(page, '上次阶段')).toHaveCount(0);
   await expect(detailField(page, '页数检查点')).toHaveText('12-07 00:02');
-  await expect(detailField(page, '任务 ID')).toHaveText(active.run_id);
+  await expect(detailField(page, 'Run ID')).toHaveText(active.run_id);
   await assertReaderUnavailable(page, taskRow);
   await page.reload();
   await assertActiveProgress(taskRow, file.name, '转换中', 3, 4);
-  await expect(detailField(page, '任务 ID')).toHaveText(active.run_id);
+  await expect(detailField(page, 'Run ID')).toHaveText(active.run_id);
 }
 
 async function checkClearHistory(page, fixture, origin, width) {
@@ -3011,6 +3661,7 @@ async function main() {
     console.log('Controlled HTTP fixtures only. Chromium ' + browser.version());
 
     async function run(name, viewport, fixture, exercise) {
+      if (testFilter && !testFilter.test(name)) return;
       const context = await browser.newContext({viewport, acceptDownloads: true, serviceWorkers: 'block',
         timezoneId: 'Asia/Shanghai', hasTouch: viewport.width === mobile.width});
       activeFixture = fixture;
@@ -3039,8 +3690,21 @@ async function main() {
       await run('local HTML demo and readable progress at ' + viewport.width + ' px', viewport, makeFixture(),
         page => checkFileDemo(page, viewport.width));
     }
+    for (const viewport of [desktop, mobile]) {
+      const reader = makeFixture();
+      await run('expanded reader navigation and direct download at ' + viewport.width + ' px', viewport, reader,
+        page => checkExpandedReader(page, reader, origin, viewport.width));
+    }
     await run('legacy service concurrency guidance and queue layout across breakpoints', desktop, makeFixture(),
       page => checkLegacyQueueLayout(page, origin));
+    const anomalies = makeFixture();
+    await run('compact anomaly rows and complete details from 1440 to 320 px', desktop, anomalies,
+      page => checkCompactAnomalyRows(page, anomalies, origin));
+    for (const viewport of [desktop, mobile]) {
+      const attempts = makeFixture();
+      await run('authoritative attempts and anomaly counts after reconnect and reload at ' + viewport.width + ' px', viewport,
+        attempts, page => checkAuthoritativeAttempts(page, attempts, origin, viewport.width));
+    }
     for (const viewport of [desktop, {width: 1024, height: 768}, {width: 1280, height: 300}, mobile]) {
       const fixture = makeFixture();
       await run('long list, long preview and navigation at ' + viewport.width + ' × ' + viewport.height, viewport, fixture,
@@ -3092,6 +3756,17 @@ async function main() {
     const interrupted = makeFixture();
     await run('reconvert without a package when the original batch cannot resume at 320 px', mobile, interrupted,
       page => checkRetryWithoutPackage(page, interrupted, origin));
+    const automatic = makeFixture();
+    await run('opt-in new-batch recovery submission, running, failure and reload at 320 px', mobile, automatic,
+      page => checkAutomaticRecovery(page, automatic, origin));
+    for (const viewport of [desktop, mobile]) {
+      const terminal = makeFixture();
+      await run('terminal PDF recovery guidance at ' + viewport.width + ' px', viewport, terminal,
+        page => checkTerminalRecovery(page, terminal, origin, viewport.width));
+    }
+    const exportGates = makeFixture();
+    await run('official export uses only the latest accepted reader', desktop, exportGates,
+      page => checkOfficialExportGates(page, exportGates, origin));
     for (const viewport of [desktop, mobile]) {
       const recovery = makeFixture();
       await run('resume from the affected book at ' + viewport.width + ' px', viewport, recovery,
@@ -3110,6 +3785,15 @@ async function main() {
       const repair = makeFixture();
       await run('page repair and original report retained at ' + viewport.width + ' px', viewport, repair,
         page => checkPageRepair(page, repair, origin, viewport.width));
+      const pausedRepair = makeFixture();
+      await run('persisted PDF repair pause and checkpoint diagnostics at ' + viewport.width + ' px', viewport, pausedRepair,
+        page => checkPageRepairPause(page, pausedRepair, origin, viewport.width));
+      const unresolvedRepair = makeFixture();
+      await run('completed unresolved PDF page repair diagnostics at ' + viewport.width + ' px', viewport, unresolvedRepair,
+        page => checkCompletedUnresolvedPageRepair(page, unresolvedRepair, origin, viewport.width));
+      const passedRepair = makeFixture();
+      await run('passed PDF same-task repair history at ' + viewport.width + ' px', viewport, passedRepair,
+        page => checkPassedPageRepairHistory(page, passedRepair, origin));
       const revision = makeFixture();
       await run('previous reports, hidden books, reader revision and fallback at ' + viewport.width + ' px', viewport, revision,
         page => checkReaderRevision(page, revision, origin, viewport.width));

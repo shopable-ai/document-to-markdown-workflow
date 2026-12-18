@@ -835,10 +835,102 @@ def _resolve_epub_asset(
     return rel
 
 
-def _preclean_epub_svg_blocks(blocks: list, epub_source: Path, opf_path: str, work_dir: Path) -> list:
+def _extracted_image_file(work_dir: Path, href: str) -> Path | None:
+    candidate = work_dir / href
+    resolved = candidate.resolve()
+    if resolved.is_relative_to(work_dir.resolve()) and not candidate.is_symlink() and candidate.is_file():
+        return candidate
+    return None
+
+
+def _discard_redundant_epub_cover(blocks: list, cover_refs: set[str], work_dir: Path) -> list:
+    # Pandoc can prepend a bare image for an invalid legacy OPF cover reference.
+    # Discard it only if the EPUB also supplied an explicitly marked, extracted cover.
+    if not blocks or not cover_refs:
+        return blocks
+    first = blocks[0]
+    inlines = first.get("c", [])
+    if first.get("t") != "Para" or len(inlines) != 1 or inlines[0].get("t") != "Image":
+        return blocks
+    attr, alt, (href, title) = inlines[0]["c"]
+    if attr != ["", [], []] or alt or title or unquote(href) not in cover_refs:
+        return blocks
+    if _extracted_image_file(work_dir, unquote(href)):
+        return blocks
+
+    def has_extracted_cover(node) -> bool:
+        if isinstance(node, list):
+            return any(has_extracted_cover(item) for item in node)
+        if not isinstance(node, dict):
+            return False
+        if node.get("t") == "Image":
+            (_, _, attrs), _, (src, _) = node["c"]
+            src = unquote(src)
+            if ["role", "doc-cover"] in attrs and src.startswith("media/"):
+                candidate = _extracted_image_file(work_dir, src)
+                return candidate is not None and candidate.stat().st_size > 0
+            return False
+        return has_extracted_cover(node.get("c"))
+
+    return blocks[1:] if has_extracted_cover(blocks[1:]) else blocks
+
+
+def _missing_epub_manifest_images(package: ET.Element, opf_path: str, names: set[str]) -> dict[str, str]:
+    missing = {}
+    for item in package.findall("{http://www.idpf.org/2007/opf}manifest/{http://www.idpf.org/2007/opf}item"):
+        if not item.get("media-type", "").startswith("image/"):
+            continue
+        raw = unquote(re.split(r"[?#]", item.get("href", ""), maxsplit=1)[0])
+        if raw and not raw.startswith("/") and ":" not in raw:
+            href = posixpath.normpath(raw)
+            member = posixpath.normpath(posixpath.join(posixpath.dirname(opf_path), href))
+            if member not in names:
+                missing[href] = member
+    return missing
+
+
+def restores_missing_epub_images(original: Path, repaired: Path) -> bool:
+    """Verify an additive source repair before linking its passing conversion to an old record."""
+    _, meta = _epub_inspect(original)
+    opf_path = meta["opf_path"]
+    with ZipFile(original) as before, ZipFile(repaired) as after:
+        check_zip_safety(after)
+        originals = set(before.namelist())
+        updated = set(after.namelist())
+        if len(originals) != len(before.infolist()) or len(updated) != len(after.infolist()):
+            return False
+        missing = _missing_epub_manifest_images(ET.fromstring(before.read(opf_path)), opf_path, originals)
+        additions = updated - originals
+        if not additions or additions != set(missing.values()) or not originals <= updated:
+            return False
+        for name in additions:
+            with after.open(name) as image_file:
+                if _sniff_image_ext(image_file.read(4096)) is None:
+                    return False
+        for name in originals:
+            first, second = before.getinfo(name), after.getinfo(name)
+            if (first.file_size, first.CRC) != (second.file_size, second.CRC):
+                return False
+            with before.open(first) as left, after.open(second) as right:
+                while chunk := left.read(1024**2):
+                    if chunk != right.read(len(chunk)):
+                        return False
+        return True
+
+
+def _preclean_epub_blocks(blocks: list, epub_source: Path, opf_path: str, work_dir: Path) -> tuple[list, set[str]]:
     opf_dir = PurePosixPath(opf_path).parent
     with ZipFile(epub_source) as epub:
         names = set(epub.namelist())
+        package = ET.fromstring(epub.read(opf_path))
+        ns = {"opf": "http://www.idpf.org/2007/opf"}
+        cover_refs = {
+            unquote(content)
+            for meta in package.findall("opf:metadata/opf:meta[@name='cover']", ns)
+            if (content := meta.get("content", "").strip())
+        }
+        missing_images = set(_missing_epub_manifest_images(package, opf_path, names))
+        blocks = _discard_redundant_epub_cover(blocks, cover_refs, work_dir)
         state = {"doc": None, "ordinal": 0}
 
         def maybe_update_doc(inlines: list) -> None:
@@ -917,7 +1009,7 @@ def _preclean_epub_svg_blocks(blocks: list, epub_source: Path, opf_path: str, wo
                 out.append(block)
             return out
 
-        return walk(blocks)
+        return walk(blocks), missing_images
 
 
 def _walk_clean_blocks(blocks: list, work_dir: Path, assets_dir: Path, by_hash: dict[str, str], used: set[str], review: list[str], state: dict) -> list:
@@ -947,6 +1039,23 @@ def _walk_clean_blocks(blocks: list, work_dir: Path, assets_dir: Path, by_hash: 
             continue
         if btype in ("Para", "Plain"):
             inlines = _walk_clean_inlines(block.get("c", []), work_dir, assets_dir, by_hash, used, review, state)
+            if state.get("epub"):
+                start = 0
+                for inline in inlines:
+                    if inline.get("t") in ("Space", "SoftBreak"):
+                        # Flattening EPUB spans can expose whitespace that shifts
+                        # the GFM list marker's content indentation.
+                        start += 1
+                    elif inline.get("t") == "RawInline" and inline["c"][0] == "html" and re.fullmatch(
+                        r"\s*<!--(?:(?!-->).)*-->\s*", inline["c"][1], re.DOTALL,
+                    ):
+                        # A leading HTML comment makes GFM skip inline Markdown
+                        # on the same line, including images.
+                        cleaned.append({"t": "RawBlock", "c": inline["c"]})
+                        start += 1
+                    else:
+                        break
+                inlines = inlines[start:]
             if inlines:
                 cleaned.append({"t": btype, "c": inlines})
             continue
@@ -989,6 +1098,22 @@ def _walk_clean_blocks(blocks: list, work_dir: Path, assets_dir: Path, by_hash: 
     return cleaned
 
 
+def _inline_epub_cell_math(node: object) -> None:
+    if isinstance(node, list):
+        for child in node:
+            _inline_epub_cell_math(child)
+    elif isinstance(node, dict):
+        kind = node.get("t")
+        if kind == "Math":
+            mode, tex = node["c"]
+            # Pandoc writes display math as a multiline fence in GFM, which
+            # can break the table row and consume subsequent Markdown.
+            if mode["t"] == "DisplayMath" and "\n" not in tex and "\r" not in tex:
+                node["c"] = [{"t": "InlineMath"}, tex]
+        elif kind not in {"Note", "Table"}:
+            _inline_epub_cell_math(node.get("c"))
+
+
 def _clean_table(block: dict, work_dir: Path, assets_dir: Path, by_hash: dict[str, str], used: set[str], review: list[str], state: dict) -> dict:
     # Pandoc Table JSON: [attr, caption, colspecs, head, bodies, foot]
     c = block.get("c", [])
@@ -1002,7 +1127,10 @@ def _clean_table(block: dict, work_dir: Path, assets_dir: Path, by_hash: dict[st
         for r_attr, cells in rows:
             out_cells = []
             for c_attr, align, rspan, cspan, cblocks in cells:
-                out_cells.append([c_attr, align, rspan, cspan, _walk_clean_blocks(cblocks, work_dir, assets_dir, by_hash, used, review, state)])
+                blocks = _walk_clean_blocks(cblocks, work_dir, assets_dir, by_hash, used, review, state)
+                if state.get("epub"):
+                    _inline_epub_cell_math(blocks)
+                out_cells.append([c_attr, align, rspan, cspan, blocks])
             out_rows.append([r_attr, out_cells])
         return out_rows
     new_head = [head[0], clean_rows(head[1])]
@@ -1059,16 +1187,16 @@ def _walk_clean_inlines(inlines: list, work_dir: Path, assets_dir: Path, by_hash
                 review.append(f"正文包含外部图片链接（{raw_src}），离线转换未抓取外链图片")
                 out.append({"t": "Str", "c": "[外部图片]"})
                 continue
-            elif raw_src:
-                candidate = (work_dir / raw_src).resolve()
-                work_resolved = work_dir.resolve()
-                if candidate.is_relative_to(work_resolved) and candidate.is_file() and not candidate.is_symlink():
-                    img_bytes = candidate.read_bytes()
-                    resolved_rel = _save_asset_bytes(img_bytes, candidate.stem, candidate.suffix, assets_dir, by_hash, used)
+            elif raw_src and (candidate := _extracted_image_file(work_dir, raw_src)):
+                img_bytes = candidate.read_bytes()
+                resolved_rel = _save_asset_bytes(img_bytes, candidate.stem, candidate.suffix, assets_dir, by_hash, used)
             if resolved_rel:
                 out.append({"t": "Image", "c": [["", [], []], clean_alt, [resolved_rel, ""]]})
             else:
-                review.append(f"正文包含无法解析的图片引用（{raw_src or 'empty'}）")
+                if posixpath.normpath(raw_src) in state.get("missing_epub_images", ()):
+                    review.append(f"EPUB 源文件缺少清单声明的图片（{raw_src}），请补齐原始 EPUB 后再转换")
+                else:
+                    review.append(f"正文包含无法解析的图片引用（{raw_src or 'empty'}）")
                 if clean_alt:
                     out.extend(clean_alt)
                 else:
@@ -1146,10 +1274,10 @@ def _convert_via_pandoc_ast(
     by_hash: dict[str, str] = {}
     used: set[str] = set()
     review: list[str] = []
-    state = {"ordinal": 0}
+    state = {"ordinal": 0, "epub": from_fmt == "epub"}
     blocks = ast.get("blocks", [])
     if from_fmt == "epub" and epub_opf_path:
-        blocks = _preclean_epub_svg_blocks(blocks, input_path, epub_opf_path, work_dir)
+        blocks, state["missing_epub_images"] = _preclean_epub_blocks(blocks, input_path, epub_opf_path, work_dir)
     cleaned_blocks = _walk_clean_blocks(blocks, work_dir, assets_dir, by_hash, used, review, state)
     normalized_blocks, icon_report = normalize_pandoc_ast_inline_icons(cleaned_blocks, reader_dir)
     ast["blocks"] = normalized_blocks

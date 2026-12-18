@@ -1,4 +1,4 @@
-"""Recover a missing front-matter page at a proven Markdown byte boundary."""
+"""Recover missing front matter at proven Markdown byte boundaries."""
 
 from __future__ import annotations
 
@@ -19,6 +19,19 @@ _COVER_PATH = re.compile(r"images/[A-Za-z0-9][A-Za-z0-9._-]*\.(?:png|jpe?g|webp)
 _PLAIN_SPAN = re.compile(r"[^\x00-\x1f\\*_\[\]<>`~|$]+")
 _MARKDOWN_PUNCTUATION = re.compile(r"[\\\x60*_{}\[\]()!#>+\-.|~$^:=<&@]")
 
+ILLUSTRATION_SEQUENCE_KIND = "front-matter-illustration-sequence"
+ILLUSTRATION_SEQUENCE_PAGES = (3, 4)
+# Page 2's reviewed notice is artwork, so native text cannot establish the left
+# boundary. Pin the source, both reviewed boundary renders, and the archived
+# opening through the first prose block on page 5. Only hashes are retained.
+_ILLUSTRATION_SOURCE_SHA256 = "a45085e783f467f4161b45af11c5e6bf3e123d8cc25a4cb308fb84808a2bb89e"
+_ILLUSTRATION_OPENING_SIZE = 644
+_ILLUSTRATION_OPENING_SHA256 = "11141aac66e4f894b81593ff98ae78d54197996220fa5dd6a164a01e46359201"
+_ILLUSTRATION_BOUNDARY_PNG_SHA256 = (
+    "dc995401985702d373a44eceeb02bbe93ef6ddc44d1a77fc97a75e7cb467874e",
+    "f2ffc5b39bd487a192f40dbc4716c60d743889285cff59ca8fec3a4426dba288",
+)
+
 
 @dataclass(frozen=True)
 class FrontMatterRecovery:
@@ -29,10 +42,13 @@ class FrontMatterRecovery:
     fragment: bytes
 
 
-def _pdf_tool(*args: str) -> bytes:
-    return subprocess.run(
+def _pdf_tool(*args: str, strict: bool = False) -> bytes:
+    result = subprocess.run(
         args, capture_output=True, check=True, timeout=30, env={**os.environ, "LC_ALL": "C"},
-    ).stdout
+    )
+    if strict and result.stderr:
+        raise ValueError(f"{args[0]} could not inspect the source without diagnostics")
+    return result.stdout
 
 
 def _page_blocks(document: dict) -> list[list[dict]]:
@@ -86,8 +102,11 @@ def _cover_path(blocks: list[dict]) -> str:
     return path
 
 
-def _leading_text(blocks: list[dict]) -> tuple[str, str]:
-    if not blocks or blocks[0].get("type") not in ("text", "paragraph_title"):
+def _leading_text(
+    blocks: list[dict], *, document_title: bool = False, allow_opening_quote: bool = False,
+) -> tuple[str, str]:
+    accepted = ("doc_title",) if document_title else ("text", "paragraph_title")
+    if not blocks or blocks[0].get("type") not in accepted:
         raise ValueError("next physical page has no leading text block")
     block = blocks[0]
     content = block.get("content")
@@ -107,10 +126,11 @@ def _leading_text(blocks: list[dict]) -> tuple[str, str]:
         plain.append(value)
         markdown.append(f"{marks}{value}{marks}")
     text = "".join(plain)
-    if text != text.strip() or not text or not text[0].isalnum():
+    readable = text.removeprefix('"') if allow_opening_quote else text
+    if text != text.strip() or not readable or not readable[0].isalnum():
         raise ValueError("next-page anchor does not begin with readable text")
     prefix = ""
-    if block["type"] == "paragraph_title":
+    if block["type"] in ("doc_title", "paragraph_title"):
         level = block.get("level")
         if type(level) is not int or not 1 <= level <= 6:
             raise ValueError("invalid next-page heading level")
@@ -124,21 +144,39 @@ def _normalized_line(line: str) -> str:
     return " ".join(line.replace("*", "").replace("_", "").split())
 
 
-def _pdf_text(source: Path, page: int) -> bytes:
+def _repeated_opening_heading(
+    blocks: list[dict], lines: list[str], heading: str, separator: str,
+) -> tuple[str, bytes] | None:
+    # Allow a repeated title only when the next block is substantive prose on
+    # the same physical page and the combined opening occurs once.
+    if len(blocks) < 2 or blocks[0]["type"] != "paragraph_title" or blocks[1]["type"] != "text":
+        return None
+    _, rendered_heading = _leading_text(blocks)
+    plain_prose, rendered_prose = _leading_text(blocks[1:])
+    prose = " ".join(plain_prose.split())
+    if len(prose.split()) < 8 or len(prose) < 48:
+        return None
+    paragraphs = [_normalized_line(part) for part in re.split(r"\n[ \t]*\n(?:[ \t]*\n)*", "\n".join(lines))]
+    if sum((left, right) == (heading, prose) for left, right in zip(paragraphs, paragraphs[1:])) != 1:
+        return None
+    return f"{heading} {prose}", (separator.join((rendered_heading, rendered_prose, ""))).encode("utf-8")
+
+
+def _pdf_text(source: Path, page: int, *, strict: bool = False) -> bytes:
     return _pdf_tool("pdftotext", "-f", str(page), "-l", str(page), "-cropbox", "-enc", "UTF-8",
-                     "-eol", "unix", "-nopgbrk", str(source), "-")
+                     "-eol", "unix", "-nopgbrk", str(source), "-", strict=strict)
 
 
-def _source_png(source: Path, page: int) -> bytes:
+def _source_png(source: Path, page: int, *, strict: bool = False) -> bytes:
     selection = ("pdftoppm", "-f", str(page), "-l", str(page), "-cropbox", "-singlefile")
     # Screen for visible content even when the PDF has an invisible text layer.
-    pgm = _pdf_tool(*selection, "-scale-to", "256", "-gray", str(source))
+    pgm = _pdf_tool(*selection, "-scale-to", "256", "-gray", str(source), strict=strict)
     header = _PGM_HEADER.match(pgm)
     if header is None or len(pgm) - header.end() != int(header[1]) * int(header[2]):
         raise ValueError("invalid source raster")
     if sum(pixel < 240 for pixel in memoryview(pgm)[header.end():]) < 16:
         raise ValueError("physical page has insufficient visible content")
-    png = _pdf_tool(*selection, "-r", str(_DPI), "-png", str(source))
+    png = _pdf_tool(*selection, "-r", str(_DPI), "-png", str(source), strict=strict)
     if not png.startswith(_PNG_HEADER) or not png.endswith(_PNG_END):
         raise ValueError("invalid source PNG")
     return png
@@ -159,6 +197,77 @@ def _sha256(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
 
 
+def illustration_sequence_recovery(
+    source: Path, markdown: bytes, middle_document: dict, *, source_sha256: str,
+) -> tuple[FrontMatterRecovery, ...]:
+    """Prove both reviewed illustrations and their shared insertion boundary, or neither."""
+    # Callers have hashed the actual source and independently validate it again.
+    if source_sha256 != _ILLUSTRATION_SOURCE_SHA256 or not isinstance(markdown, bytes) or b"\x00" in markdown:
+        return ()
+    opening = markdown[:_ILLUSTRATION_OPENING_SIZE]
+    opening_sha256 = _sha256(opening)
+    if opening_sha256 != _ILLUSTRATION_OPENING_SHA256:
+        return ()
+    try:
+        pages = _page_blocks(middle_document)
+        if len(pages) < 5 or not pages[0] or any(pages[page - 1] for page in ILLUSTRATION_SEQUENCE_PAGES):
+            return ()
+        left, right = pages[1], pages[4]
+        if len(left) != 1 or left[0]["type"] != "paragraph_title" or len(right) < 2 or right[1]["type"] != "text":
+            return ()
+        left_text, left_heading = _leading_text(left)
+        right_text, right_heading = _leading_text(right, document_title=True)
+        _, right_prose = _leading_text(right[1:], allow_opening_quote=True)
+        right_prefix = f"{right_heading}\n\n{right_prose}\n\n".encode()
+        if not opening.endswith(f"\n\n{left_heading}\n\n".encode() + right_prefix):
+            return ()
+        lines = list(map(_normalized_line, markdown.decode("utf-8").splitlines()))
+        if any(lines.count(" ".join(text.split())) != 1 for text in (left_text, right_text)):
+            return ()
+
+        info = _pdf_tool("pdfinfo", str(source), strict=True)
+        count = re.search(rb"^Pages:[ \t]+([1-9][0-9]*)$", info, flags=re.MULTILINE)
+        if count is None or int(count[1]) != len(pages):
+            return ()
+        boundary_hashes = tuple(_sha256(_source_png(source, page, strict=True)) for page in (2, 5))
+        if boundary_hashes != _ILLUSTRATION_BOUNDARY_PNG_SHA256:
+            return ()
+
+        offset = len(opening) - len(right_prefix)
+        anchor = {
+            "offset": offset,
+            "previous_page": 2,
+            "next_page": 5,
+            "previous_source_png_sha256": boundary_hashes[0],
+            "next_source_png_sha256": boundary_hashes[1],
+            "markdown_prefix_sha256": opening_sha256,
+            "markdown_sha256": _sha256(markdown),
+        }
+        recoveries = []
+        for page in ILLUSTRATION_SEQUENCE_PAGES:
+            asset = f"repairs/page-{page:06d}.png"
+            native = _pdf_text(source, page, strict=True)
+            if native.strip() or asset.encode() in markdown:
+                return ()
+            png = _source_png(source, page, strict=True)
+            fragment = f"![Source PDF page {page}]({asset})\n\n".encode()
+            proof = {
+                "kind": ILLUSTRATION_SEQUENCE_KIND,
+                "pages": list(ILLUSTRATION_SEQUENCE_PAGES),
+                "page": page,
+                "asset": asset,
+                "dpi": _DPI,
+                "source_text_sha256": _sha256(native),
+                "source_png_sha256": _sha256(png),
+                "fragment_sha256": _sha256(fragment),
+                "anchor": anchor,
+            }
+            recoveries.append(FrontMatterRecovery(proof, asset, png, offset, fragment))
+        return tuple(recoveries)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ()
+
+
 def front_matter_recovery(
     source: Path, page: int, markdown: bytes, middle_document: dict,
 ) -> FrontMatterRecovery | None:
@@ -166,7 +275,7 @@ def front_matter_recovery(
     if type(page) is not int or page not in (1, 2) or not isinstance(markdown, bytes):
         return None
     asset = f"repairs/page-{page:06d}.png"
-    if asset.encode("utf-8") in markdown or b"\x00" in markdown:
+    if asset.encode("utf-8") in markdown:
         return None
     try:
         pages = _page_blocks(middle_document)
@@ -186,22 +295,33 @@ def front_matter_recovery(
             return None
         plain_anchor = " ".join(plain_anchor.split())
         lines = markdown.decode("utf-8").splitlines()
-        if sum(_normalized_line(line) == plain_anchor for line in lines) != 1:
+        extended_anchor = sum(_normalized_line(line) == plain_anchor for line in lines) != 1
+        if extended_anchor:
+            if page != 1 or not (opening := _repeated_opening_heading(pages[1], lines, plain_anchor, separator)):
+                return None
+            plain_anchor, anchor_prefix = opening
+            if not markdown.startswith(anchor_prefix):
+                return None
+            # The exact opening contains no control characters. Keep the remaining
+            # archived bytes opaque to the splice, including legacy caption NULs.
+        elif b"\x00" in markdown:
             return None
 
         source = source.absolute()
         if not source.is_file():
             return None
-        info = _pdf_tool("pdfinfo", str(source))
+        info = _pdf_tool("pdfinfo", str(source), strict=extended_anchor)
         count = re.search(rb"^Pages:[ \t]+([1-9][0-9]*)$", info, flags=re.MULTILINE)
         if count is None or int(count[1]) != len(pages):
             return None
-        next_text = _pdf_text(source, page + 1)
+        next_text = _pdf_text(source, page + 1, strict=extended_anchor)
         native_anchor = " ".join(next_text.decode("utf-8").split())
         if native_anchor != plain_anchor and not native_anchor.startswith(plain_anchor + " "):
             return None
-        native = _pdf_text(source, page)
-        png = _source_png(source, page)
+        native = _pdf_text(source, page, strict=extended_anchor)
+        if extended_anchor and native.strip():
+            return None
+        png = _source_png(source, page, strict=extended_anchor)
         offset = len(cover.encode("utf-8"))
         blocks = [f"![Source PDF page {page}]({asset})"]
         if native_markdown := _text_markdown(native, eol):

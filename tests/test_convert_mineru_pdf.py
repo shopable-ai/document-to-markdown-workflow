@@ -6,13 +6,95 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from zipfile import ZipFile
 
 import pytest
 
+from adapters import mineru_pdf_runtime as runtime
+from adapters.mineru_pdf_runtime import PDF_METADATA_INPUT_LIMIT, local_parse_command
+
 
 CLI = Path(__file__).resolve().parents[1] / "adapters" / "convert_mineru_pdf.py"
 pytestmark = pytest.mark.skipif(shutil.which("pandoc") is None, reason="requires Pandoc")
+
+
+def test_large_pdf_uses_launcher_from_the_mineru_environment(tmp_path: Path) -> None:
+    source = tmp_path / "book.pdf"
+    kit = tmp_path / "mineru-kit"
+    python = tmp_path / "python"
+    python.symlink_to(sys.executable)
+    with source.open("wb") as stream:
+        stream.truncate(PDF_METADATA_INPUT_LIMIT)
+        assert local_parse_command(str(kit), source) == [str(kit)]
+        stream.truncate(PDF_METADATA_INPUT_LIMIT + 1)
+    assert local_parse_command(str(kit), source) == [
+        str(python), str(CLI.with_name("mineru_pdf_runtime.py")), str(kit),
+    ]
+    python.unlink()
+    assert local_parse_command(str(kit), source) == [str(kit)]
+
+
+def test_large_pdf_launcher_limits_alternate_metadata_reader_to_the_exact_error(monkeypatch):
+    # Use a tiny buffer to exercise the subprocess hook without a 512 MiB fixture.
+    data = b"%PDF-"
+    properties = object()
+    rejection = "Metadata input exceeds 512 MiB"
+
+    class InvalidRequestError(Exception):
+        def __init__(self, code, message):
+            self.code, self.message = code, message
+
+    def normal_reader(payload, suffix, context):
+        if context is None:
+            return "ordinary result"
+        raise InvalidRequestError(*context)
+
+    calls = []
+
+    class PDFDocument:
+        def __init__(self, payload):
+            calls.append(payload)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+    parser = SimpleNamespace(read_source_properties=normal_reader)
+    ignore_log = lambda *_: None
+    modules = {
+        "docvortex.document.pdf": SimpleNamespace(PDFDocument=PDFDocument),
+        "docvortex.document.pdf.metadata": SimpleNamespace(read_pdf_properties=lambda doc: (properties, [])),
+        "loguru": SimpleNamespace(logger=SimpleNamespace(info=ignore_log, warning=ignore_log)),
+        "mineru.errors": SimpleNamespace(InvalidRequestError=InvalidRequestError),
+        "mineru.parser": SimpleNamespace(mineru_parser=parser),
+    }
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setattr(runtime, "PDF_METADATA_INPUT_LIMIT", len(data) - 1)
+    monkeypatch.setattr(runtime, "version", lambda _: runtime.VERSION)
+    monkeypatch.setattr(sys, "argv", ["runtime.py", "/local/mineru-kit", "parse", "book.pdf", "--pages", "all"])
+
+    def fake_cli(path, *, run_name):
+        assert path == sys.argv[0] == "/local/mineru-kit" and run_name == "__main__"
+        assert sys.argv[1:] == ["parse", "book.pdf", "--pages", "all"]
+        read = parser.read_source_properties
+        assert read(data, "pdf") == "ordinary result"
+        assert read(data, "pdf", ("resource_limit", rejection)) is properties
+        for payload, suffix, context in (
+            (data[1:], "pdf", ("resource_limit", rejection)),
+            (data, "epub", ("resource_limit", rejection)),
+            (data, "pdf", ("other_error", rejection)),
+            (data, "pdf", ("resource_limit", "Another size limit")),
+        ):
+            with pytest.raises(InvalidRequestError):
+                read(payload, suffix, context)
+
+    monkeypatch.setattr(runtime.runpy, "run_path", fake_cli)
+    runtime._run_large_pdf_cli()
+    assert calls == [data]
 
 
 def run_conversion(tmp_path: Path, markdown: str, *, include_figure: bool) -> subprocess.CompletedProcess[str]:

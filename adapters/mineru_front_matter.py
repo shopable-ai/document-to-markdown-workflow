@@ -1,8 +1,9 @@
-"""Recover a missing front-matter page at a proven Markdown byte boundary."""
+"""Recover source pages at proven Markdown boundaries near the ends of a book."""
 
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import subprocess
@@ -10,8 +11,8 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
-
 _DPI = 144
+TAIL_PAGE_PROOF = "trailing-source-page"
 _PNG_HEADER = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
 _PNG_END = b"\x00\x00\x00\x00IEND\xae\x42\x60\x82"
 _PGM_HEADER = re.compile(rb"P5\n([1-9][0-9]*) ([1-9][0-9]*)\n255\n")
@@ -226,3 +227,78 @@ def front_matter_recovery(
         return FrontMatterRecovery(proof=proof, asset=asset, png=png, offset=offset, fragment=fragment)
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
+
+
+def _gfm_blocks(markdown: bytes) -> list[dict]:
+    def without_raw_markup(node: dict) -> dict:
+        if node.get("t") in ("RawBlock", "RawInline"):
+            raise ValueError("raw markup prevents proving an independent Markdown tail")
+        return node
+
+    markdown.decode("utf-8")
+    parsed = subprocess.run(
+        ["pandoc", "--sandbox", "--from=gfm", "--to=json"],
+        input=markdown, capture_output=True, check=True, timeout=60,
+    )
+    return json.loads(parsed.stdout, object_hook=without_raw_markup)["blocks"]
+
+
+def _standalone_image(block: dict) -> str | None:
+    if block["t"] == "Para" and len(block["c"]) == 1:
+        inline, = block["c"]
+        if inline["t"] == "Image":
+            return inline["c"][2][0]
+    return None
+
+
+def verify_tail_projection(markdown: bytes, assets: list[str]) -> None:
+    blocks = _gfm_blocks(markdown)
+    if [_standalone_image(block) for block in blocks[-len(assets):]] != assets:
+        raise ValueError("the repaired Markdown does not end with the ordered standalone source images")
+
+
+def tail_page_recovery(
+    source: Path, page: int, markdown: bytes, middle_document: dict, reviews: dict,
+) -> FrontMatterRecovery | None:
+    """Preserve a visible source page after all archived blocks, if appending is safe.
+
+    The caller must independently match Middle JSON's full physical sequence to
+    the source PDF and confirm that this is a suspicious empty page.
+    """
+    pages = _page_blocks(middle_document)
+    if not 1 <= page <= len(pages) or pages[page - 1]:
+        return None
+    last_block_page = next((index for index in range(len(pages), 0, -1) if pages[index - 1]), 0)
+    if not 0 < last_block_page < page:
+        return None
+    offset = len(markdown)
+    if any(int(key) > page and review["action"] == "keep-page-image" and review["offset"] < offset
+           for key, review in reviews.items()):
+        return None
+    asset = f"repairs/page-{page:06d}.png"
+    if asset.encode("ascii") in markdown or b"\x00" in markdown:
+        return None
+    eol = b"\r\n" if markdown.partition(b"\n")[0].endswith(b"\r") else b"\n"
+    separator = eol * 2
+    prefix = b"" if markdown.endswith(separator) else separator
+    fragment = prefix + f"![原 PDF 第 {page} 页]({asset})".encode() + separator
+    try:
+        original_blocks = _gfm_blocks(markdown)
+        appended = _gfm_blocks(markdown + fragment)
+        if (not original_blocks or not appended or appended[:-1] != original_blocks
+                or _standalone_image(appended[-1]) != asset):
+            return None
+        png = _source_png(source, page)
+    except ValueError:
+        return None
+
+    proof = {
+        "kind": TAIL_PAGE_PROOF,
+        "page": page,
+        "asset": asset,
+        "dpi": _DPI,
+        "source_png_sha256": _sha256(png),
+        "fragment_sha256": _sha256(fragment),
+        "anchor": {"offset": offset, "last_block_page": last_block_page, "markdown_sha256": _sha256(markdown)},
+    }
+    return FrontMatterRecovery(proof, asset, png, offset, fragment)

@@ -830,7 +830,8 @@
             </div>
           </div>
           <div class="queue-notes">
-            <label class="recovery-option" id="autoRecoverOption" hidden><input type="checkbox" id="autoRecover">新批次异常时自动修复或重转一次</label>
+            <label class="recovery-option" id="autoRecoverOption" hidden><input type="checkbox" id="autoRecover">转换结束后自动处理可恢复的异常一次（PDF 仅核查异常页）</label>
+            <p class="queue-status" id="recoverySelectionHint" hidden>请勾选当前列表中可处理的异常书目，或清除勾选后处理当前列表。</p>
             <p class="queue-status" id="queueStatus" role="status">选择电子书后即可提交。</p>
             <p class="queue-status" id="resumeBlockReason" hidden></p>
             <p class="queue-status" id="pageRepairBlockReason" hidden></p>
@@ -838,7 +839,7 @@
           </div>
           <div class="recovery-summary" id="recoverySummary" hidden>
             <span role="status" id="recoveryStatus"></span>
-            <button type="button" id="cancelRecovery" hidden>撤回所选这本</button>
+            <button type="button" id="cancelRecovery" hidden>撤回所选书目的排队请求</button>
           </div>
         </section>
         <section class="task-section" id="taskSection" aria-label="任务列表">
@@ -937,13 +938,16 @@
               <p id="pageRepairRestored" hidden></p>
               <p id="pageRepairBlanks" hidden></p>
               <p id="pageRepairResolved" hidden></p>
+              <p id="pageRepairUnresolved" hidden></p>
               <p id="pageRepairId" hidden></p>
               <p id="pageRepairReason" hidden></p>
+              <p id="pageRepairReviewPath" hidden></p>
               <div class="icon-tooltip action-tooltip" hidden>
                 <button class="icon-button page-repair-action" id="detailPageRepairButton" type="button" aria-describedby="pageRepairReason" hidden></button>
                 <span class="icon-tooltip-label" aria-hidden="true"></span>
               </div>
-              <button class="button small" id="stopPageRepairButton" type="button" hidden>请求安全停止</button>
+              <button class="button small" id="stopPageRepairButton" type="button" aria-describedby="pageRepairStopHint" hidden>请求停止这本书的异常页处理</button>
+              <p id="pageRepairStopHint" role="status" hidden></p>
               <a id="pageRepairReportLink" target="_blank" rel="noopener" hidden>打开候选结果独立验收报告</a>
             </section>
             <dl class="detail-grid" id="detailFields" hidden></dl>
@@ -1032,8 +1036,9 @@
     <div class="modal-content">
       <p id="recoverBooksScope"></p>
       <ul class="book-plan" id="recoverBooksList"></ul>
-      <label class="recovery-option" id="retryAfterRepairOption"><input id="retryAfterRepair" type="checkbox" checked>核查后仍待复核时，用 MinerU Basic 整本重转一次</label>
-      <p>整本重转从头开始。原报告可在这本书的「输出文件」查看。保持本机服务运行，关闭页面后也会继续处理。</p>
+      <p id="recoveryRepairHint" hidden>PDF 只核查所列异常页，随后对整本候选结果做独立验收。仍异常时保留报告供复核，不会自动整本重转。</p>
+      <p>原报告可在这本书的「输出文件」查看。保持本机服务运行，关闭页面后也会继续处理。</p>
+      <p>等待中的书目可撤回排队。正在核查的 PDF 可在文件详情请求停止，已保存的页面证据可在继续时复核。</p>
       <p class="cleanup-feedback" id="recoveryChanged" role="status" hidden>任务状态已更新，请关闭后重新选择。</p>
     </div>
     <form method="dialog" class="confirm-actions">
@@ -1046,7 +1051,7 @@
     <div class="modal-content">
       <p id="resumeBatchScope"></p>
       <ul class="book-plan" id="resumeBatchList"></ul>
-      <p>续跑沿用原转换设置。单本核查或重转请返回书目行操作。</p>
+      <p>续跑沿用原转换设置。单本异常页核查入口在书目行，PDF 整本重转入口在文件详情。</p>
       <p class="cleanup-feedback" id="resumeBatchChanged" role="status" hidden></p>
     </div>
     <form method="dialog" class="confirm-actions">

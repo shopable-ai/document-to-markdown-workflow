@@ -1,6 +1,6 @@
 contract: workflow-a-production-runtime-context
 id: workflow-a-production-runtime-context
-version: 1.12.0
+version: 1.14.0
 human_reference: contracts/CONTRACTS.md#contract-workflow-a-production-runtime-context
 lifecycle_status: active
 status: active
@@ -66,6 +66,7 @@ execution:
         executable_resolution: [--mineru-kit, WORKFLOW_MINERU_KIT, PATH, unique-workspace-environment]
         version_check: verify-local-installation-before-dispatch
         dependencies: [pandoc, pdfinfo, pdftotext, pdftoppm]
+        large_pdf_metadata: use-local-pinned-pdfium-on-the-512-MiB-metadata-error-when-the-kit-python-is-available
         parse_profile: {tier: flash, ocr_mode: auto, offline: true}
         tier_override: {flag: '--mineru-tier', choices: [flash, basic], retained_on_resume: true}
         preview_book_retry:
@@ -102,11 +103,12 @@ execution:
         entrypoint: POST /api/preview/recover-books
         withdraw: POST /api/preview/cancel-recovery
         scope: latest-failed-or-needs-review-source-ids
-        persistence: request-id-and-per-source-plan-in-preview-state
+        persistence: durable-request-id-history-and-per-source-plan-in-preview-state
+        confirmation: bind-reported-physical-pages-and-local-review-receipt-digest-at-enqueue
         dispatch: share-submission-order-with-new-batches-and-wait-for-stopped-writers
         page_checks: parallel-across-distinct-collections-up-to-selected-book-jobs
-        retry_after_repair: optional-single-whole-book-retry-if-independent-result-still-needs-review
-        retries: group-by-engine-and-mineru-tier-up-to-selected-book-jobs
+        pdf_recovery: target-reported-pages-only-with-explicit-single-book-action-for-full-retry
+        other_ebook_retries: group-by-engine-up-to-selected-book-jobs
         history: new-task-id-per-retry-with-link-to-prior-task-and-preserved-reports
       interrupted_stage_cleanup:
         trigger: managed-resume-with-verified-batch-and-attempt-ownership
@@ -124,11 +126,28 @@ execution:
         eligibility: stopped-latest-attempt-with-verified-whole-book-base-and-live-source
         ownership: [source-sha256, base-task-id, base-run-id, base-archive-sha256, repair-id]
         checkpoints: atomic-per-page-with-verified-source-evidence
+        restart: persist-stop-before-acknowledgment-and-replay-intact-terminal-candidate-before-rebuilding
         candidate: <preview-batch-output>/page-repairs/<task-id>/<repair-id>
         supported_dispositions:
           - verified-wiley-download-watermark
           - press-blank-with-matching-interior-crop-and-trim-boxes
           - source-render-and-native-text-with-verified-front-matter-insertion
+          - source-image-at-verified-standalone-markdown-tail
+          - local-visual-review-of-noncontent-or-source-image-insertion
+        automatic_tail_source_image:
+          precedence: bound-local-visual-review-first-then-existing-proofs
+          requires: [suspicious-empty-page, complete-matching-physical-sequence, page-after-last-middle-block, visible-source-render]
+          placement: append-at-original-archive-markdown-eof-in-physical-page-order-without-conflicting-with-registered-offsets
+          markdown_guard: [pandoc-gfm-structure-preserves-base-blocks-and-adds-only-a-standalone-image, refuse-raw-markup]
+          independent_replay: recheck-physical-anchor-source-render-and-ordered-standalone-image-suffix-in-final-projection
+          outcome: retain-source-image-only-without-blank-classification-or-text-recovery
+          proof_version: mineru-page-repair-v3-with-read-compatibility-for-v1-and-v2
+        visual_review_receipt:
+          registration: <state-dir>/page-reviews/<task-id>.json
+          binding: [source-sha256, base-archive-sha256, base-index-sha256, physical-page, source-render-sha256]
+          confirmation: explicit-page-repair-uses-new-candidate-when-the-receipt-changes
+          validation: require-local-receipt-and-replay-source-render-and-reader-projection
+          placement: nondecreasing-markdown-offsets-in-physical-page-order-with-shared-boundaries-allowed
         unresolved_content: needs-review
         acceptance: independent-whole-book-validation-of-unchanged-raw-zip-and-reader-projection-with-source-replay
         publish_scope: preview-single-book

@@ -1092,7 +1092,7 @@ def test_mineru_attempt_summary_distinguishes_rechecks_and_failed_conversions(su
     assert first["dispatched_at"] is second["dispatched_at"] is None
 
 
-def test_recovery_groups_basic_retries_and_respects_prior_queue(submitted_books, monkeypatch):
+def test_unrepairable_pdfs_do_not_queue_whole_book_retries(submitted_books, monkeypatch):
     app, owner, books, artifacts, _, snapshot = submitted_books
     app.concurrency_policy.update(max=2, recommended=2)
     results = app.root(owner) / "results.json"
@@ -1110,31 +1110,21 @@ def test_recovery_groups_basic_retries_and_respects_prior_queue(submitted_books,
     other = app.import_file("next.pdf", io.BytesIO(b"%PDF-next"), 9)["file"]
     app.start({"ids": [other["id"]]})
     request = {"ids": [book["id"] for book in books], "request_id": "a" * 32, "book_jobs": 2}
-    state = app.recover_books(request)
-    assert app.recover_books(request) == state
-    assert all(task["recovery"]["phase"] == "waiting" for task in state["batches"][0]["tasks"])
-    with pytest.raises(server.APIError, match="撤回"):
-        app.delete_book({"id": books[0]["id"]})
+    with pytest.raises(server.APIError, match="缺少可安全处理的异常页或原转换包"):
+        app.recover_books(request)
     app.dispatch_next_batch()
     assert not launched
     snapshot.update(status="needs-review", active=False)
     app.dispatch_next_batch()
     assert launched[0]["files"][0]["id"] == other["id"]
     app.dispatch_next_batch()
-    assert len(launched) == 2
-    retry = launched[1]
-    assert retry["mineru_tier"] == "basic" and retry["book_jobs"] == 2
-    assert [file["retry_of"] for file in retry["files"]] == request["ids"]
-    for previous, current in zip(books, retry["files"]):
-        assert app.retries()[previous["id"]] == current["id"]
-        assert app.source(current).read_bytes() == app.source(previous).read_bytes()
+    assert len(launched) == 1
+    assert not app.retries()
     assert not app.pending_recoveries()
-    assert app.recover_books(request) == app.state()
-    assert len(launched) == 2
 
 
 @pytest.mark.parametrize("fallback", [False, True])
-def test_recovery_page_check_precedes_optional_single_retry(submitted_books, monkeypatch, fallback):
+def test_recovery_page_check_never_dispatches_implicit_whole_book_retry(submitted_books, monkeypatch, fallback):
     from adapters import repair_mineru_pages
 
     app, owner, (book, sibling), ((base, _), _), _, _ = submitted_books
@@ -1162,7 +1152,7 @@ def test_recovery_page_check_precedes_optional_single_retry(submitted_books, mon
     monkeypatch.setattr(app, "launch", launched.append)
     request = {"ids": [book["id"], sibling["id"]], "request_id": "f" * 32, "retry_after_repair": fallback}
     app.recover_books(request)
-    app.cancel_recovery({**request, "ids": [sibling["id"]]})
+    assert set(app.pending_recoveries()) == {book["id"]}
     app.dispatch_next_batch()
     assert repaired.wait(5)
     assert app.pending_recoveries()[book["id"]]["phase"] == "repairing"
@@ -1181,11 +1171,61 @@ def test_recovery_page_check_precedes_optional_single_retry(submitted_books, mon
     assert done.wait(5)
     for _ in range(3):
         app.dispatch_next_batch()
-    assert len(launched) == 1 + int(fallback)
-    if fallback:
-        assert launched[0]["retry_of"] == book["id"] and launched[0]["mineru_tier"] == "basic"
+    assert len(launched) == 1
     assert launched[-1]["files"][0]["id"] == other["id"]
-    assert not app.pending_recoveries() and sibling["id"] not in app.retries()
+    assert not app.pending_recoveries() and not app.retries()
+
+
+def test_recovery_receipt_changes_and_delayed_duplicates_survive_restart(submitted_books, monkeypatch):
+    app, _, (book, _), ((base, _), _), _, _ = submitted_books
+    task_id = book["id"]
+    path = base / server.REPORT
+    report = json.loads(path.read_bytes())
+    archive_hash = hashlib.sha256((base / "evidence/raw.zip").read_bytes()).hexdigest()
+    report.update(archive_sha256=archive_hash, physical_page_count=1, selected_pages=[1],
+                  failures=[{"code": "suspicious-empty-page", "page": 1}],
+                  checks={"middle_json_physical_sequence": True, "source_sha256_still_matches": True,
+                          "empty_middle_pages_checked_against_source": False})
+    path.write_text(json.dumps(report))
+    review_path = app.state_dir / "page-reviews" / f"{task_id}.json"
+    review_path.parent.mkdir()
+    receipt = {"method": "visual-inspection", "source_sha256": book["sha256"], "archive_sha256": archive_hash,
+               "index_sha256": hashlib.sha256((base / server.INDEX).read_bytes()).hexdigest(), "pages": {
+                   "1": {"action": "omit-noncontent", "note": "Reviewed mark.", "png_sha256": "1" * 64}}}
+    first = {"ids": [task_id], "request_id": "a" * 32}
+    second = {"ids": [task_id], "request_id": "b" * 32}
+    app.recover_books(first)
+    review_path.write_text(json.dumps(receipt))
+    started = []
+    monkeypatch.setattr(app, "launch_page_repair", lambda *args: started.append(args))
+    app.dispatch_next_batch()
+    assert not started and app.data["recoveries"][task_id]["phase"] == "blocked"
+    assert "复核记录已更改" in app.data["recoveries"][task_id]["reason"]
+
+    review_path.write_text("invalid")
+    task = app.state()["batches"][0]["tasks"][0]
+    assert not task["page_repair"]["can_start"]
+    assert task["page_repair"]["review_path"] == str(review_path)
+    assert "无法核验本机复核记录" in task["page_recovery_block_reason"]
+    with monkeypatch.context() as patch:
+        def unreadable(*_args):
+            raise PermissionError
+
+        patch.setattr(app, "page_review_bytes", unreadable)
+        assert len(app.state()["batches"][0]["tasks"]) == 2
+        with pytest.raises(server.APIError, match="无法核验本机复核记录"):
+            app.recover_books(second)
+
+    review_path.write_text(json.dumps(receipt))
+    app.recover_books(second)
+    app.dispatch_next_batch()
+    assert len(started) == 1
+    latest = app.data["recoveries"][task_id]
+    app.save(recoveries={task_id: {**latest, "phase": "blocked"}})
+    restarted = server.Preview(app.state_dir, app.output_root)
+    assert restarted.recover_books(first) == restarted.state()
+    assert restarted.data["recoveries"][task_id]["request_id"] == second["request_id"]
+    assert not restarted.pending_recoveries()
 
 
 def test_retry_history_skips_deleted_intermediate_attempt(submitted_books):
@@ -1229,7 +1269,9 @@ def test_page_repair_http_deduplicates_and_resumes_the_same_candidate(submitted_
     runs = []
     finished = Event()
 
-    def worker(*, source, base, candidate, pages, source_sha256, repair_id, task_id, run_id, cancelled, progress):
+    def worker(*, source, base, candidate, pages, source_sha256, repair_id, task_id, run_id, cancelled, progress,
+               review_receipt):
+        assert review_receipt is None
         runs.append((repair_id, candidate, pages, task_id, run_id))
         progress("running", pages, pages)
         checked.set()
@@ -1289,6 +1331,9 @@ def test_page_repair_http_deduplicates_and_resumes_the_same_candidate(submitted_
             post("retry-book")
         assert blocked.value.code == 409
         post("cancel-page-repair")
+        restarted = server.Preview(app.state_dir, app.output_root)
+        assert restarted.page_repair_record(book["id"])["stop_requested"] is True
+        assert repair_task(restarted.state())["page_repair"]["status"] == "interrupted"
         stop_requested.set()
         assert finished.wait(5)
         assert repair_task(app.state())["page_repair"]["status"] == "interrupted"

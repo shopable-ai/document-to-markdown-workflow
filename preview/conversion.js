@@ -128,7 +128,7 @@ const navIcons = { home: "home", new: "plusSquare", tasks: "layers", outputs: "f
 for (const [nav, name] of Object.entries(navIcons)) $("[data-nav=" + nav + "] .nav-icon").innerHTML = icon(name);
 $("[data-view=preview] .tab-icon").innerHTML = icon("eye", 16);
 $("[data-view=source] .tab-icon").innerHTML = icon("code", 16);
-$("#downloadZipButton").innerHTML = icon("download", 16) + '<span id="zipLabel">导出 ZIP</span>';
+$("#downloadZipButton").innerHTML = icon("download", 16) + '<span id="zipLabel">下载 ZIP</span>';
 $("#openDirectoryButton").innerHTML = icon("folder", 16) + "打开结果目录";
 
 const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]);
@@ -169,31 +169,57 @@ const checkedFor = (task) => task.status === "pending" ? state.checked : exportC
 const hasResultDirectory = (task) => !!task?.package_path && resultStatuses.has(task.status);
 const canOpenDirectory = (task) => state.online && !state.busy && hasResultDirectory(task);
 const statusText = (status) => labels[status] || labels.unknown;
-const resumeHint = "只续跑这本书，沿用原任务和转换设置。";
+const resumeHint = "只续跑这本书，沿用原任务 ID 和转换设置。";
 const bookRetryHint = (task) => (isPdfTask(task) ? "从第 1 页重新解析整本 PDF。" : "单独重新转换这本书。") +
   (task.report ? "保留原结果和验收报告。" : "新建任务并保留本次记录。");
 const pageRepairFor = (task) => isPdfTask(task) ? task.page_repair : null;
 const pageRepairActive = (repair) => repair?.status === "running" || repair?.status === "validating";
+const pageRepairInProgress = (task) => pageRepairActive(pageRepairFor(task)) ||
+  (isPdfTask(task) && recoveryQueued(task) && task.recovery.action === "repair" && task.recovery.phase !== "retry");
+const hasRepairTargetPages = (repair) => Array.isArray(repair?.pages) && repair.pages.length > 0 &&
+  repair.pages.every(page => isCount(page) && page > 0);
+const repairUnavailableLabel = "查看异常页无法处理的原因";
+const stopRequested = new Set();
 const recoveryQueued = (task) => ["waiting", "retry", "repairing"].includes(task?.recovery?.phase);
-const canRecover = (task) => state.snapshot.capabilities?.recovery_queue &&
-  ["retry", "repair"].includes(task?.recovery_action) && taskGroup(task) === "review";
+const pdfPageRecoveryOnly = () => state.snapshot.capabilities?.pdf_page_recovery_only === true;
+const canRecover = (task) => !!task && state.snapshot.capabilities?.recovery_queue && !task.recovery_hold && taskGroup(task) === "review" &&
+  (isPdfTask(task) ? pdfPageRecoveryOnly() && task.recovery_action === "repair" && !task.page_recovery_block_reason &&
+    hasRepairTargetPages(pageRepairFor(task)) && !pageRepairActive(pageRepairFor(task)) : task.recovery_action === "retry");
 const retryOrigin = (task) => task.retry_of || task.batch?.retry_of;
 const pageRepairAction = (repair) => repair?.status === "interrupted" ? "继续处理异常页" :
   repair?.status === "failed" ? "重试处理异常页" : "处理异常页";
-const pageRepairProgress = (repair) => "已核查 " + repair.checked_pages.length + " / " + repair.pages.length + " 页";
-const pageRepairScope = (repair) => "PDF 物理页 " + (repair.pages.join("、") || "未提供") +
-  "。复用已有读者稿 " + repair.reused_pages + " 页。";
+const pageRepairChecked = (repair) => new Set((repair.checked_pages ?? []).filter(page => repair.pages.includes(page))).size;
+const pageRepairProgress = (repair) => {
+  const checked = pageRepairChecked(repair);
+  return "目标 " + repair.pages.length + " 页 · " + (checked ? "已核查 " + checked + " 页" : "尚未核查目标页");
+};
+const pageRepairScope = (repair) => "目标 " + repair.pages.length + " 页（PDF 物理页 " + repair.pages.join("、") + "）。" +
+  (isCount(repair.reused_pages) ? "复用已有读者稿 " + repair.reused_pages + " 页。" : "");
+
+function pageRecoveryUnavailable(task) {
+  if (offlineFile || !isPdfTask(task) || task?.recovery_hold || recoveryQueued(task) ||
+      !["needs-review", "failed"].includes(task.status)) return "";
+  const repair = pageRepairFor(task);
+  if (pageRepairActive(repair)) return "";
+  if (task.page_recovery_block_reason) return task.page_recovery_block_reason;
+  if (!hasRepairTargetPages(repair) || (state.snapshot.capabilities?.recovery_queue && task.recovery_action !== "repair")) {
+    return repair?.reason || "当前记录没有可安全处理的异常页范围。请查看本书的状态说明或验收报告。";
+  }
+  return "";
+}
 
 function pageRepairBlockReason(task) {
   const repair = pageRepairFor(task);
+  const unavailable = pageRecoveryUnavailable(task);
+  if (unavailable) return unavailable;
   if (!state.online) return "请等待本机服务恢复连接。";
   if (state.busy) return "正在处理请求。";
-  if (!repair) return "所选记录没有可核查的异常页范围。";
+  if (!hasRepairTargetPages(repair)) return "所选记录没有可核查的异常页范围。";
   if (pageRepairActive(repair)) return pageRepairLabels[repair.status] + "。";
   if (state.tasks.some(recoveryQueued)) return "修复任务已排队，可在「进行中」查看。";
   if (state.snapshot.batches.some(batch => activeStatuses.has(batch.status))) return "批次运行中，结束后可手动核查。";
   if (state.snapshot.page_repair_active) return "已有异常页正在核查，请等待完成或停止。";
-  if (!repair.can_start || !repair.pages.length) return repair.reason || "当前记录暂不可提交异常页处理。";
+  if (!repair.can_start) return repair.reason || "当前记录暂不可提交异常页处理。";
   return "";
 }
 
@@ -218,48 +244,65 @@ function renderPageRepairButton(button, hidden, repair, reason) {
 
 function renderPageRepair(task) {
   const repair = pageRepairFor(task);
+  const hasPages = hasRepairTargetPages(repair);
   const active = pageRepairActive(repair);
+  const unavailable = pageRecoveryUnavailable(task);
   const reason = pageRepairBlockReason(task);
   const top = $("#pageRepairButton");
   const queued = recoveryQueued(task);
-  const hideManual = queued || (canRecover(task) && !!reason);
-  const showTop = repair ? repair.status !== "passed" : isPdfTask(task) && task.report && task.status !== "passed";
-  renderPageRepairButton(top, offlineFile || hideManual || !showTop, repair, reason);
+  const hideManual = task?.recovery_hold || queued || (canRecover(task) && !!reason);
+  renderPageRepairButton(top, offlineFile || hideManual || !hasPages || !!unavailable || repair.status === "passed", repair, reason);
   $("#pageRepairBlockReason").hidden = top.hidden || !reason;
   setText("#pageRepairBlockReason", reason);
 
-  $("#pageRepairDetails").hidden = !repair;
+  $("#pageRepairDetails").hidden = !repair && !unavailable;
   const report = $("#pageRepairReportLink");
   report.hidden = !state.online || !repair?.report || repair.status === "passed";
   if (report.hidden) report.removeAttribute("href");
   else report.href = taskUrl(task, "page-repair-report");
-  renderPageRepairButton($("#detailPageRepairButton"), hideManual || !repair?.can_start || active, repair, reason);
-  if (!repair) return;
-  setText("#pageRepairProgress", pageRepairLabels[repair.status] + " · " + pageRepairProgress(repair));
-  setText("#pageRepairScope", pageRepairScope(repair));
-  $("#pageRepairRunningHint").hidden = repair.status !== "running";
-  const restored = repair.restored_pages ?? [];
-  const blanks = repair.blank_pages ?? [];
-  const otherResolved = repair.resolved_pages.filter((page) => !restored.includes(page) && !blanks.includes(page));
+  renderPageRepairButton($("#detailPageRepairButton"), hideManual || !repair?.can_start || active || !!unavailable, repair, reason);
+  const info = hasPages ? [pageRepairLabels[repair.status], repair.status !== "ready" && pageRepairProgress(repair)].filter(Boolean).join(" · ") : "";
+  setText("#pageRepairProgress", info);
+  $("#pageRepairProgress").hidden = !info;
+  setText("#pageRepairScope", hasPages ? pageRepairScope(repair) : "");
+  $("#pageRepairScope").hidden = !hasPages;
+  $("#pageRepairRunningHint").hidden = repair?.status !== "running";
+  const restored = repair?.restored_pages ?? [];
+  const blanks = repair?.blank_pages ?? [];
+  const otherResolved = (repair?.resolved_pages ?? []).filter((page) => !restored.includes(page) && !blanks.includes(page));
   $("#pageRepairRestored").hidden = !restored.length;
   setText("#pageRepairRestored", "已补回内容的物理页 " + restored.join("、"));
   $("#pageRepairBlanks").hidden = !blanks.length;
   setText("#pageRepairBlanks", "已确认空白或仅含印刷标记的物理页 " + blanks.join("、"));
   $("#pageRepairResolved").hidden = !otherResolved.length;
   setText("#pageRepairResolved", "已处理的物理页 " + otherResolved.join("、"));
-  $("#pageRepairId").hidden = !repair.id;
-  setText("#pageRepairId", "异常页处理记录 " + (repair.id || ""));
-  const detailReason = repair.reason || (!active && !hideManual && !repair.can_start && repair.status !== "passed" ? reason : "");
+  const unresolved = repair?.unresolved_pages ?? [];
+  $("#pageRepairUnresolved").hidden = !unresolved.length;
+  setText("#pageRepairUnresolved", "待复核的原 PDF 物理页 " + unresolved.join("、"));
+  $("#pageRepairId").hidden = !repair?.id;
+  setText("#pageRepairId", "异常页处理记录 " + (repair?.id || ""));
+  const detailReason = unavailable || repair?.reason || (repair && !active && !hideManual && !repair.can_start && repair.status !== "passed" ? reason : "");
   $("#pageRepairReason").hidden = !detailReason;
   setText("#pageRepairReason", detailReason);
+  $("#pageRepairReviewPath").hidden = !repair?.review_path;
+  setText("#pageRepairReviewPath", repair?.review_path ? "核对原 PDF 后，将复核结果登记到 " + repair.review_path + "，刷新后继续处理。" : "");
   $("#stopPageRepairButton").hidden = !active;
-  $("#stopPageRepairButton").disabled = !state.online || state.busy;
+  const stopping = active && stopRequested.has(task.id);
+  $("#stopPageRepairButton").disabled = !state.online || state.busy || stopping;
+  setText("#stopPageRepairButton", stopping ? "已请求停止" : "请求停止这本书的异常页处理");
+  $("#pageRepairStopHint").hidden = !active;
+  setText("#pageRepairStopHint", stopping ? "等待安全停止。已保存的页面证据可在继续时复核。" :
+    "停止只作用于这本书。已保存的页面证据可在继续时复核。");
+}
+
+function canResumeOriginalTask(task) {
+  return task?.batch?.tasks.length === 1 && task.batch.can_resume && !task.batch.resume_blocked_by_deletion && !hasResultDirectory(task);
 }
 
 function recoveryAction(task) {
   if (offlineFile || !task || taskGroup(task) !== "review" || task.status === "cleanup-pending") return null;
   if (task.can_retry) return "retry";
-  if (task.batch?.tasks.length === 1 && task.batch.can_resume && !task.batch.resume_blocked_by_deletion && !hasResultDirectory(task)) return "resume";
+  if (canResumeOriginalTask(task)) return "resume";
   return null;
 }
 
@@ -299,7 +342,7 @@ function renderDetailRecovery(task, blocked) {
   if (action === "retry" && isPdfTask(task)) button.setAttribute("aria-haspopup", "dialog");
   else button.removeAttribute("aria-haspopup");
   if (action) {
-    const label = action === "retry" ? (isPdfTask(task) ? "整本重转这本 PDF" : "重新转换这本书") : "续跑这本书";
+    const label = action === "retry" ? (isPdfTask(task) ? "整本重转这本 PDF" : "重新转换这本书") : "续跑原任务";
     const glyph = action === "retry" ? "refresh" : "play";
     if (button.dataset.icon !== glyph) {
       button.dataset.icon = glyph;
@@ -433,6 +476,13 @@ function taskProgressFraction(task) {
 }
 
 function pageProgress(task) {
+  if (pageRepairInProgress(task)) {
+    const repair = pageRepairFor(task);
+    const checked = hasRepairTargetPages(repair) ? pageRepairChecked(repair) : 0;
+    const count = checked ? "已核查 " + checked + " 页" : hasRepairTargetPages(repair) ? "目标 " + repair.pages.length + " 页" : "异常页";
+    const fill = checked ? '<span style="width:' + (checked * 100 / repair.pages.length) + '%"></span>' : "";
+    return statusBadge(task) + '<span class="page-count">' + count + '</span><span class="page-track" aria-hidden="true">' + fill + '</span>';
+  }
   const known = parsedPageCount(task);
   const pages = known ?? (isCount(task.pages) && task.pages > 0 ? "— / " + task.pages + " " + unitLabel(task) : "—");
   const count = '<span class="page-count">' + pages + '</span>';
@@ -649,7 +699,7 @@ function recoveryTaskNote(task) {
   if (!entry) return "";
   if (entry.phase === "blocked") return entry.reason;
   if (entry.phase === "retry") return "异常页仍待复核，等待整本重转";
-  if (entry.phase === "waiting") return entry.action === "repair" ? "等待核查异常页" : "等待整本重转";
+  if (entry.phase === "waiting") return "已提交 · " + (entry.action === "repair" ? "等待核查异常页" : isPdfTask(task) ? "等待整本重转" : "等待重新转换");
   if (entry.phase === "done" && retryOrigin(task) && taskGroup(task) === "processing") {
     return entry.tier === "basic" ? "整本重转 · MinerU Basic" : "整本重转 · 本次进度";
   }
@@ -671,7 +721,10 @@ function renderRecoverySummary(enabled) {
   const passed = tasks.filter(task => task.status === "passed").length;
   const cancelled = tasks.filter(task => task.recovery.phase === "cancelled" || task.status === "cancelled").length;
   const remaining = tasks.length - active.length - passed - cancelled;
-  const summary = [active.length ? "一次性修复" : "上次修复已结束", "通过 " + passed + " / " + tasks.length + " 本"];
+  const passedCount = active.some(pageRepairInProgress) ? "验收通过 " + passed + " 本，共提交 " + tasks.length + " 本" :
+    "通过 " + passed + " / " + tasks.length + " 本";
+  const phase = !active.length ? "上次修复已结束" : active.length === waiting.length ? "已提交异常处理" : "正在处理异常";
+  const summary = [phase, passedCount];
   if (active.length > waiting.length) summary.push("处理中 " + (active.length - waiting.length) + " 本");
   if (waiting.length) summary.push("排队 " + waiting.length + " 本");
   if (remaining) summary.push("仍异常 " + remaining + " 本，请到「异常」查看");
@@ -680,13 +733,18 @@ function renderRecoverySummary(enabled) {
   const title = active.length ? "修复剩余 " + active.length + " 本" : "修复结束，已通过 " + passed + "/" + tasks.length;
   document.title = title + " · " + workbenchTitle;
   const withdraw = $("#cancelRecovery");
-  withdraw.hidden = !waiting.includes(selectedTask());
+  withdraw.hidden = !waiting.includes(selectedTask()) || !recoveryQueued(selectedTask()) || pageRepairActive(pageRepairFor(selectedTask()));
   withdraw.disabled = !enabled;
 }
 
 function recoveryScope(task) {
-  return JSON.stringify([task.id, task.recovery_action, task.retry_tier, task.page_repair?.pages]);
+  const repair = pageRepairFor(task);
+  return JSON.stringify([task.id, task.recovery_action, repair?.status, repair?.pages, repair?.reused_pages, repair?.review_receipt_sha256]);
 }
+
+const recoverySelectionCount = () => exportChecked.size + state.checked.size;
+const automaticRecoveryAllowed = (tasks) => state.snapshot.capabilities?.recovery_queue && tasks.length &&
+  (pdfPageRecoveryOnly() || tasks.every(task => !isPdfTask(task)));
 
 function renderRecoveryControls(enabled) {
   const supported = state.snapshot.capabilities?.recovery_queue;
@@ -695,12 +753,14 @@ function renderRecoveryControls(enabled) {
   const button = $("#recoverBooksButton");
   button.hidden = !visible.length;
   button.disabled = !enabled || !targets.length;
-  const selected = targets.some(task => exportChecked.has(task.id));
-  const scope = targets.length ? (selected ? "已选 " : "列表内 ") + targets.length + " 本" : "请勾选异常书目";
+  const checked = recoverySelectionCount();
+  const scope = checked ? "已勾选 " + checked + " 本 · 可处理 " + targets.length + " 本" : "列表内 " + targets.length + " 本";
   setText("#recoverBooksButton", "一次性修复 · " + scope);
+  $("#recoverySelectionHint").hidden = !visible.length || !checked || !!targets.length;
   for (const action of $$("[data-recover-row]", $("#taskRows"))) action.disabled = !enabled;
-  $("#autoRecoverOption").hidden = !supported || !state.snapshot.pending.length;
-  $("#autoRecover").disabled = !enabled;
+  const autoAllowed = automaticRecoveryAllowed(chosenPending().length ? chosenPending() : state.snapshot.pending);
+  $("#autoRecoverOption").hidden = !autoAllowed;
+  $("#autoRecover").disabled = !enabled || !autoAllowed;
   if (recoverDialog.open) {
     const current = new Set(visible.map(recoveryScope));
     const changed = recoveryPlan.some(task => !current.has(recoveryScope(task)));
@@ -716,17 +776,20 @@ function requestRecovery(taskId) {
   recoveryPlan = taskId ? visible.filter(task => task.id === taskId) : recoveryTargets(visible);
   if (!recoveryPlan.length) return;
   const count = recoveryPlan.filter(task => task.recovery_action === "repair").length;
+  const retries = recoveryPlan.length - count;
   const limit = Number(bookJobs.value) || 1;
-  const scope = recoveryPlan.some(task => exportChecked.has(task.id)) ? "已勾选" : "当前列表可处理";
+  const checked = recoverySelectionCount();
+  const scope = checked ? "已勾选 " + checked + " 本，其中当前列表可处理 " + recoveryPlan.length + " 本。" :
+    "当前列表可处理 " + recoveryPlan.length + " 本。";
+  const actions = [count && "PDF 异常页核查 " + count + " 本", retries && "其他格式重新转换 " + retries + " 本"].filter(Boolean).join("，");
   setText("#recoverBooksTitle", taskId ? (count ? "修复这本书" : "重转这本书") : "一次性修复");
-  setText("#recoverBooksScope", taskId ? "只处理下方这本书。" : scope + " " + recoveryPlan.length + " 本，核查异常页 " + count + " 本，直接重转 " +
-    (recoveryPlan.length - count) + " 本。最多同时处理 " + Math.min(limit, recoveryPlan.length) + " 本。");
+  setText("#recoverBooksScope", taskId ? "只处理下方这本书。" : scope + actions + "。最多同时处理 " + Math.min(limit, recoveryPlan.length) + " 本。");
   $("#recoverBooksList").innerHTML = recoveryPlan.map(task => {
-    const action = task.recovery_action === "repair" ? "核查第 " + task.page_repair.pages.join("、") + " 页"
-      : task.retry_tier === "basic" ? "整本重转 · MinerU Basic" : "整本重转";
+    const repair = pageRepairFor(task);
+    const action = isPdfTask(task) ? pageRepairScope(repair) : "重新转换这本书";
     return "<li><strong>" + escapeHtml(task.name) + "</strong><span>" + escapeHtml(action) + "</span></li>";
   }).join("");
-  $("#retryAfterRepairOption").hidden = !count;
+  $("#recoveryRepairHint").hidden = !count;
   recoveryDialogTaskId = taskId ?? null;
   recoverDialog.returnValue = "";
   recoverDialog.showModal();
@@ -742,14 +805,11 @@ recoverDialog.addEventListener("close", () => {
   (trigger && !trigger.hidden && !trigger.disabled ? trigger : row || $("#detailHeading")).focus({ preventScroll: true });
 });
 
-$("#confirmRecoverBooks").addEventListener("click", () => {
-  if (!recoverDialog.open || $("#confirmRecoverBooks").disabled || !state.online || state.busy) return;
-  const ids = recoveryPlan.map(task => task.id);
+function submitRecovery(ids) {
   const policy = concurrencyPolicy();
   const requestId = crypto.randomUUID().replaceAll("-", "");
   const payload = {ids, request_id: requestId, book_jobs: policy ? preferredBookJobs(policy) : null,
-    retry_after_repair: !$("#retryAfterRepairOption").hidden && $("#retryAfterRepair").checked};
-  recoverDialog.close("submit");
+    retry_after_repair: false};
   $("#detailHeading").focus({ preventScroll: true });
   void mutate(async () => {
     const result = await post("recover-books", payload);
@@ -760,11 +820,18 @@ $("#confirmRecoverBooks").addEventListener("click", () => {
     const skipped = ids.length - accepted.length;
     toast("已加入修复队列 " + accepted.length + " 本，可在「进行中」查看。" + (skipped ? "状态已变化，跳过 " + skipped + " 本。" : ""), skipped > 0);
   });
+}
+
+$("#confirmRecoverBooks").addEventListener("click", () => {
+  if (!recoverDialog.open || $("#confirmRecoverBooks").disabled || !state.online || state.busy) return;
+  const ids = recoveryPlan.map(task => task.id);
+  recoverDialog.close("submit");
+  submitRecovery(ids);
 });
 
 $("#cancelRecovery").addEventListener("click", () => {
   const task = selectedTask();
-  if (!recoveryQueued(task)) return;
+  if (!recoveryQueued(task) || !["waiting", "retry"].includes(task.recovery.phase) || pageRepairActive(pageRepairFor(task))) return;
   void mutate(async () => {
     const result = await post("cancel-recovery", {ids: [task.id], request_id: task.recovery.request_id});
     sync(result, task.id);
@@ -823,7 +890,7 @@ function renderControls() {
   const resumeBlocked = batchResumeBlockReason(task, recoveryBlocked);
   const resume = $("#resumeButton");
   const batchSize = batch?.tasks.length || 0;
-  const label = batchSize > 1 ? "续跑整批 · " + batchSize + " 本" : batchSize ? "续跑本书" : "续跑整批";
+  const label = batchSize > 1 ? "续跑整批 · " + batchSize + " 本" : batchSize ? "续跑原任务" : "续跑整批";
   setText("#resumeButton", label);
   if (batchSize > 1) resume.setAttribute("aria-haspopup", "dialog");
   else resume.removeAttribute("aria-haspopup");
@@ -843,7 +910,7 @@ function renderControls() {
   for (const button of $$("[data-page-repair-row]", $("#taskRows"))) {
     const rowTask = state.tasks.find((item) => item.id === button.dataset.pageRepairRow);
     const reason = pageRepairBlockReason(rowTask);
-    const label = reason ? "查看核查状态" : pageRepairAction(pageRepairFor(rowTask));
+    const label = pageRecoveryUnavailable(rowTask) ? repairUnavailableLabel : reason ? "查看核查状态" : pageRepairAction(pageRepairFor(rowTask));
     if (reason) {
       button.removeAttribute("aria-haspopup");
       button.setAttribute("aria-controls", "pageRepairDetails");
@@ -873,8 +940,7 @@ function renderControls() {
   setText("#exportCount", checkedCount ? "已选 " + checkedCount + " 本" : "");
   $("#openNewWindowButton").disabled = !state.online || !canPreview(task);
   $("#downloadZipButton").disabled = !state.online || !canPreview(task);
-  setText("#zipLabel", task?.reader_revision ? "导出通过版 ZIP" : "导出 ZIP");
-  $("#downloadZipButton").classList.toggle("primary", !exportAvailable());
+  setText("#zipLabel", task?.reader_revision ? "下载通过版 ZIP" : "下载 ZIP");
   if (task?.reader_revision) setText("#resultNote", "结果目录和批量导出使用通过版。");
   else if (!offlineFile) setText("#resultNote", exportAvailable()
     ? "勾选已验收的电子书，即可从列表批量导出。" : "独立验收通过后即可预览 Markdown 和导出读者 ZIP。");
@@ -916,8 +982,10 @@ function renderControls() {
     const liveNote = liveSummary && (runningTask.substage || isCount(runningTask.eta_seconds) || isCount(runningTask.estimated_pages))
       ? "正在处理《" + runningTask.name + "》：" + liveSummary : "";
     const queuedNote = waitingCount ? "待派发 " + waitingCount + " 本" : "";
-    setText("#queueStatus", [batchLabel, "通过 " + passed + " / " + displayedBatch.tasks.length + " 本",
-      concurrency, queuedNote, phase, displayedBatch.auto_recover ? "已开启自动修复和重试" : "",
+    const batchCounts = displayedBatch.tasks.some(pageRepairInProgress) ? "原批次验收通过 " + passed + " 本，共 " + displayedBatch.tasks.length + " 本" :
+      "通过 " + passed + " / " + displayedBatch.tasks.length + " 本";
+    setText("#queueStatus", [batchLabel, batchCounts,
+      concurrency, queuedNote, phase, displayedBatch.auto_recover ? "已开启自动异常处理" : "",
       displayedBatch.reason, resumeNote, liveNote, repairNote].filter(Boolean).join(" · ") + waiting);
   } else {
     const pendingNote = pendingCount ? (selectedCount ? "将提交已勾选的 " + selectedCount + " 本。" : "待提交 " + pendingCount + " 本。") : "选择电子书后即可提交。";
@@ -1003,47 +1071,50 @@ function renderRows() {
         '" title="' + deleteTitle + '" aria-haspopup="dialog" aria-label="' + deleteLabel + '"' + (state.busy ? ' disabled' : '') + '>' + icon("trash", 18) + '</button>';
       const group = taskGroup(task);
       const review = group === "review";
+      const repair = pageRepairFor(task);
+      const repairingPages = pageRepairInProgress(task);
       const activeRunning = task.status === "running" || task.status === "awaiting-validation";
       const progressClass = task.status === "passed" ? " progress-accepted"
+        : repairingPages ? " progress-active"
         : review ? " progress-review"
         : activeRunning ? (" progress-active" + (taskProgressFraction(task) > 0 ? "" : " progress-indeterminate"))
         : "";
-      const progressHint = activeRunning ? taskProgressSummary(task) : "";
+      const progressHint = repairingPages && hasRepairTargetPages(repair) ? pageRepairProgress(repair) : activeRunning ? taskProgressSummary(task) : "";
       const progressTitle = progressHint ? ' title="' + escapeHtml(progressHint) + '"' : "";
       const formatStatus = task.formatting?.status;
       const formatLabel = formatLabels[formatStatus];
-      const repair = pageRepairFor(task);
       const repairStatus = repair && !["ready", "passed"].includes(repair.status) ? pageRepairLabels[repair.status] : "";
+      const unavailable = pageRecoveryUnavailable(task);
       const recoverable = canRecover(task);
       const recovery = recoveryAction(task);
       const recoveryReason = state.online && taskRecoveryWaiting(task) ? recoveryWaitingNote(task) : "";
       const recoveryNoteText = recoveryTaskNote(task);
       const description = [taskStatusLabel(task), repairStatus, formatLabel, recoveryReason, recoveryNoteText].filter(Boolean).join(' · ');
-      const noteText = recoveryNoteText || (repairStatus ? repairStatus + " · " + pageRepairProgress(repair) : review ? rowFailureReason(task) :
+      const noteText = recoveryNoteText || (repairStatus && !unavailable ? repairStatus : review ? rowFailureReason(task) :
         isPdfTask(task) && retryOrigin(task) && group === "processing" ? "整本重转 · 本次进度" : "");
       const note = formatLabel ? '<span class="row-file-note format-status" data-status="' + escapeHtml(formatStatus) + '">' + formatLabel + '</span>' :
         noteText ? '<span class="row-file-note" title="' + escapeHtml(noteText) + '">' + escapeHtml(noteText) + '</span>' : '';
       const recoveryNote = recoveryReason ? '<span class="row-file-note row-recovery-note">' + escapeHtml(recoveryReason) + '</span>' : '';
       let recoveryButton = "";
       if (recoverable) {
-        const repairPages = task.recovery_action === "repair";
-        const label = repairPages ? "处理异常页" : isPdfTask(task) ? "整本重转" : "重新转换这本书";
+        const repairPages = isPdfTask(task);
+        const label = repairPages ? pageRepairAction(repair) : "重新转换这本书";
         const style = repairPages ? "page-repair-action" : "recovery-action";
         recoveryButton = rowIconTooltip("recovery-tooltip", '<button type="button" class="row-icon ' + style +
           '" data-recover-row="' + id + '" aria-haspopup="dialog" aria-label="' + label + ' ' + name + '">' +
           icon(repairPages ? "pageRepair" : "refresh", 17) + '</button>', label);
-      } else if (recovery === "retry") {
-        const pdf = isPdfTask(task);
-        const popup = pdf ? ' aria-haspopup="dialog"' : '';
+      } else if (recovery === "retry" && !isPdfTask(task)) {
         recoveryButton = rowIconTooltip("recovery-tooltip", '<button type="button" class="row-icon recovery-action" data-retry-row="' + id +
-          '" data-retry-hint="' + bookRetryHint(task) + '"' + popup + ' aria-label="' + (pdf ? "整本重转 " : "重新转换 ") + name + '">' +
-          icon("refresh", 17) + '</button>', pdf ? "整本重转" : "重新转换这本书");
-      } else if (recovery === "resume") {
+          '" data-retry-hint="' + bookRetryHint(task) + '" aria-label="重新转换 ' + name + '">' +
+          icon("refresh", 17) + '</button>', "重新转换这本书");
+      } else if (recovery === "resume" || (recovery === "retry" && isPdfTask(task) && canResumeOriginalTask(task))) {
         recoveryButton = rowIconTooltip("recovery-tooltip", '<button type="button" class="row-icon recovery-action" data-resume-row="' + id +
-          '" aria-label="续跑 ' + name + '">' + icon("play", 17) + '</button>', "续跑这本书");
+          '" aria-label="续跑原任务 ' + name + '">' + icon("play", 17) + '</button>', "续跑原任务");
       }
-      const repairAction = !recoverable && !recoveryQueued(task) && repair && repair.status !== "passed" ? rowIconTooltip("",
-        '<button type="button" class="row-icon page-repair-action" data-page-repair-row="' + id + '">' + icon("pageRepair", 17) + '</button>') : '';
+      const repairAction = !task.recovery_hold && !recoverable && (unavailable || pageRepairActive(repair) ||
+        (!recoveryQueued(task) && hasRepairTargetPages(repair) && repair.status !== "passed")) ? rowIconTooltip("",
+        '<button type="button" class="row-icon' + (unavailable ? '' : ' page-repair-action') + '" data-page-repair-row="' + id + '">' +
+        icon(unavailable ? "info" : "pageRepair", 17) + '</button>') : '';
       const restore = group === "hidden" ? rowIconTooltip("",
         '<button type="button" class="row-icon recovery-action" data-restore-hidden="' + id +
         '" aria-label="恢复显示">' + icon("eye", 17) + '</button>', "恢复显示") : '';
@@ -1301,12 +1372,16 @@ async function renderPreview() {
   state.previewKey = key;
   if (!available) {
     if (state.online && canRecover(task)) {
-      const action = task.recovery_action === "repair" ? "点修复图标核查异常页" : "点重转图标重新转换整本书";
+      const action = isPdfTask(task) ? "点修复图标核查异常页" : "点重新转换图标重试这本书";
       previewMessage("在「异常」列表中" + action + "。" + (task.report ? "可在「输出文件」查看验收报告。" : ""));
       return;
     }
     if (state.online && recoveryQueued(task)) {
       previewMessage(recoveryTaskNote(task) || pageRepairLabels[pageRepairFor(task)?.status] || "正在修复。");
+      return;
+    }
+    if (state.online && pageRecoveryUnavailable(task)) {
+      previewMessage("请在「文件详情」查看异常页无法处理的原因。" + (task.report ? "在「输出文件」打开独立验收报告，查看异常详情。" : ""));
       return;
     }
     const unavailable = state.online && task?.report && resultStatuses.has(task.status) && task.status !== "passed";
@@ -1372,6 +1447,9 @@ function sync(snapshot, preferredId) {
   state.connecting = false;
   if (!refresh && !preferredId) return;
   state.tasks = currentTasks(snapshot);
+  for (const id of stopRequested) {
+    if (!pageRepairActive(pageRepairFor(state.tasks.find(task => task.id === id)))) stopRequested.delete(id);
+  }
   const staged = new Set(snapshot.pending.map((item) => item.id));
   state.checked = new Set([...state.checked].filter((id) => staged.has(id)));
   const selectableNonPending = new Set(state.tasks.filter(canSelectNonPending).map((item) => item.id));
@@ -2380,7 +2458,7 @@ $("#startButton").addEventListener("click", () => void mutate(async () => {
   const hasPdf = submitted.some(isPdfTask);
   const hasEbook = submitted.some((task) => !isPdfTask(task));
   const payload = { ids };
-  if (state.snapshot.capabilities?.recovery_queue && $("#autoRecover").checked) payload.auto_recover = true;
+  if (automaticRecoveryAllowed(submitted) && $("#autoRecover").checked) payload.auto_recover = true;
   const policy = concurrencyPolicy();
   if (policy) payload.book_jobs = preferredBookJobs(policy);
   const result = await post("start", payload);
@@ -2531,7 +2609,7 @@ $("#confirmRetryBook").addEventListener("click", async () => {
   if (document.activeElement === document.body) $("#detailHeading").focus({ preventScroll: true });
 });
 
-const pageRepairScopeKey = (repair) => JSON.stringify([repair.id, repair.status, repair.pages, repair.reused_pages]);
+const pageRepairScopeKey = (repair) => JSON.stringify([repair.id, repair.status, repair.pages, repair.reused_pages, repair.review_receipt_sha256]);
 const pendingPageRepair = () => state.tasks.find((task) => task.id === pageRepairTarget?.id);
 
 function pageRepairDialogBlockReason(task) {
@@ -2548,13 +2626,13 @@ function renderPageRepairDialog() {
 }
 
 function requestPageRepair(task, trigger) {
-  const repair = pageRepairFor(task);
-  if (!repair) return;
+  if (!task) return;
   if (state.selected !== task.id) changeTask(task.id);
   if (pageRepairBlockReason(task)) {
     focusTaskDetails();
     return;
   }
+  const repair = pageRepairFor(task);
   pageRepairTarget = { id: task.id, scope: pageRepairScopeKey(repair), trigger };
   setText("#pageRepairName", task.name);
   setText("#pageRepairDialogScope", pageRepairScope(repair));
@@ -2580,6 +2658,10 @@ $("#confirmPageRepair").addEventListener("click", () => {
   const task = pendingPageRepair();
   if (pageRepairDialogBlockReason(task)) return;
   pageRepairDialog.close("submit");
+  if (canRecover(task)) {
+    submitRecovery([task.id]);
+    return;
+  }
   focusTaskDetails();
   void mutate(async () => sync(await post("page-repair", { id: task.id })));
 });
@@ -2589,10 +2671,13 @@ for (const id of ["#pageRepairButton", "#detailPageRepairButton"]) {
 }
 $("#stopPageRepairButton").addEventListener("click", () => {
   const task = selectedTask();
-  if (!pageRepairActive(pageRepairFor(task)) || !state.online || state.busy) return;
+  if (!pageRepairActive(pageRepairFor(task)) || !state.online || state.busy || stopRequested.has(task.id)) return;
   $("#detailHeading").focus({ preventScroll: true });
   void mutate(async () => {
-    sync(await post("cancel-page-repair", { id: task.id }));
+    const snapshot = await post("cancel-page-repair", { id: task.id });
+    const updated = snapshot.batches.flatMap(batch => batch.tasks).find(item => item.id === task.id);
+    if (pageRepairActive(pageRepairFor(updated))) stopRequested.add(task.id);
+    sync(snapshot);
     toast("已请求安全停止异常页处理。");
   });
 });
@@ -2922,7 +3007,8 @@ $("#taskRows").addEventListener("click", (event) => {
   }
   const retry = event.target.closest("[data-retry-row]");
   if (retry) {
-    void requestBookRetry(state.tasks.find((task) => task.id === retry.dataset.retryRow), retry);
+    const task = state.tasks.find((task) => task.id === retry.dataset.retryRow);
+    if (!isPdfTask(task)) void requestBookRetry(task, retry);
     return;
   }
   const resume = event.target.closest("[data-resume-row]");

@@ -20,6 +20,7 @@ from mineru_pdf_runtime import (
     DEFAULT_PROCESSING_WINDOW_SIZE,
     WINDOW_SIZE_ENV,
     conversion_stage_prefix,
+    local_parse_command,
 )
 from publish_mineru_reader import publish
 
@@ -52,7 +53,7 @@ def convert(args: argparse.Namespace) -> dict:
         evidence.mkdir()
         archive = work / "raw.zip"
         command = [
-            str(Path(mineru).absolute()), "parse", str(source), "--pages", args.pages,
+            *local_parse_command(mineru, source), "parse", str(source), "--pages", args.pages,
             "--tier", args.tier, "--ocr-mode", args.ocr_mode, "--format", "zip", "--output", str(archive),
             "--verbose",
         ]
@@ -88,7 +89,7 @@ def convert(args: argparse.Namespace) -> dict:
         report.update(
             archive=str(output / "evidence" / archive.name), archive_sha256=archive_hash,
             markdown=str(output / "reader" / name), source_pdf=str(source), source_pdf_sha256=source_hash,
-            pages=args.pages, tier=args.tier, ocr_mode=args.ocr_mode, mineru_cli=command[0],
+            pages=args.pages, tier=args.tier, ocr_mode=args.ocr_mode, mineru_cli=str(Path(mineru).absolute()),
             converter_exit_code=parsed.returncode, converter_seconds=elapsed,
             converter_log=str(output / "evidence" / log.name),
         )
